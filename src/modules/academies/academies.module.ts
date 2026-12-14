@@ -4,5 +4,10 @@ import { VenuesModule } from '../venues/venues.module';
 import { AcademiesController } from './academies.controller';
 import { AcademiesService } from './academies.service';
 
-@Module({ imports: [VenuesModule, BatchesModule], controllers: [AcademiesController], providers: [AcademiesService], exports: [AcademiesService] })
+@Module({
+  imports: [VenuesModule, BatchesModule],
+  controllers: [AcademiesController],
+  providers: [AcademiesService],
+  exports: [AcademiesService],
+})
 export class AcademiesModule {}

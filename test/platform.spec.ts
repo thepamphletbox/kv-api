@@ -3,8 +3,12 @@ import { expectContract, expectProblem } from './support/contract';
 
 describe('platform: problem+json, health, docs, contract harness', () => {
   let ctx: TestCtx;
-  beforeAll(async () => { ctx = await createTestApp(); });
-  afterAll(async () => { await ctx.app.close(); });
+  beforeAll(async () => {
+    ctx = await createTestApp();
+  });
+  afterAll(async () => {
+    await ctx.app.close();
+  });
 
   it('unknown route -> problem+json NOT_FOUND', async () => {
     expectProblem(await ctx.http().get('/v1/nope'), 404, 'NOT_FOUND');
@@ -38,7 +42,8 @@ describe('seed:admin (D-23)', () => {
       const { PrismaClient } = await import('@prisma/client');
       const { seedAdmin, ADMIN_PHONE } = await import('../seed/lib/admin');
       const p = new PrismaClient();
-      const a = await seedAdmin(p); const b = await seedAdmin(p);
+      const a = await seedAdmin(p);
+      const b = await seedAdmin(p);
       await p.$disconnect();
       expect(a).toBe(b);
       await ctx.redis.client.del(`rl:otp-send:${ADMIN_PHONE}`, `rl:otp-send:+91${ADMIN_PHONE}`); // the fixed demo phone is shared across runs
@@ -48,6 +53,8 @@ describe('seed:admin (D-23)', () => {
       const me = await ctx.http().get('/v1/me').set('Authorization', `Bearer ${v.body.accessToken}`).expect(200);
       expect(me.body.roles).toEqual(['PLATFORM_ADMIN']);
       await ctx.http().get('/v1/admin/verifications').set('Authorization', `Bearer ${v.body.accessToken}`).expect(200);
-    } finally { await ctx.app.close(); }
+    } finally {
+      await ctx.app.close();
+    }
   });
 });

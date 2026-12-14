@@ -3,7 +3,11 @@ import { DEFAULT_POINTS, lineupErrors, resolveSetup, rosterErrors, rotate, serve
 describe('volleyball setup and rotation (V2)', () => {
   it('defaults: 25 points, deciding 15; 6-a-side defaults to ROTATION, others FIXED', () => {
     expect(DEFAULT_POINTS).toBe(25);
-    expect(resolveSetup({ teamSize: 6, setsToWin: 2 }).value).toMatchObject({ mode: 'ROTATION', pointsPerSet: 25, decidingSetPoints: 15 });
+    expect(resolveSetup({ teamSize: 6, setsToWin: 2 }).value).toMatchObject({
+      mode: 'ROTATION',
+      pointsPerSet: 25,
+      decidingSetPoints: 15,
+    });
     expect(resolveSetup({ teamSize: 2, setsToWin: 2 }).value).toMatchObject({ mode: 'FIXED', pointsPerSet: 25 });
     expect(resolveSetup({ teamSize: 6, setsToWin: 1 }).value.decidingSetPoints).toBe(25); // a single set is the deciding set
   });
@@ -26,7 +30,8 @@ describe('volleyball setup and rotation (V2)', () => {
     const r1 = rotate(l);
     expect(r1).toEqual({ 1: 'b', 2: 'c', 3: 'd', 4: 'e', 5: 'f', 6: 'a' });
     expect(serverAt(r1)).toBe('b');
-    let x: Record<number, string> = l; for (let i = 0; i < 6; i++) x = rotate(x);
+    let x: Record<number, string> = l;
+    for (let i = 0; i < 6; i++) x = rotate(x);
     expect(x).toEqual(l);
     expect([1, 2, 3, 4, 5, 6].filter(isBackRow)).toEqual([1, 5, 6]);
   });

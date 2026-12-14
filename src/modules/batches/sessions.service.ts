@@ -20,7 +20,10 @@ export class SessionsService {
   ) {}
 
   async scheduleOf(batchId: string): Promise<ScheduleEntry[]> {
-    const rows = await this.prisma.batch_schedule.findMany({ where: { batch_id: batchId }, orderBy: [{ weekday: 'asc' }, { start_time: 'asc' }] });
+    const rows = await this.prisma.batch_schedule.findMany({
+      where: { batch_id: batchId },
+      orderBy: [{ weekday: 'asc' }, { start_time: 'asc' }],
+    });
     return rows.map((r) => ({ weekday: r.weekday, startTime: hhmm(r.start_time), durationMin: r.duration_min }));
   }
 
@@ -36,13 +39,20 @@ export class SessionsService {
     const now = this.clock.now();
     const weeks = await this.cfg.get<number>('SESSION_GENERATION_WEEKS', 8);
     const schedule = await this.scheduleOf(batchId);
-    const wanted = generateSessions(schedule, istDateOf(b.start_date), b.end_date ? istDateOf(b.end_date) : null, now, weeks);
+    const wanted = generateSessions(
+      schedule,
+      istDateOf(b.start_date),
+      b.end_date ? istDateOf(b.end_date) : null,
+      now,
+      weeks,
+    );
     const off = await this.prisma.coach_time_off.findMany({
       where: { coach_id: b.coach_id, ends_at: { gt: now }, OR: [{ venue_id: null }, { venue_id: b.venue_id }] },
     });
     const allowed = wanted.filter((w) => !off.some((o) => overlaps(w.startsAt, w.endsAt, o.starts_at, o.ends_at)));
 
-    let removed = 0; let cancelled = 0;
+    let removed = 0;
+    let cancelled = 0;
     if (opts.regenerate) {
       const keep = new Set(wanted.map((w) => `${w.startsAt.getTime()}:${w.endsAt.getTime()}`));
       const future = await this.prisma.sessions.findMany({
@@ -62,8 +72,15 @@ export class SessionsService {
     }
     const res = await this.prisma.sessions.createMany({
       data: allowed.map((w) => ({
-        id: newId(), kind: 'BATCH' as const, batch_id: b.id, coach_id: b.coach_id, sport_code: b.sport_code, venue_id: b.venue_id,
-        starts_at: w.startsAt, ends_at: w.endsAt, created_at: now,
+        id: newId(),
+        kind: 'BATCH' as const,
+        batch_id: b.id,
+        coach_id: b.coach_id,
+        sport_code: b.sport_code,
+        venue_id: b.venue_id,
+        starts_at: w.startsAt,
+        ends_at: w.endsAt,
+        created_at: now,
       })),
       skipDuplicates: true, // unique (batch_id, starts_at)
     });
@@ -112,11 +129,17 @@ export class SessionsService {
   /** Cancel sessions (status CANCELLED + reason) and tell every expected player's parent/owner (BR-17). */
   async cancelSessions(ids: string[], reason: string, opts: { notify?: boolean } = { notify: true }) {
     if (!ids.length) return;
-    await this.prisma.sessions.updateMany({ where: { id: { in: ids }, status: 'SCHEDULED' }, data: { status: 'CANCELLED', cancel_reason: reason } });
+    await this.prisma.sessions.updateMany({
+      where: { id: { in: ids }, status: 'SCHEDULED' },
+      data: { status: 'CANCELLED', cancel_reason: reason },
+    });
     if (opts.notify === false) return;
     const parts = await this.prisma.session_participants.findMany({
       where: { session_id: { in: ids } },
-      include: { players: { select: { owner_user_id: true } }, sessions: { include: { batches: { select: { title: true } } } } },
+      include: {
+        players: { select: { owner_user_id: true } },
+        sessions: { include: { batches: { select: { title: true } } } },
+      },
     });
     const seen = new Set<string>();
     for (const p of parts) {
@@ -124,9 +147,12 @@ export class SessionsService {
       if (seen.has(key)) continue;
       seen.add(key);
       await this.notifications.notify({
-        userId: p.players.owner_user_id, event: 'SESSION_CANCELLED',
-        title: 'Session cancelled', body: `${p.sessions.batches?.title ?? '1-on-1 session'} on ${istDateOf(p.sessions.starts_at)} was cancelled: ${reason}`,
-        deepLink: `khelveer://sessions/${p.session_id}`, sameDay: istDateOf(p.sessions.starts_at) === istDateOf(this.clock.now()),
+        userId: p.players.owner_user_id,
+        event: 'SESSION_CANCELLED',
+        title: 'Session cancelled',
+        body: `${p.sessions.batches?.title ?? '1-on-1 session'} on ${istDateOf(p.sessions.starts_at)} was cancelled: ${reason}`,
+        deepLink: `khelveer://sessions/${p.session_id}`,
+        sameDay: istDateOf(p.sessions.starts_at) === istDateOf(this.clock.now()),
       });
     }
   }

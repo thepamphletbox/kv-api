@@ -1,7 +1,12 @@
 import { context, metrics, propagation, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace';
-import { AggregationTemporality, InMemoryMetricExporter, MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
+import {
+  AggregationTemporality,
+  InMemoryMetricExporter,
+  MeterProvider,
+  PeriodicExportingMetricReader,
+} from '@opentelemetry/sdk-metrics';
 import type { Job } from 'bullmq';
 import { REDACTED, RedactingSpanProcessor, redactPath, redactUrl, redisStatement } from './redact';
 
@@ -33,7 +38,12 @@ describe('RedactingSpanProcessor', () => {
       'url.query': 'exp=1&sig=SIG',
       'http.route': '/v1/parents/invites/:token',
     };
-    const span = { attributes: attrs, setAttribute: (k: string, v: unknown) => { attrs[k] = v; } };
+    const span = {
+      attributes: attrs,
+      setAttribute: (k: string, v: unknown) => {
+        attrs[k] = v;
+      },
+    };
     new RedactingSpanProcessor().onEnding(span as never);
     expect(JSON.stringify(attrs)).not.toMatch(/TOK123|9876543210|SIG"/);
     expect(attrs['url.full']).toMatch(/^http:\/\/localhost:3200\/v1\/parents\/invites\//);
@@ -66,12 +76,19 @@ describe('job instrumentation', () => {
 
   beforeAll(async () => {
     context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
-    trace.setGlobalTracerProvider(new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter: spans })] }));
+    trace.setGlobalTracerProvider(
+      new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter: spans })] }),
+    );
     metrics.setGlobalMeterProvider(new MeterProvider({ readers: [reader] }));
     // jobs.ts takes its tracer and meter at import, so import after the providers exist
     ({ instrumentProcessor, observeQueues } = await import('./jobs'));
   });
-  afterAll(() => { trace.disable(); metrics.disable(); context.disable(); propagation.disable(); });
+  afterAll(() => {
+    trace.disable();
+    metrics.disable();
+    context.disable();
+    propagation.disable();
+  });
 
   const job = (name: string) => ({ id: '7', name, attemptsMade: 0, data: { userId: 'secret-user' } }) as unknown as Job;
 
@@ -85,24 +102,39 @@ describe('job instrumentation', () => {
     expect(JSON.stringify(span.attributes)).not.toContain('secret-user'); // job data never recorded
 
     await reader.forceFlush();
-    const points = metricExporter.getMetrics().flatMap((m) => m.scopeMetrics).flatMap((s) => s.metrics)
-      .filter((m) => m.descriptor.name === 'kv.job.duration').flatMap((m) => m.dataPoints as { attributes: Record<string, unknown> }[]);
+    const points = metricExporter
+      .getMetrics()
+      .flatMap((m) => m.scopeMetrics)
+      .flatMap((s) => s.metrics)
+      .filter((m) => m.descriptor.name === 'kv.job.duration')
+      .flatMap((m) => m.dataPoints as { attributes: Record<string, unknown> }[]);
     expect(points.some((p) => p.attributes.outcome === 'ok' && p.attributes['kv.job.name'] === 'renewals')).toBe(true);
   });
 
   it('reports jobs per queue and state, and skips a queue Redis cannot answer for', async () => {
     const ok = { name: 'scheduled', getJobCounts: async () => ({ waiting: 3, active: 1, delayed: 2, failed: 0 }) };
-    const down = { name: 'notifications', getJobCounts: async () => { throw new Error('ECONNREFUSED'); } };
+    const down = {
+      name: 'notifications',
+      getJobCounts: async () => {
+        throw new Error('ECONNREFUSED');
+      },
+    };
     observeQueues([ok, down] as never);
     await reader.forceFlush();
-    const points = metricExporter.getMetrics().flatMap((m) => m.scopeMetrics).flatMap((s) => s.metrics)
-      .filter((m) => m.descriptor.name === 'kv.queue.jobs').flatMap((m) => m.dataPoints as { attributes: Record<string, unknown>; value: unknown }[]);
+    const points = metricExporter
+      .getMetrics()
+      .flatMap((m) => m.scopeMetrics)
+      .flatMap((s) => s.metrics)
+      .filter((m) => m.descriptor.name === 'kv.queue.jobs')
+      .flatMap((m) => m.dataPoints as { attributes: Record<string, unknown>; value: unknown }[]);
     expect(points.find((p) => p.attributes.queue === 'scheduled' && p.attributes.state === 'waiting')?.value).toBe(3);
     expect(points.some((p) => p.attributes.queue === 'notifications')).toBe(false);
   });
 
   it('marks a failed job and rethrows', async () => {
-    const run = instrumentProcessor('scheduled', async () => { throw new Error('boom'); });
+    const run = instrumentProcessor('scheduled', async () => {
+      throw new Error('boom');
+    });
     await expect(run(job('payouts'))).rejects.toThrow('boom');
     const span = spans.getFinishedSpans().find((s) => s.name === 'job scheduled/payouts')!;
     expect(span.status.code).toBe(2); // ERROR

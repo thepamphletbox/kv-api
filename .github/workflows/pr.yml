@@ -76,6 +76,13 @@ jobs:
           set -o pipefail
           npm run lint 2>&1 | tee ci-logs/lint.log
 
+      # `npm run format` rewrites files, which would hide problems in CI
+      - name: Check formatting
+        id: format
+        run: |
+          set -o pipefail
+          npm run format:check 2>&1 | tee ci-logs/format.log
+
       # tsc on the build config type-checks src/ only; this covers test/ and seed/ too
       - name: Type-check
         id: typecheck
@@ -90,24 +97,37 @@ jobs:
           npm run build 2>&1 | tee ci-logs/build.log
 
       # The github-actions reporter turns each failing test into an
-      # annotation on the PR, with its error message
-      - name: Test
+      # annotation on the PR. Coverage below the threshold in jest.config.js
+      # fails this step too.
+      - name: Test with coverage
         id: test
         run: |
           set -o pipefail
-          npx jest --runInBand --reporters=default --reporters=github-actions 2>&1 | tee ci-logs/test.log
+          npx jest --runInBand --coverage --reporters=default --reporters=github-actions 2>&1 | tee ci-logs/test.log
+
+      - name: Coverage summary
+        if: always() && steps.test.outcome != 'skipped'
+        run: |
+          {
+            echo '### Coverage'
+            echo '```'
+            sed -n '/Coverage summary/,/^=*$/p' ci-logs/test.log | sed '1d;$d'
+            echo '```'
+            echo 'Threshold: jest.config.js coverageThreshold'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report the failed step
         if: failure()
         env:
           OUTCOMES: >-
             lint=${{ steps.lint.outcome }}
+            format=${{ steps.format.outcome }}
             typecheck=${{ steps.typecheck.outcome }}
             build=${{ steps.build.outcome }}
             test=${{ steps.test.outcome }}
         run: |
           echo "::error title=CI step outcomes::$OUTCOMES"
-          for step in lint typecheck build test; do
+          for step in lint format typecheck build test; do
             log="ci-logs/$step.log"
             if [[ "$OUTCOMES" == *"$step=failure"* && -f "$log" ]]; then
               # Annotations are single-line: encode newlines as %0A

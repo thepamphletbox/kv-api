@@ -20,10 +20,7 @@ export const SENSITIVE_QUERY_PARAMS: readonly string[] = [
 ];
 
 /** Path segments that are bearer secrets: the segment after these prefixes is replaced. */
-const SECRET_PATH_SEGMENTS: readonly RegExp[] = [
-  /(\/parents\/invites\/)[^/?#]+/g,
-  /(\/match-invites\/)[^/?#]+/g,
-];
+const SECRET_PATH_SEGMENTS: readonly RegExp[] = [/(\/parents\/invites\/)[^/?#]+/g, /(\/match-invites\/)[^/?#]+/g];
 
 const sensitive = new Set(SENSITIVE_QUERY_PARAMS.map((k) => k.toLowerCase()));
 

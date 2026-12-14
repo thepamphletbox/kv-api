@@ -70,14 +70,18 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Check formatting
+        run: npm run format:check
+
       - name: Type-check
         run: npx tsc --noEmit -p tsconfig.json
 
       - name: Build
         run: npm run build
 
-      - name: Test
-        run: npx jest --runInBand --reporters=default --reporters=github-actions
+      # Fails below the coverage threshold in jest.config.js
+      - name: Test with coverage
+        run: npx jest --runInBand --coverage --reporters=default --reporters=github-actions
 
   # Build the image once and push it to GHCR, tagged with the commit SHA
   # (what a deploy uses) and latest.

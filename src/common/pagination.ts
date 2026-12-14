@@ -2,7 +2,10 @@ import { z } from 'zod';
 import { AppError } from './problem';
 import { parse } from './validation';
 
-export interface PageParams { limit: number; cursor?: Record<string, any> }
+export interface PageParams {
+  limit: number;
+  cursor?: Record<string, any>;
+}
 
 const querySchema = z.object({
   cursor: z.string().max(500).optional(),
@@ -16,7 +19,9 @@ export function decodeCursor(c: string): Record<string, any> {
   try {
     const v = JSON.parse(Buffer.from(c, 'base64url').toString('utf8'));
     if (v && typeof v === 'object') return v;
-  } catch { /* fallthrough */ }
+  } catch {
+    /* fallthrough */
+  }
   throw new AppError('VALIDATION_FAILED', 'Invalid cursor', 400, [{ field: 'cursor', message: 'invalid cursor' }]);
 }
 

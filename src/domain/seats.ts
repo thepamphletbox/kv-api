@@ -1,5 +1,8 @@
 /** BR-19: seatsLeft = capacity - count(ACTIVE, PENDING_PAYMENT still within its hold, OFFERED). */
-export interface SeatRow { status: string; holdExpiresAt?: Date | null }
+export interface SeatRow {
+  status: string;
+  holdExpiresAt?: Date | null;
+}
 
 export function seatsTaken(rows: SeatRow[], now: Date): number {
   return rows.filter((r) => {

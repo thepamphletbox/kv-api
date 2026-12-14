@@ -10,5 +10,10 @@ import { RenewalsService } from './renewals.service';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
 
-@Module({ imports: [BookingsModule, EnrolmentsModule, BatchesModule], controllers: [PaymentsController, RefundsController, PayoutsController], providers: [PaymentsService, RefundsService, RenewalsService, PayoutsService], exports: [PaymentsService, RefundsService, PayoutsService] })
+@Module({
+  imports: [BookingsModule, EnrolmentsModule, BatchesModule],
+  controllers: [PaymentsController, RefundsController, PayoutsController],
+  providers: [PaymentsService, RefundsService, RenewalsService, PayoutsService],
+  exports: [PaymentsService, RefundsService, PayoutsService],
+})
 export class PaymentsModule {}

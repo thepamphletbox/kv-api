@@ -29,32 +29,42 @@ type Processor = (job: Job) => Promise<unknown>;
 /** Wrap a BullMQ processor with a span, a duration metric and an error log. */
 export function instrumentProcessor(queue: string, processor: Processor): Processor {
   return (job) =>
-    tracer.startActiveSpan(`job ${queue}/${job.name}`, {
-      kind: SpanKind.CONSUMER,
-      attributes: {
-        'messaging.system': 'bullmq',
-        'messaging.destination.name': queue,
-        'messaging.operation.type': 'process',
-        'messaging.message.id': String(job.id ?? ''),
-        'kv.job.name': job.name,
-        'kv.job.attempt': job.attemptsMade + 1,
+    tracer.startActiveSpan(
+      `job ${queue}/${job.name}`,
+      {
+        kind: SpanKind.CONSUMER,
+        attributes: {
+          'messaging.system': 'bullmq',
+          'messaging.destination.name': queue,
+          'messaging.operation.type': 'process',
+          'messaging.message.id': String(job.id ?? ''),
+          'kv.job.name': job.name,
+          'kv.job.attempt': job.attemptsMade + 1,
+        },
       },
-    }, async (span) => {
-      const start = performance.now();
-      let outcome: 'ok' | 'error' = 'ok';
-      try {
-        return await processor(job);
-      } catch (error) {
-        outcome = 'error';
-        span.recordException(error as Error);
-        span.setStatus({ code: SpanStatusCode.ERROR, message: (error as Error)?.message });
-        log.error(`job ${queue}/${job.name} failed`, { queue, job: job.name, jobId: job.id, attempt: job.attemptsMade + 1, stack: (error as Error)?.stack });
-        throw error;
-      } finally {
-        duration.record((performance.now() - start) / 1000, { queue, 'kv.job.name': job.name, outcome });
-        span.end();
-      }
-    });
+      async (span) => {
+        const start = performance.now();
+        let outcome: 'ok' | 'error' = 'ok';
+        try {
+          return await processor(job);
+        } catch (error) {
+          outcome = 'error';
+          span.recordException(error as Error);
+          span.setStatus({ code: SpanStatusCode.ERROR, message: (error as Error)?.message });
+          log.error(`job ${queue}/${job.name} failed`, {
+            queue,
+            job: job.name,
+            jobId: job.id,
+            attempt: job.attemptsMade + 1,
+            stack: (error as Error)?.stack,
+          });
+          throw error;
+        } finally {
+          duration.record((performance.now() - start) / 1000, { queue, 'kv.job.name': job.name, outcome });
+          span.end();
+        }
+      },
+    );
 }
 
 const STATES = ['waiting', 'active', 'delayed', 'failed'] as const;

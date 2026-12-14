@@ -10,9 +10,13 @@ const PATTERNS: RegExp[] = [
 ];
 
 export function maskContact(text: string): { text: string; masked: boolean } {
-  let out = text; let masked = false;
+  let out = text;
+  let masked = false;
   for (const p of PATTERNS) {
-    out = out.replace(p, () => { masked = true; return MASK_TEXT; });
+    out = out.replace(p, () => {
+      masked = true;
+      return MASK_TEXT;
+    });
   }
   return { text: out, masked };
 }

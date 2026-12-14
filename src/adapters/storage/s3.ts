@@ -14,7 +14,12 @@ export class S3Storage implements Storage {
     credentials: { accessKeyId: env.s3.accessKey, secretAccessKey: env.s3.secretKey },
   });
   async presignPut(key: string, contentType: string, sizeBytes: number, ttlSec: number): Promise<PresignedPut> {
-    const cmd = new PutObjectCommand({ Bucket: env.s3.bucket, Key: key, ContentType: contentType, ContentLength: sizeBytes });
+    const cmd = new PutObjectCommand({
+      Bucket: env.s3.bucket,
+      Key: key,
+      ContentType: contentType,
+      ContentLength: sizeBytes,
+    });
     const uploadUrl = await getSignedUrl(this.s3, cmd, { expiresIn: ttlSec });
     return { uploadUrl, headers: { 'Content-Type': contentType }, expiresAt: new Date(Date.now() + ttlSec * 1000) };
   }

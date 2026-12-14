@@ -1,0 +1,3 @@
+# Fast checks before a push. Tests and the coverage threshold need Postgres
+# and Redis, so they run in CI (pr.yml) instead.
+npm run lint --silent && npm run format:check --silent && npx tsc --noEmit -p tsconfig.json

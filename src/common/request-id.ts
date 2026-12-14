@@ -26,7 +26,11 @@ export function requestLogger(enabled = process.env.NODE_ENV !== 'test') {
       // Health checks arrive every few seconds: debug only
       const level = path === HEALTH_PATH ? 'debug' : res.statusCode >= 500 ? 'error' : 'info';
       log.log(level, `${req.method} ${path} ${res.statusCode} ${ms}ms`, {
-        requestId: req.id, method: req.method, path, status: res.statusCode, durationMs: ms,
+        requestId: req.id,
+        method: req.method,
+        path,
+        status: res.statusCode,
+        durationMs: ms,
       });
     });
     next();

@@ -4,15 +4,26 @@ import { logger, WinstonNestLogger } from './logger';
 /** Captures what the logger writes, without touching stdout. */
 class Capture extends Transport {
   records: any[] = [];
-  log(info: any, next: () => void) { this.records.push(info); next(); }
+  log(info: any, next: () => void) {
+    this.records.push(info);
+    next();
+  }
 }
 
 describe('logger', () => {
   const capture = new Capture({ level: 'debug' });
   const level = logger.level;
-  beforeAll(() => { logger.add(capture); logger.level = 'debug'; });
-  afterAll(() => { logger.remove(capture); logger.level = level; });
-  beforeEach(() => { capture.records = []; });
+  beforeAll(() => {
+    logger.add(capture);
+    logger.level = 'debug';
+  });
+  afterAll(() => {
+    logger.remove(capture);
+    logger.level = level;
+  });
+  beforeEach(() => {
+    capture.records = [];
+  });
 
   it('routes Nest log calls with their context', () => {
     const nest = new WinstonNestLogger();

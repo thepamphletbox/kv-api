@@ -33,11 +33,32 @@ export interface NotifyInput {
   /** idempotency key: the same key is delivered once (7 days) */
   dedupeKey?: string;
 }
-export interface DeferredDelivery { userId: string; channels: Channel[]; title: string; body: string; deepLink?: string; smsTemplateId?: string }
-export interface NotifyResult { sent: Channel[]; deferred: Channel[]; skipped: boolean }
+export interface DeferredDelivery {
+  userId: string;
+  channels: Channel[];
+  title: string;
+  body: string;
+  deepLink?: string;
+  smsTemplateId?: string;
+}
+export interface NotifyResult {
+  sent: Channel[];
+  deferred: Channel[];
+  skipped: boolean;
+}
 
-const prefsSchema = z.array(z.object({ category: z.enum(CATEGORIES as [string, ...string[]]), enabled: z.boolean() })).min(1).max(6);
-const PREF_DEFAULTS: Record<string, boolean> = { REMINDERS: true, PAYMENTS: true, ATTENDANCE: true, ASSESSMENTS: true, MESSAGES: true, MARKETING: false };
+const prefsSchema = z
+  .array(z.object({ category: z.enum(CATEGORIES as [string, ...string[]]), enabled: z.boolean() }))
+  .min(1)
+  .max(6);
+const PREF_DEFAULTS: Record<string, boolean> = {
+  REMINDERS: true,
+  PAYMENTS: true,
+  ATTENDANCE: true,
+  ASSESSMENTS: true,
+  MESSAGES: true,
+  MARKETING: false,
+};
 
 const mins = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
 
@@ -45,7 +66,8 @@ const mins = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
 export function inQuietHours(at: Date, q: { start: string; end: string }): boolean {
   const ist = new Date(at.getTime() + 330 * 60_000);
   const m = ist.getUTCHours() * 60 + ist.getUTCMinutes();
-  const s = mins(q.start); const e = mins(q.end);
+  const s = mins(q.start);
+  const e = mins(q.end);
   return s > e ? m >= s || m < e : m >= s && m < e;
 }
 /** Pure: the next instant quiet hours end (07:30 IST by default). */
@@ -83,7 +105,10 @@ export class NotificationsService {
     const title = n.title ?? rendered?.title ?? n.event;
     const body = n.body ?? rendered?.body ?? '';
     const wanted: Channel[] = tpl?.channels ?? ['INBOX'];
-    const user = await this.prisma.users.findUnique({ where: { id: n.userId }, select: { whatsapp_opt_in: true, deleted_at: true } });
+    const user = await this.prisma.users.findUnique({
+      where: { id: n.userId },
+      select: { whatsapp_opt_in: true, deleted_at: true },
+    });
     if (!user || user.deleted_at) return { sent: [], deferred: [], skipped: true };
 
     const prefs = await this.prefsMap(n.userId);
@@ -96,26 +121,48 @@ export class NotificationsService {
     const now = this.clock.now();
     const quiet = inQuietHours(now, await this.cfg.get('QUIET_HOURS_IST', QUIET_DEFAULT));
     const exempt = n.sameDay === true && n.event === 'SESSION_CANCELLED';
-    const immediate: Channel[] = []; const deferred: Channel[] = [];
+    const immediate: Channel[] = [];
+    const deferred: Channel[] = [];
     for (const c of channels) {
-      if (quiet && !exempt && (c === 'PUSH' || c === 'WHATSAPP')) deferred.push(c); else immediate.push(c);
+      if (quiet && !exempt && (c === 'PUSH' || c === 'WHATSAPP')) deferred.push(c);
+      else immediate.push(c);
     }
 
     if (immediate.includes('INBOX')) {
       await this.prisma.notifications.create({
-        data: { id: newId(), user_id: n.userId, event: n.event, title, body, deep_link: n.deepLink ?? null, channels: channels, created_at: now },
+        data: {
+          id: newId(),
+          user_id: n.userId,
+          event: n.event,
+          title,
+          body,
+          deep_link: n.deepLink ?? null,
+          channels: channels,
+          created_at: now,
+        },
       });
     }
-    const payload: DeferredDelivery = { userId: n.userId, channels: immediate.filter((c) => c !== 'INBOX'), title, body, deepLink: n.deepLink, smsTemplateId: tpl?.smsTemplateId };
+    const payload: DeferredDelivery = {
+      userId: n.userId,
+      channels: immediate.filter((c) => c !== 'INBOX'),
+      title,
+      body,
+      deepLink: n.deepLink,
+      smsTemplateId: tpl?.smsTemplateId,
+    };
     await this.deliver(payload);
 
     let sentDeferred: Channel[] = [];
     if (deferred.length) {
       const at = quietHoursEnd(now, await this.cfg.get('QUIET_HOURS_IST', QUIET_DEFAULT));
       if (!n.expiresAt || at < n.expiresAt) {
-        await this.queues.queue(NOTIFICATIONS_QUEUE).add('deliver', { ...payload, channels: deferred } satisfies DeferredDelivery, {
-          delay: Math.max(0, at.getTime() - now.getTime()), removeOnComplete: true, removeOnFail: 100,
-        });
+        await this.queues
+          .queue(NOTIFICATIONS_QUEUE)
+          .add('deliver', { ...payload, channels: deferred } satisfies DeferredDelivery, {
+            delay: Math.max(0, at.getTime() - now.getTime()),
+            removeOnComplete: true,
+            removeOnFail: 100,
+          });
         sentDeferred = deferred;
       }
     }
@@ -126,13 +173,25 @@ export class NotificationsService {
   async deliver(d: DeferredDelivery) {
     if (!d.channels.length) return;
     if (d.channels.includes('PUSH')) {
-      const tokens = (await this.prisma.devices.findMany({ where: { user_id: d.userId }, select: { push_token: true } })).map((x) => x.push_token);
+      const tokens = (
+        await this.prisma.devices.findMany({ where: { user_id: d.userId }, select: { push_token: true } })
+      ).map((x) => x.push_token);
       if (tokens.length) await this.push.send(tokens, { title: d.title, body: d.body, deepLink: d.deepLink });
     }
     if (d.channels.includes('SMS') || d.channels.includes('WHATSAPP')) {
       const u = await this.prisma.users.findUnique({ where: { id: d.userId }, select: { phone_e164: true } });
-      if (u && d.channels.includes('SMS')) await this.sms.send({ phoneE164: u.phone_e164, templateId: d.smsTemplateId ?? 'KV_GENERIC', text: `${d.title}: ${d.body}`.slice(0, 300) });
-      if (u && d.channels.includes('WHATSAPP')) await this.whatsapp.send({ phoneE164: u.phone_e164, templateName: d.smsTemplateId ?? 'kv_generic', text: `${d.title}: ${d.body}` });
+      if (u && d.channels.includes('SMS'))
+        await this.sms.send({
+          phoneE164: u.phone_e164,
+          templateId: d.smsTemplateId ?? 'KV_GENERIC',
+          text: `${d.title}: ${d.body}`.slice(0, 300),
+        });
+      if (u && d.channels.includes('WHATSAPP'))
+        await this.whatsapp.send({
+          phoneE164: u.phone_e164,
+          templateName: d.smsTemplateId ?? 'kv_generic',
+          text: `${d.title}: ${d.body}`,
+        });
     }
   }
 
@@ -147,26 +206,54 @@ export class NotificationsService {
   }
   async setPrefs(userId: string, body: unknown) {
     const items = parse(prefsSchema, body);
-    await this.prisma.$transaction(items.map((i) => this.prisma.notification_prefs.upsert({
-      where: { user_id_category: { user_id: userId, category: i.category } }, update: { enabled: i.enabled }, create: { user_id: userId, category: i.category, enabled: i.enabled },
-    })));
+    await this.prisma.$transaction(
+      items.map((i) =>
+        this.prisma.notification_prefs.upsert({
+          where: { user_id_category: { user_id: userId, category: i.category } },
+          update: { enabled: i.enabled },
+          create: { user_id: userId, category: i.category, enabled: i.enabled },
+        }),
+      ),
+    );
   }
 
   // ---------- inbox ----------
   async list(userId: string, query: Record<string, any>) {
     const { limit, cursor } = parsePage(query);
     const rows = await this.prisma.notifications.findMany({
-      where: { user_id: userId, ...(cursor ? { OR: [{ created_at: { lt: new Date(cursor.t) } }, { created_at: new Date(cursor.t), id: { lt: String(cursor.id) } }] } : {}) },
-      orderBy: [{ created_at: 'desc' }, { id: 'desc' }], take: limit + 1,
+      where: {
+        user_id: userId,
+        ...(cursor
+          ? {
+              OR: [
+                { created_at: { lt: new Date(cursor.t) } },
+                { created_at: new Date(cursor.t), id: { lt: String(cursor.id) } },
+              ],
+            }
+          : {}),
+      },
+      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
     });
     const page = buildPage(rows, limit, (r) => ({ t: r.created_at.toISOString(), id: r.id }));
     return {
-      items: page.items.map((r) => ({ id: r.id, event: r.event, title: r.title, body: r.body, deepLink: r.deep_link, readAt: r.read_at?.toISOString() ?? null, createdAt: r.created_at.toISOString() })),
+      items: page.items.map((r) => ({
+        id: r.id,
+        event: r.event,
+        title: r.title,
+        body: r.body,
+        deepLink: r.deep_link,
+        readAt: r.read_at?.toISOString() ?? null,
+        createdAt: r.created_at.toISOString(),
+      })),
       nextCursor: page.nextCursor,
     };
   }
   async readAll(userId: string) {
-    await this.prisma.notifications.updateMany({ where: { user_id: userId, read_at: null }, data: { read_at: this.clock.now() } });
+    await this.prisma.notifications.updateMany({
+      where: { user_id: userId, read_at: null },
+      data: { read_at: this.clock.now() },
+    });
   }
 
   // ---------- session reminders (job: every 5 min) ----------
@@ -175,7 +262,11 @@ export class NotificationsService {
     const now = this.clock.now();
     const sessions = await this.prisma.sessions.findMany({
       where: { status: 'SCHEDULED', starts_at: { gt: now, lte: new Date(now.getTime() + 2 * 3600_000) } },
-      include: { venues: { select: { name: true } }, batches: { select: { title: true } }, session_participants: { include: { players: { select: { owner_user_id: true } } } } },
+      include: {
+        venues: { select: { name: true } },
+        batches: { select: { title: true } },
+        session_participants: { include: { players: { select: { owner_user_id: true } } } },
+      },
     });
     let sent = 0;
     for (const s of sessions) {
@@ -184,8 +275,12 @@ export class NotificationsService {
       const label = `${hh % 12 === 0 ? 12 : hh % 12}:${time.slice(3)} ${hh < 12 ? 'AM' : 'PM'}`;
       for (const owner of new Set(s.session_participants.map((p) => p.players.owner_user_id))) {
         const r = await this.notify({
-          userId: owner, event: 'SESSION_REMINDER', vars: { what: s.batches?.title ?? '1-on-1 session', time: label, venue: s.venues.name },
-          deepLink: `khelveer://sessions/${s.id}`, dedupeKey: `reminder:${s.id}:${owner}`, expiresAt: s.starts_at,
+          userId: owner,
+          event: 'SESSION_REMINDER',
+          vars: { what: s.batches?.title ?? '1-on-1 session', time: label, venue: s.venues.name },
+          deepLink: `khelveer://sessions/${s.id}`,
+          dedupeKey: `reminder:${s.id}:${owner}`,
+          expiresAt: s.starts_at,
         });
         if (!r.skipped) sent += 1;
       }
@@ -193,4 +288,3 @@ export class NotificationsService {
     return { sessions: sessions.length, sent };
   }
 }
-

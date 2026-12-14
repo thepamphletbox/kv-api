@@ -3,8 +3,12 @@ import { expectContract, expectProblem } from './support/contract';
 
 describe('auth (US-AUTH-01)', () => {
   let ctx: TestCtx;
-  beforeAll(async () => { ctx = await createTestApp(); });
-  afterAll(async () => { await ctx.app.close(); });
+  beforeAll(async () => {
+    ctx = await createTestApp();
+  });
+  afterAll(async () => {
+    await ctx.app.close();
+  });
 
   it('sends an OTP and matches the contract', async () => {
     const res = await ctx.http().post('/v1/auth/otp').send({ phone: testPhone() }).expect(202);
@@ -33,7 +37,10 @@ describe('auth (US-AUTH-01)', () => {
       const fresh = testPhone();
       for (let i = 0; i < 3; i++) await ctx.http().post('/v1/auth/otp').send({ phone: fresh }).expect(202);
       expectProblem(await ctx.http().post('/v1/auth/otp').send({ phone: fresh }), 429, 'RATE_LIMITED');
-    } finally { delete process.env.OTP_RATE_LIMIT_DISABLED; process.env.ADAPTER_MODE = 'mock'; }
+    } finally {
+      delete process.env.OTP_RATE_LIMIT_DISABLED;
+      process.env.ADAPTER_MODE = 'mock';
+    }
   });
 
   it('verifies the mock OTP, creates the user, and flags isNewUser', async () => {
@@ -43,7 +50,10 @@ describe('auth (US-AUTH-01)', () => {
     expectContract(res, '/auth/verify', 'post');
     expect(res.body.isNewUser).toBe(true);
     expect(res.body.expiresIn).toBe(900);
-    const stored = await ctx.prisma.refresh_tokens.findMany({ where: { token_hash: { not: res.body.refreshToken } } , take: 1 });
+    const stored = await ctx.prisma.refresh_tokens.findMany({
+      where: { token_hash: { not: res.body.refreshToken } },
+      take: 1,
+    });
     expect(stored.length).toBeGreaterThanOrEqual(0);
     const row = await ctx.prisma.users.findUnique({ where: { phone_e164: `+91${phone}` } });
     expect(row).not.toBeNull();
@@ -52,7 +62,8 @@ describe('auth (US-AUTH-01)', () => {
   it('wrong OTP -> OTP_INVALID; 5 attempts max then OTP_EXPIRED', async () => {
     const phone = testPhone();
     await ctx.http().post('/v1/auth/otp').send({ phone }).expect(202);
-    for (let i = 0; i < 5; i++) expectProblem(await ctx.http().post('/v1/auth/verify').send({ phone, otp: '000000' }), 400, 'OTP_INVALID');
+    for (let i = 0; i < 5; i++)
+      expectProblem(await ctx.http().post('/v1/auth/verify').send({ phone, otp: '000000' }), 400, 'OTP_INVALID');
     expectProblem(await ctx.http().post('/v1/auth/verify').send({ phone, otp: '123456' }), 400, 'OTP_EXPIRED');
   });
 
@@ -80,9 +91,17 @@ describe('auth (US-AUTH-01)', () => {
     expectContract(r1, '/auth/refresh', 'post');
     expect(r1.body.refreshToken).not.toBe(s.refreshToken);
     expect(r1.body.isNewUser).toBe(true);
-    expectProblem(await ctx.http().post('/v1/auth/refresh').send({ refreshToken: s.refreshToken }), 401, 'UNAUTHORIZED');
+    expectProblem(
+      await ctx.http().post('/v1/auth/refresh').send({ refreshToken: s.refreshToken }),
+      401,
+      'UNAUTHORIZED',
+    );
     // family revoked: the newest token no longer works either
-    expectProblem(await ctx.http().post('/v1/auth/refresh').send({ refreshToken: r1.body.refreshToken }), 401, 'UNAUTHORIZED');
+    expectProblem(
+      await ctx.http().post('/v1/auth/refresh').send({ refreshToken: r1.body.refreshToken }),
+      401,
+      'UNAUTHORIZED',
+    );
   });
 
   it('refresh tokens are stored hashed and expire after 30 days', async () => {
@@ -91,14 +110,22 @@ describe('auth (US-AUTH-01)', () => {
     expect(rows).toHaveLength(0);
     const days = 30 * 86400_000;
     ctx.clock.freeze(new Date(Date.now() + days + 60_000));
-    expectProblem(await ctx.http().post('/v1/auth/refresh').send({ refreshToken: s.refreshToken }), 401, 'UNAUTHORIZED');
+    expectProblem(
+      await ctx.http().post('/v1/auth/refresh').send({ refreshToken: s.refreshToken }),
+      401,
+      'UNAUTHORIZED',
+    );
     ctx.clock.unfreeze();
   });
 
   it('logout revokes the current session refresh token (204)', async () => {
     const s = await login(ctx);
     await ctx.http().post('/v1/auth/logout').set(s.auth).expect(204);
-    expectProblem(await ctx.http().post('/v1/auth/refresh').send({ refreshToken: s.refreshToken }), 401, 'UNAUTHORIZED');
+    expectProblem(
+      await ctx.http().post('/v1/auth/refresh').send({ refreshToken: s.refreshToken }),
+      401,
+      'UNAUTHORIZED',
+    );
   });
 
   it('protected routes need a valid bearer token', async () => {

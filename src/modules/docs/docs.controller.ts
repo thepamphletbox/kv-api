@@ -11,10 +11,16 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Whistle-Up
 /** Serves the contract at /v1/docs (Swagger UI) and /v1/docs/openapi.yaml. */
 @Controller('docs')
 export class DocsController {
-  @Public() @Get() @Header('Content-Type', 'text/html; charset=utf-8')
-  page() { return PAGE; }
+  @Public()
+  @Get()
+  @Header('Content-Type', 'text/html; charset=utf-8')
+  page() {
+    return PAGE;
+  }
 
-  @Public() @Get('openapi.yaml') @Header('Content-Type', 'application/yaml; charset=utf-8')
+  @Public()
+  @Get('openapi.yaml')
+  @Header('Content-Type', 'application/yaml; charset=utf-8')
   yaml() {
     const p = openapiPath();
     if (!p) throw new NotFoundException('openapi.yaml not found');

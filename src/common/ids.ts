@@ -6,7 +6,16 @@ let seq = 0;
 /** UUIDv7 (RFC 9562): 48-bit unix ms timestamp, monotonic within a millisecond, random tail. */
 export function newId(): string {
   let ms = Date.now();
-  if (ms <= lastMs) { ms = lastMs; seq += 1; if (seq > 0xfff) { ms += 1; seq = 0; } } else { seq = 0; }
+  if (ms <= lastMs) {
+    ms = lastMs;
+    seq += 1;
+    if (seq > 0xfff) {
+      ms += 1;
+      seq = 0;
+    }
+  } else {
+    seq = 0;
+  }
   lastMs = ms;
   const b = randomBytes(16);
   b[0] = Math.floor(ms / 2 ** 40) & 0xff;

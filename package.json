@@ -10,7 +10,9 @@
     "worker": "node dist/src/worker.js",
     "lint": "eslint \"{src,test,seed}/**/*.ts\"",
     "format": "prettier --write \"{src,test,seed}/**/*.ts\"",
+    "format:check": "prettier --check \"{src,test,seed}/**/*.ts\"",
     "test": "jest --runInBand",
+    "test:cov": "jest --runInBand --coverage",
     "test:unit": "jest --runInBand --testPathPattern 'src/'",
     "test:e2e": "jest --runInBand --testPathPattern 'test/'",
     "db:migrate": "prisma migrate deploy",
@@ -22,7 +24,8 @@
     "seed:demo": "ts-node seed/seed-demo.ts",
     "seed:phase2": "ts-node seed/seed-phase2.ts",
     "seed:volleyball": "ts-node seed/seed-volleyball.ts",
-    "seed:clean-e2e": "ts-node seed/clean-e2e.ts"
+    "seed:clean-e2e": "ts-node seed/clean-e2e.ts",
+    "prepare": "node -e \"if(process.env.NODE_ENV!=='production'&&process.env.CI!=='true'){try{console.log(require('husky').default()||'git hooks installed')}catch{}}\""
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1183.0",
@@ -66,7 +69,9 @@
     "@types/pg": "^8.23.1",
     "@types/supertest": "^7.2.1",
     "eslint": "^9.39.5",
+    "husky": "^9.1.7",
     "jest": "^29.7.0",
+    "lint-staged": "^17.7.0",
     "pg": "^8.23.1",
     "prettier": "^3.10.1",
     "prisma": "^6.19.3",
@@ -80,5 +85,14 @@
   },
   "engines": {
     "node": "^26.13.1"
+  },
+  "lint-staged": {
+    "*.ts": [
+      "prettier --write",
+      "eslint --fix"
+    ],
+    "*.{json,yml,yaml}": [
+      "prettier --write"
+    ]
   }
 }

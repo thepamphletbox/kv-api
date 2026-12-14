@@ -1,7 +1,15 @@
 export const KYC_PROVIDER = Symbol('KycProvider');
 export type KycResult = 'PASSED' | 'FAILED';
-export interface KycStart { ref: string; redirectUrl: string; sdkToken: string }
-export interface KycEvent { eventId: string; ref: string; status: KycResult }
+export interface KycStart {
+  ref: string;
+  redirectUrl: string;
+  sdkToken: string;
+}
+export interface KycEvent {
+  eventId: string;
+  ref: string;
+  status: KycResult;
+}
 /** Identity verification (DigiLocker / Aadhaar OTP via a licensed provider). Never returns or stores an Aadhaar number. */
 export interface KycProvider {
   start(userId: string): Promise<KycStart>;

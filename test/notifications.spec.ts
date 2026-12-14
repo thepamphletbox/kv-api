@@ -5,15 +5,31 @@ import { MockPushSender, MockSmsSender, MockWhatsAppSender } from '../src/adapte
 import { NOTIFICATIONS_QUEUE, NotificationsService } from '../src/modules/notifications/notifications.service';
 
 describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §10, BE-28)', () => {
-  let ctx: TestCtx; let svc: NotificationsService; let push: MockPushSender; let sms: MockSmsSender; let wa: MockWhatsAppSender;
+  let ctx: TestCtx;
+  let svc: NotificationsService;
+  let push: MockPushSender;
+  let sms: MockSmsSender;
+  let wa: MockWhatsAppSender;
   beforeAll(async () => {
     ctx = await createTestApp();
-    svc = ctx.app.get(NotificationsService); push = ctx.app.get(MockPushSender); sms = ctx.app.get(MockSmsSender); wa = ctx.app.get(MockWhatsAppSender);
+    svc = ctx.app.get(NotificationsService);
+    push = ctx.app.get(MockPushSender);
+    sms = ctx.app.get(MockSmsSender);
+    wa = ctx.app.get(MockWhatsAppSender);
   });
-  afterAll(async () => { ctx.clock.unfreeze(); await ctx.app.close(); });
+  afterAll(async () => {
+    ctx.clock.unfreeze();
+    await ctx.app.close();
+  });
 
-  const noon = () => { const d = new Date(); ctx.clock.freeze(new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 6, 30))); }; // 12:00 IST tomorrow
-  const night = () => { const d = new Date(); ctx.clock.freeze(new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 17, 30))); }; // 23:00 IST tomorrow
+  const noon = () => {
+    const d = new Date();
+    ctx.clock.freeze(new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 6, 30)));
+  }; // 12:00 IST tomorrow
+  const night = () => {
+    const d = new Date();
+    ctx.clock.freeze(new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 17, 30)));
+  }; // 23:00 IST tomorrow
   async function userWithDevice() {
     const s = await login(ctx);
     const u = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${s.phone}` } });
@@ -25,7 +41,12 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
   it('push + SMS + inbox for a verification decision; WhatsApp only with opt-in', async () => {
     noon();
     const u = await userWithDevice();
-    const r = await svc.notify({ userId: u.userId, event: 'COACH_VERIFIED', title: 'You are verified', body: 'Welcome' });
+    const r = await svc.notify({
+      userId: u.userId,
+      event: 'COACH_VERIFIED',
+      title: 'You are verified',
+      body: 'Welcome',
+    });
     expect(r.sent.sort()).toEqual(['INBOX', 'PUSH', 'SMS']);
     expect(push.outbox.some((o) => o.tokens.includes(u.token) && o.msg.title === 'You are verified')).toBe(true);
     expect(sms.outbox.some((o) => o.phoneE164 === `+91${u.phone}` && o.templateId === 'KV_COACH_VERIFIED')).toBe(true);
@@ -40,7 +61,10 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
   it('inbox: GET /notifications newest first with cursor, unread count, read-all', async () => {
     noon();
     const u = await userWithDevice();
-    for (let i = 0; i < 3; i++) { ctx.clock.advance(1000); await svc.notify({ userId: u.userId, event: 'BADGE_EARNED', title: `Badge ${i}`, body: 'b' }); }
+    for (let i = 0; i < 3; i++) {
+      ctx.clock.advance(1000);
+      await svc.notify({ userId: u.userId, event: 'BADGE_EARNED', title: `Badge ${i}`, body: 'b' });
+    }
     expect((await ctx.http().get('/v1/me').set(u.auth)).body.unreadNotifications).toBe(3);
     const p1 = await ctx.http().get('/v1/notifications?limit=2').set(u.auth).expect(200);
     expectContract(p1, '/notifications', 'get');
@@ -65,8 +89,24 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
     expect(prefs.body).toHaveLength(6);
     expect(prefs.body.find((p: any) => p.category === 'MARKETING').enabled).toBe(false);
     expect(prefs.body.find((p: any) => p.category === 'ATTENDANCE').enabled).toBe(true);
-    await ctx.http().put('/v1/me/notification-prefs').set(u.auth).send([{ category: 'PAYMENTS', enabled: false }, { category: 'MARKETING', enabled: true }]).expect(204);
-    expectProblem(await ctx.http().put('/v1/me/notification-prefs').set(u.auth).send([{ category: 'NOPE', enabled: true }]), 400, 'VALIDATION_FAILED');
+    await ctx
+      .http()
+      .put('/v1/me/notification-prefs')
+      .set(u.auth)
+      .send([
+        { category: 'PAYMENTS', enabled: false },
+        { category: 'MARKETING', enabled: true },
+      ])
+      .expect(204);
+    expectProblem(
+      await ctx
+        .http()
+        .put('/v1/me/notification-prefs')
+        .set(u.auth)
+        .send([{ category: 'NOPE', enabled: true }]),
+      400,
+      'VALIDATION_FAILED',
+    );
     const after = (await ctx.http().get('/v1/me/notification-prefs').set(u.auth)).body;
     expect(after.find((p: any) => p.category === 'PAYMENTS').enabled).toBe(false);
     const before = push.outbox.length;
@@ -100,10 +140,22 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
     expect(push.outbox.length).toBe(before + 1);
     await job!.remove();
     // same-day cancellation is exempt
-    const c = await svc.notify({ userId: u.userId, event: 'SESSION_CANCELLED', title: 'Cancelled today', body: 'b', sameDay: true });
+    const c = await svc.notify({
+      userId: u.userId,
+      event: 'SESSION_CANCELLED',
+      title: 'Cancelled today',
+      body: 'b',
+      sameDay: true,
+    });
     expect(c.sent).toContain('PUSH');
     expect(c.deferred).toEqual([]);
-    const later = await svc.notify({ userId: u.userId, event: 'SESSION_CANCELLED', title: 'Cancelled tomorrow', body: 'b', sameDay: false });
+    const later = await svc.notify({
+      userId: u.userId,
+      event: 'SESSION_CANCELLED',
+      title: 'Cancelled tomorrow',
+      body: 'b',
+      sameDay: false,
+    });
     expect(later.deferred).toEqual(['PUSH']);
     for (const j of await q.getDelayed()) if (j.data.userId === u.userId) await j.remove();
   });
@@ -112,7 +164,13 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
     night();
     const u = await userWithDevice();
     const q = ctx.app.get((await import('../src/jobs/queues')).QueueService).queue(NOTIFICATIONS_QUEUE);
-    const r = await svc.notify({ userId: u.userId, event: 'ATTENDANCE_MARKED', title: 'x', body: 'y', expiresAt: new Date(ctx.clock.now().getTime() + 3600_000) });
+    const r = await svc.notify({
+      userId: u.userId,
+      event: 'ATTENDANCE_MARKED',
+      title: 'x',
+      body: 'y',
+      expiresAt: new Date(ctx.clock.now().getTime() + 3600_000),
+    });
     expect(r.deferred).toEqual([]);
     expect((await q.getDelayed()).some((j) => j.data.userId === u.userId)).toBe(false);
   });
@@ -120,8 +178,20 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
   it('dedupeKey delivers once', async () => {
     noon();
     const u = await userWithDevice();
-    const a = await svc.notify({ userId: u.userId, event: 'BADGE_EARNED', title: 'b', body: 'b', dedupeKey: `t:${u.userId}` });
-    const b = await svc.notify({ userId: u.userId, event: 'BADGE_EARNED', title: 'b', body: 'b', dedupeKey: `t:${u.userId}` });
+    const a = await svc.notify({
+      userId: u.userId,
+      event: 'BADGE_EARNED',
+      title: 'b',
+      body: 'b',
+      dedupeKey: `t:${u.userId}`,
+    });
+    const b = await svc.notify({
+      userId: u.userId,
+      event: 'BADGE_EARNED',
+      title: 'b',
+      body: 'b',
+      dedupeKey: `t:${u.userId}`,
+    });
     expect(a.skipped).toBe(false);
     expect(b.skipped).toBe(true);
   });
@@ -130,14 +200,37 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
     noon();
     const coach = await makeVenueCoach(ctx);
     const parent = await makeParent(ctx);
-    await ctx.http().post('/v1/me/devices').set(parent.auth).send({ platform: 'ios', pushToken: `tok-${parent.userId}` }).expect(204);
-    const kid1 = await makeChild(ctx, parent); const kid2 = await makeChild(ctx, parent, { firstName: 'Tara' });
-    const b = (await ctx.http().post('/v1/batches').set(coach.auth).send(batchBody(coach.venueId, { startDate: new Date(Date.now() - 86_400_000).toISOString().slice(0, 10) }))).body;
-    const soon = await ctx.prisma.sessions.findFirstOrThrow({ where: { batch_id: b.id }, orderBy: { starts_at: 'asc' } });
+    await ctx
+      .http()
+      .post('/v1/me/devices')
+      .set(parent.auth)
+      .send({ platform: 'ios', pushToken: `tok-${parent.userId}` })
+      .expect(204);
+    const kid1 = await makeChild(ctx, parent);
+    const kid2 = await makeChild(ctx, parent, { firstName: 'Tara' });
+    const b = (
+      await ctx
+        .http()
+        .post('/v1/batches')
+        .set(coach.auth)
+        .send(batchBody(coach.venueId, { startDate: new Date(Date.now() - 86_400_000).toISOString().slice(0, 10) }))
+    ).body;
+    const soon = await ctx.prisma.sessions.findFirstOrThrow({
+      where: { batch_id: b.id },
+      orderBy: { starts_at: 'asc' },
+    });
     // move one session to 90 minutes from the frozen "now" and one far away
     const now = ctx.clock.now();
-    await ctx.prisma.sessions.update({ where: { id: soon.id }, data: { starts_at: new Date(now.getTime() + 90 * 60_000), ends_at: new Date(now.getTime() + 180 * 60_000) } });
-    await ctx.prisma.session_participants.createMany({ data: [{ session_id: soon.id, player_id: kid1.id }, { session_id: soon.id, player_id: kid2.id }] });
+    await ctx.prisma.sessions.update({
+      where: { id: soon.id },
+      data: { starts_at: new Date(now.getTime() + 90 * 60_000), ends_at: new Date(now.getTime() + 180 * 60_000) },
+    });
+    await ctx.prisma.session_participants.createMany({
+      data: [
+        { session_id: soon.id, player_id: kid1.id },
+        { session_id: soon.id, player_id: kid2.id },
+      ],
+    });
     const before = push.outbox.length;
     const r1 = await svc.sendSessionReminders();
     expect(r1.sent).toBe(1); // one parent, two kids
@@ -147,7 +240,9 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
     expect(r2.sent).toBe(0); // idempotent
     // cancelled sessions are not reminded
     await ctx.prisma.sessions.update({ where: { id: soon.id }, data: { status: 'CANCELLED' } });
-    await ctx.app.get((await import('../src/common/redis.service')).RedisService).client.del(`notif:dedupe:reminder:${soon.id}:${parent.userId}`);
+    await ctx.app
+      .get((await import('../src/common/redis.service')).RedisService)
+      .client.del(`notif:dedupe:reminder:${soon.id}:${parent.userId}`);
     expect((await svc.sendSessionReminders()).sent).toBe(0);
   });
 });

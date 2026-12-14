@@ -1,5 +1,10 @@
 /** Minimal single-page A4 PDF (Helvetica, text only). Enough for invoices and statements without a PDF dependency. */
-export interface PdfLine { text: string; size?: number; bold?: boolean; gap?: number }
+export interface PdfLine {
+  text: string;
+  size?: number;
+  bold?: boolean;
+  gap?: number;
+}
 
 const esc = (s: string) => s.replace(/[^\x20-\x7e]/g, '?').replace(/([\\()])/g, '\\$1');
 
@@ -22,7 +27,10 @@ export function simplePdf(lines: PdfLine[]): Buffer {
   ];
   let out = '%PDF-1.4\n';
   const offsets: number[] = [];
-  objs.forEach((o, i) => { offsets.push(Buffer.byteLength(out)); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  objs.forEach((o, i) => {
+    offsets.push(Buffer.byteLength(out));
+    out += `${i + 1} 0 obj\n${o}\nendobj\n`;
+  });
   const xref = Buffer.byteLength(out);
   out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
   out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;

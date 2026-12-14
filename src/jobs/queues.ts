@@ -7,8 +7,12 @@ export const SYSTEM_QUEUE = 'system';
 export function redisConnection() {
   const u = new URL(env.redisUrl);
   return {
-    host: u.hostname, port: Number(u.port || 6379), password: u.password ? decodeURIComponent(u.password) : undefined,
-    username: u.username || undefined, maxRetriesPerRequest: null as null, keyPrefix: undefined,
+    host: u.hostname,
+    port: Number(u.port || 6379),
+    password: u.password ? decodeURIComponent(u.password) : undefined,
+    username: u.username || undefined,
+    maxRetriesPerRequest: null as null,
+    keyPrefix: undefined,
   };
 }
 
@@ -18,8 +22,13 @@ export class QueueService implements OnModuleDestroy {
   private queues = new Map<string, Queue>();
   queue(name: string): Queue {
     let q = this.queues.get(name);
-    if (!q) { q = new Queue(name, { connection: redisConnection(), prefix: `${env.redisPrefix}bull` }); this.queues.set(name, q); }
+    if (!q) {
+      q = new Queue(name, { connection: redisConnection(), prefix: `${env.redisPrefix}bull` });
+      this.queues.set(name, q);
+    }
     return q;
   }
-  async onModuleDestroy() { await Promise.all([...this.queues.values()].map((q) => q.close())); }
+  async onModuleDestroy() {
+    await Promise.all([...this.queues.values()].map((q) => q.close()));
+  }
 }

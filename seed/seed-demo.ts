@@ -12,9 +12,14 @@ async function main() {
     const snaps = await new LeaderboardsService(prisma as any, new Clock(), null as any).snapshotAll();
     console.log(`leaderboard snapshots: ${snaps}`);
     console.log(JSON.stringify(r));
-    console.log(`demo logins (OTP 123456 in mock mode): student ${DEMO_LOGINS.student}, parent ${DEMO_LOGINS.parent} (2 children), coach ${DEMO_LOGINS.coach} (Ravi Kumar, volleyball), admin ${DEMO_LOGINS.admin}`);
+    console.log(
+      `demo logins (OTP 123456 in mock mode): student ${DEMO_LOGINS.student}, parent ${DEMO_LOGINS.parent} (2 children), coach ${DEMO_LOGINS.coach} (Ravi Kumar, volleyball), admin ${DEMO_LOGINS.admin}`,
+    );
   } finally {
     await prisma.$disconnect();
   }
 }
-main().catch((e) => { console.error(e); process.exit(1); });
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

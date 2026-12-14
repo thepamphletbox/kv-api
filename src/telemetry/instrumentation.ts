@@ -30,8 +30,19 @@ import { resourceFromAttributes } from '@opentelemetry/resources';
 import { OTLPTraceExporter as OTLPHttpJsonTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { OTLPTraceExporter as OTLPProtoTraceExporter } from '@opentelemetry/exporter-trace-otlp-proto';
 import { NodeSDK } from '@opentelemetry/sdk-node';
-import { BatchSpanProcessor, ConsoleSpanExporter, SimpleSpanProcessor, type SpanExporter, type SpanProcessor } from '@opentelemetry/sdk-trace';
-import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION, ATTR_URL_PATH, ATTR_URL_QUERY } from '@opentelemetry/semantic-conventions';
+import {
+  BatchSpanProcessor,
+  ConsoleSpanExporter,
+  SimpleSpanProcessor,
+  type SpanExporter,
+  type SpanProcessor,
+} from '@opentelemetry/sdk-trace';
+import {
+  ATTR_SERVICE_NAME,
+  ATTR_SERVICE_VERSION,
+  ATTR_URL_PATH,
+  ATTR_URL_QUERY,
+} from '@opentelemetry/semantic-conventions';
 import { PrismaInstrumentation } from '@prisma/instrumentation';
 import { RedactingSpanProcessor, redactPath, redactUrl, redisStatement, SENSITIVE_QUERY_PARAMS } from './redact';
 
@@ -42,11 +53,15 @@ let sdk: NodeSDK | undefined;
 
 export function telemetryEnabled(): boolean {
   if (process.env.OTEL_SDK_DISABLED?.toLowerCase() === 'true') return false;
-  const exporters = [process.env.OTEL_TRACES_EXPORTER, process.env.OTEL_LOGS_EXPORTER, process.env.OTEL_METRICS_EXPORTER];
+  const exporters = [
+    process.env.OTEL_TRACES_EXPORTER,
+    process.env.OTEL_LOGS_EXPORTER,
+    process.env.OTEL_METRICS_EXPORTER,
+  ];
   return Boolean(
     process.env.OTEL_EXPORTER_OTLP_ENDPOINT ||
-      process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ||
-      exporters.some((e) => e && e !== 'none'),
+    process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT ||
+    exporters.some((e) => e && e !== 'none'),
   );
 }
 
@@ -67,18 +82,28 @@ function configureEnv(): void {
  * to NodeSDK replaces its own env-built ones, so they are built here.
  */
 function spanProcessorsFromEnv(): SpanProcessor[] {
-  const names = new Set((process.env.OTEL_TRACES_EXPORTER || 'otlp').split(',').map((n) => n.trim()).filter(Boolean));
+  const names = new Set(
+    (process.env.OTEL_TRACES_EXPORTER || 'otlp')
+      .split(',')
+      .map((n) => n.trim())
+      .filter(Boolean),
+  );
   if (names.has('none')) return [];
   const processors: SpanProcessor[] = [new RedactingSpanProcessor()];
   for (const name of names) {
     if (name === 'console') {
       processors.push(new SimpleSpanProcessor({ exporter: new ConsoleSpanExporter() }));
     } else if (name === 'otlp') {
-      const protocol = (process.env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL || process.env.OTEL_EXPORTER_OTLP_PROTOCOL || 'http/protobuf').trim();
+      const protocol = (
+        process.env.OTEL_EXPORTER_OTLP_TRACES_PROTOCOL ||
+        process.env.OTEL_EXPORTER_OTLP_PROTOCOL ||
+        'http/protobuf'
+      ).trim();
       if (protocol !== 'http/protobuf' && protocol !== 'http/json') {
         console.warn('OTLP traces protocol "%s" is not supported here; using http/protobuf', protocol);
       }
-      const exporter: SpanExporter = protocol === 'http/json' ? new OTLPHttpJsonTraceExporter() : new OTLPProtoTraceExporter();
+      const exporter: SpanExporter =
+        protocol === 'http/json' ? new OTLPHttpJsonTraceExporter() : new OTLPProtoTraceExporter();
       processors.push(new BatchSpanProcessor({ exporter }));
     } else {
       console.warn('Unsupported OTEL_TRACES_EXPORTER "%s" (use otlp, console or none)', name);

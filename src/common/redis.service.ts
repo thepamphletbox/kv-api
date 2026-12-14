@@ -5,7 +5,11 @@ import { AppError } from './problem';
 
 @Injectable()
 export class RedisService implements OnModuleDestroy {
-  readonly client = new Redis(env.redisUrl, { keyPrefix: env.redisPrefix, maxRetriesPerRequest: 2, lazyConnect: false });
+  readonly client = new Redis(env.redisUrl, {
+    keyPrefix: env.redisPrefix,
+    maxRetriesPerRequest: 2,
+    lazyConnect: false,
+  });
 
   /** Fixed-window counter. Throws RATE_LIMITED when the count exceeds `limit` inside `windowSec`. */
   async hit(key: string, limit: number, windowSec: number, detail = 'Too many requests'): Promise<number> {
@@ -17,5 +21,7 @@ export class RedisService implements OnModuleDestroy {
     }
     return n;
   }
-  async onModuleDestroy() { await this.client.quit().catch(() => undefined); }
+  async onModuleDestroy() {
+    await this.client.quit().catch(() => undefined);
+  }
 }

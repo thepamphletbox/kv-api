@@ -10,7 +10,12 @@ export const REFRESH_TTL_DAYS = 30;
 @Injectable()
 export class TokenService {
   signAccess(userId: string, sid: string): string {
-    return jwt.sign({ sid }, env.jwtSecret, { subject: userId, expiresIn: ACCESS_TTL_SEC, algorithm: 'HS256', issuer: 'kv-api' });
+    return jwt.sign({ sid }, env.jwtSecret, {
+      subject: userId,
+      expiresIn: ACCESS_TTL_SEC,
+      algorithm: 'HS256',
+      issuer: 'kv-api',
+    });
   }
   verifyAccess(token: string): { sub: string; sid: string } {
     try {
@@ -21,6 +26,10 @@ export class TokenService {
       throw new AppError('UNAUTHORIZED', 'Invalid or expired access token');
     }
   }
-  newRefreshToken(): string { return randomBytes(48).toString('base64url'); }
-  hashRefresh(token: string): string { return createHash('sha256').update(token).digest('hex'); }
+  newRefreshToken(): string {
+    return randomBytes(48).toString('base64url');
+  }
+  hashRefresh(token: string): string {
+    return createHash('sha256').update(token).digest('hex');
+  }
 }

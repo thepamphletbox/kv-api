@@ -13,7 +13,10 @@ describe('time helpers', () => {
 });
 
 describe('BR-16 session generation', () => {
-  const sched = [{ weekday: 1, startTime: '18:00', durationMin: 90 }, { weekday: 3, startTime: '18:00', durationMin: 90 }];
+  const sched = [
+    { weekday: 1, startTime: '18:00', durationMin: 90 },
+    { weekday: 3, startTime: '18:00', durationMin: 90 },
+  ];
   const now = new Date('2026-03-02T00:00:00Z'); // Mon 05:30 IST
   it('covers 8 weeks from today', () => {
     const s = generateSessions(sched, '2026-01-01', null, now);
@@ -24,7 +27,8 @@ describe('BR-16 session generation', () => {
   });
   it('respects start/end dates and skips sessions already started', () => {
     expect(generateSessions(sched, '2026-03-09', '2026-03-15', now).map((x) => x.startsAt.toISOString())).toEqual([
-      '2026-03-09T12:30:00.000Z', '2026-03-11T12:30:00.000Z',
+      '2026-03-09T12:30:00.000Z',
+      '2026-03-11T12:30:00.000Z',
     ]);
     const late = new Date('2026-03-02T13:00:00Z'); // after Monday's session started
     expect(generateSessions(sched, '2026-01-01', '2026-03-04', late)).toHaveLength(1);
@@ -36,10 +40,26 @@ describe('BR-16 session generation', () => {
     expect(r).toHaveLength(2);
   });
   it('detects overlapping entries and labels schedules', () => {
-    expect(scheduleSelfOverlap([{ weekday: 1, startTime: '18:00', durationMin: 60 }, { weekday: 1, startTime: '18:30', durationMin: 60 }])).toMatch(/overlap/);
+    expect(
+      scheduleSelfOverlap([
+        { weekday: 1, startTime: '18:00', durationMin: 60 },
+        { weekday: 1, startTime: '18:30', durationMin: 60 },
+      ]),
+    ).toMatch(/overlap/);
     expect(scheduleSelfOverlap(sched)).toBeNull();
-    expect(scheduleLabel([{ weekday: 5, startTime: '18:00', durationMin: 120 }, { weekday: 1, startTime: '18:00', durationMin: 120 }, { weekday: 3, startTime: '18:00', durationMin: 120 }])).toBe('Mon · Wed · Fri  6–8 PM');
-    expect(scheduleLabel([{ weekday: 6, startTime: '07:00', durationMin: 90 }, { weekday: 2, startTime: '18:30', durationMin: 60 }])).toBe('Tue 6:30–7:30 PM · Sat 7–8:30 AM');
+    expect(
+      scheduleLabel([
+        { weekday: 5, startTime: '18:00', durationMin: 120 },
+        { weekday: 1, startTime: '18:00', durationMin: 120 },
+        { weekday: 3, startTime: '18:00', durationMin: 120 },
+      ]),
+    ).toBe('Mon · Wed · Fri  6–8 PM');
+    expect(
+      scheduleLabel([
+        { weekday: 6, startTime: '07:00', durationMin: 90 },
+        { weekday: 2, startTime: '18:30', durationMin: 60 },
+      ]),
+    ).toBe('Tue 6:30–7:30 PM · Sat 7–8:30 AM');
   });
 });
 
@@ -47,7 +67,11 @@ describe('BR-19 seats', () => {
   const now = new Date('2026-03-02T10:00:00Z');
   it('counts ACTIVE, OFFERED and live PENDING_PAYMENT holds only', () => {
     const rows = [
-      { status: 'ACTIVE' }, { status: 'OFFERED' }, { status: 'WAITLISTED' }, { status: 'CANCELLED' }, { status: 'LAPSED' },
+      { status: 'ACTIVE' },
+      { status: 'OFFERED' },
+      { status: 'WAITLISTED' },
+      { status: 'CANCELLED' },
+      { status: 'LAPSED' },
       { status: 'PENDING_PAYMENT', holdExpiresAt: new Date('2026-03-02T10:05:00Z') },
       { status: 'PENDING_PAYMENT', holdExpiresAt: new Date('2026-03-02T09:59:00Z') },
     ];

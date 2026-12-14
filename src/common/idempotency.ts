@@ -15,7 +15,10 @@ const TTL_MS = 24 * 3600 * 1000;
 function stableStringify(v: any): string {
   if (Array.isArray(v)) return `[${v.map(stableStringify).join(',')}]`;
   if (v && typeof v === 'object') {
-    return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableStringify(v[k])}`).join(',')}}`;
+    return `{${Object.keys(v)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${stableStringify(v[k])}`)
+      .join(',')}}`;
   }
   return JSON.stringify(v) ?? 'null';
 }
@@ -26,20 +29,29 @@ function stableStringify(v: any): string {
  */
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
-  constructor(private readonly reflector: Reflector, private readonly prisma: PrismaService, private readonly clock: Clock) {}
+  constructor(
+    private readonly reflector: Reflector,
+    private readonly prisma: PrismaService,
+    private readonly clock: Clock,
+  ) {}
 
   intercept(ctx: ExecutionContext, next: CallHandler): Observable<any> {
-    if (!this.reflector.getAllAndOverride<boolean>(IDEMPOTENT, [ctx.getHandler(), ctx.getClass()])) return next.handle();
+    if (!this.reflector.getAllAndOverride<boolean>(IDEMPOTENT, [ctx.getHandler(), ctx.getClass()]))
+      return next.handle();
     const req = ctx.switchToHttp().getRequest();
     const res = ctx.switchToHttp().getResponse();
     const raw = req.headers['idempotency-key'];
     if (typeof raw !== 'string' || raw.length < 8 || raw.length > 64) {
-      throw new AppError('VALIDATION_FAILED', 'Idempotency-Key header (8-64 chars) is required', 400, [{ field: 'Idempotency-Key', message: 'required' }]);
+      throw new AppError('VALIDATION_FAILED', 'Idempotency-Key header (8-64 chars) is required', 400, [
+        { field: 'Idempotency-Key', message: 'required' },
+      ]);
     }
     const userId: string | undefined = req.user?.id;
     if (!userId) throw new AppError('UNAUTHORIZED');
     const key = `${userId}:${raw}`;
-    const hash = createHash('sha256').update(`${req.method} ${req.route?.path ?? req.path}\n${stableStringify(req.body ?? {})}`).digest('hex');
+    const hash = createHash('sha256')
+      .update(`${req.method} ${req.route?.path ?? req.path}\n${stableStringify(req.body ?? {})}`)
+      .digest('hex');
 
     return from(this.claim(key, userId, hash)).pipe(
       mergeMap((replay) => {
@@ -50,7 +62,11 @@ export class IdempotencyInterceptor implements NestInterceptor {
         }
         return next.handle().pipe(
           mergeMap((body) => from(this.store(key, res.statusCode, body).then(() => body))),
-          catchError((err) => from(this.prisma.idempotency_keys.deleteMany({ where: { key } }).catch(() => undefined)).pipe(mergeMap(() => throwError(() => err)))),
+          catchError((err) =>
+            from(this.prisma.idempotency_keys.deleteMany({ where: { key } }).catch(() => undefined)).pipe(
+              mergeMap(() => throwError(() => err)),
+            ),
+          ),
         );
       }),
     );
@@ -70,8 +86,10 @@ export class IdempotencyInterceptor implements NestInterceptor {
         await this.prisma.idempotency_keys.deleteMany({ where: { key, created_at: row.created_at } });
         continue;
       }
-      if (row.request_hash !== hash) throw new AppError('CONFLICT', 'Idempotency-Key was already used with a different request', 409);
-      if (row.response_status == null) throw new AppError('CONFLICT', 'A request with this Idempotency-Key is still in progress', 409);
+      if (row.request_hash !== hash)
+        throw new AppError('CONFLICT', 'Idempotency-Key was already used with a different request', 409);
+      if (row.response_status == null)
+        throw new AppError('CONFLICT', 'A request with this Idempotency-Key is still in progress', 409);
       return { status: row.response_status, body: row.response_body };
     }
     throw new AppError('CONFLICT', 'Could not claim Idempotency-Key', 409);

@@ -12,8 +12,11 @@ export async function seedAdmin(prisma: PrismaClient) {
     create: { id: newId(), phone_e164: phone, name: 'Whistle-Up Admin', last_active_role: 'PLATFORM_ADMIN' },
   });
   await prisma.user_roles.upsert({
-    where: { user_id_role: { user_id: user.id, role: 'PLATFORM_ADMIN' } }, update: {}, create: { user_id: user.id, role: 'PLATFORM_ADMIN' },
+    where: { user_id_role: { user_id: user.id, role: 'PLATFORM_ADMIN' } },
+    update: {},
+    create: { user_id: user.id, role: 'PLATFORM_ADMIN' },
   });
-  if (!user.last_active_role) await prisma.users.update({ where: { id: user.id }, data: { last_active_role: 'PLATFORM_ADMIN' } });
+  if (!user.last_active_role)
+    await prisma.users.update({ where: { id: user.id }, data: { last_active_role: 'PLATFORM_ADMIN' } });
   return user.id;
 }

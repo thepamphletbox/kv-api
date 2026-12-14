@@ -83,7 +83,9 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | Tool | Version | Docs |
 | --- | --- | --- |
 | ESLint + typescript-eslint | 9.39, 8.74 | https://eslint.org/docs/latest/ |
-| Prettier | 3.10 | https://prettier.io/docs/ |
+| Prettier | 3.10 (enforced in CI; `.prettierignore` keeps the contract copy and migrations untouched) | https://prettier.io/docs/ |
+| husky | 9.1 | https://typicode.github.io/husky/ |
+| lint-staged | 17.7 | https://github.com/lint-staged/lint-staged |
 
 ## CI and local environment
 
@@ -102,8 +104,10 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | --- | --- |
 | `start:dev` | API with reload (`ts-node-dev`) |
 | `build`, `start`, `worker` | Compile, then run the API or the worker from `dist/` |
-| `lint`, `format` | ESLint; Prettier write |
+| `lint`, `format`, `format:check` | ESLint; Prettier write; Prettier check (CI and pre-push) |
 | `test`, `test:unit`, `test:e2e` | All tests; `src/` specs only; `test/` specs only |
+| `test:cov` | All tests with coverage and the threshold (CI) |
+| `prepare` | Installs the husky hooks (skipped when `NODE_ENV=production` or `CI=true`) |
 | `spec:sync` | Copies `../kv-kit/spec/api/openapi.yaml` into `spec/api/` |
 | `db:migrate`, `db:pull`, `prisma:generate` | Apply migrations; pull the schema; regenerate the client |
 | `seed:ref`, `seed:admin`, `seed:demo`, `seed:phase2`, `seed:volleyball` | Reference data, admin login, demo data sets |

@@ -13,12 +13,28 @@ export function marginMultiplier(games: { winnerPts: number; loserPts: number }[
   const avg = games.reduce((a, g) => a + Math.abs(g.winnerPts - g.loserPts), 0) / games.length;
   return 1 + 0.25 * Math.min(1, avg / (pointsPerGame * 0.5));
 }
-export interface SideInput { ratings: number[]; ratedMatches: number[] }
-export interface SideResult { before: number; expected: number; k: number; delta: number; perPlayer: { before: number; after: number }[] }
+export interface SideInput {
+  ratings: number[];
+  ratedMatches: number[];
+}
+export interface SideResult {
+  before: number;
+  expected: number;
+  k: number;
+  delta: number;
+  perPlayer: { before: number; after: number }[];
+}
 /** Team average rating; the side is provisional if any member is; each player gets the side's delta. */
-export function rateMatch(s1: SideInput, s2: SideInput, winnerSide: 1 | 2, games: { winnerPts: number; loserPts: number }[], pointsPerGame: number) {
+export function rateMatch(
+  s1: SideInput,
+  s2: SideInput,
+  winnerSide: 1 | 2,
+  games: { winnerPts: number; loserPts: number }[],
+  pointsPerGame: number,
+) {
   const avg = (a: number[]) => a.reduce((x, y) => x + y, 0) / a.length;
-  const r1 = avg(s1.ratings); const r2 = avg(s2.ratings);
+  const r1 = avg(s1.ratings);
+  const r2 = avg(s2.ratings);
   const mult = marginMultiplier(games, pointsPerGame);
   const one = (own: SideInput, ra: number, rb: number, won: boolean): SideResult => {
     const e = expectedScore(ra, rb);

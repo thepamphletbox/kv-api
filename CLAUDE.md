@@ -63,7 +63,9 @@ kv-kit's `spec/` is read-only from here, except `openapi.yaml` for contract chan
 
 - Commit subjects start with the ticket id from `../kv-kit/spec/BACKLOG.md` or the Phase 2 specs (`BE-42:`, `VB-BE-30/31:`, `U-BE-04:`) and say what changed. Cite rules and decisions by id (`BR-39`, `D-203`, `CC-42`) rather than restating them.
 - Domain rules must reproduce `../kv-kit/spec/seed/business-rule-test-cases.json` exactly (AGENTS-BE §5).
-- `npm test` runs unit and integration tests against a real Postgres and Redis (`khelveer_test`, Redis prefix `kvtest:`). Tests skip type checks, so also run `npx tsc --noEmit -p tsconfig.json`. Run `npm run lint` and `npm run build` before pushing; the PR workflow runs all four, plus gitleaks, Semgrep (fails on any finding) and ZAP.
+- `npm test` runs unit and integration tests against a real Postgres and Redis (`khelveer_test`, Redis prefix `kvtest:`). Tests skip type checks, so also run `npx tsc --noEmit -p tsconfig.json`. Run `npm run lint` and `npm run build` before pushing; the PR workflow runs these, `npm run format:check` and the tests with the coverage threshold (`jest.config.js`), plus gitleaks, Semgrep (fails on any finding) and ZAP.
+- Hooks: pre-commit formats and lints staged files and scans them with gitleaks; pre-push runs lint, format check and type-check. Don't bypass them with `--no-verify`.
+- Coverage must not drop below the threshold. Add tests with new code; never lower the threshold to make a change pass.
 - When the contract changes in kv-kit, run `npm run spec:sync` and commit `spec/api/openapi.yaml`: CI and the image use that copy.
 - Node 26.13.1 everywhere (`.nvmrc`, `engines`, Dockerfile, dev container). Change all four together.
 - Integration tests build the real app (`createTestApp`) and log in through OTP `123456`. Freeze the clock when a test depends on the date or weekday.

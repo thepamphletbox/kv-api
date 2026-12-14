@@ -5,7 +5,13 @@ import { PrismaService } from './prisma.service';
 import { TokenService } from '../modules/auth/token.service';
 
 export type Role = 'STUDENT' | 'PARENT' | 'COACH' | 'ACADEMY_ADMIN' | 'PLATFORM_ADMIN' | 'SELECTOR';
-export interface AuthUser { id: string; roles: Role[]; sid: string; activeRole?: Role; ageStatus?: string }
+export interface AuthUser {
+  id: string;
+  roles: Role[];
+  sid: string;
+  activeRole?: Role;
+  ageStatus?: string;
+}
 
 export const IS_PUBLIC = 'isPublic';
 export const Public = () => SetMetadata(IS_PUBLIC, true);
@@ -13,8 +19,9 @@ export const ROLES_KEY = 'roles';
 /** Require at least one of the roles (PRD §4 matrix). Enforced in RolesGuard, not in controllers. */
 export const Roles = (...roles: Role[]) => SetMetadata(ROLES_KEY, roles);
 
-export const CurrentUser = createParamDecorator((_d: unknown, ctx: ExecutionContext): AuthUser =>
-  ctx.switchToHttp().getRequest().user);
+export const CurrentUser = createParamDecorator(
+  (_d: unknown, ctx: ExecutionContext): AuthUser => ctx.switchToHttp().getRequest().user,
+);
 
 const ALL_ROLES: Role[] = ['STUDENT', 'PARENT', 'COACH', 'ACADEMY_ADMIN', 'PLATFORM_ADMIN', 'SELECTOR'];
 
@@ -29,12 +36,23 @@ export function teenPendingAllowed(method: string, path: string): boolean {
 /** Never for a teen: paying, AutoPay, refunds (the parent pays, D-206) and adult-only sign-ups (coach, academy, selector). */
 export function teenBlocked(method: string, path: string): boolean {
   if (method === 'GET') return false;
-  return path === '/payments/orders' || path.startsWith('/autopay/') || path === '/refunds' || path === '/coach/profile' || path === '/selector/apply' || (path === '/academies' && method === 'POST');
+  return (
+    path === '/payments/orders' ||
+    path.startsWith('/autopay/') ||
+    path === '/refunds' ||
+    path === '/coach/profile' ||
+    path === '/selector/apply' ||
+    (path === '/academies' && method === 'POST')
+  );
 }
 
 @Injectable()
 export class AuthGuard implements CanActivate {
-  constructor(private readonly reflector: Reflector, private readonly tokens: TokenService, private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly reflector: Reflector,
+    private readonly tokens: TokenService,
+    private readonly prisma: PrismaService,
+  ) {}
 
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
     if (this.reflector.getAllAndOverride<boolean>(IS_PUBLIC, [ctx.getHandler(), ctx.getClass()])) return true;
@@ -56,9 +74,18 @@ export class AuthGuard implements CanActivate {
     if (user.age_status !== 'ADULT') {
       // D-203..208: consent is server-enforced. A pending/suspended teen reaches only the onboarding and account endpoints;
       // every teen is kept off payment methods and adult-only onboarding.
-      const path = String(req.originalUrl ?? req.url ?? '').split('?')[0].replace(/^\/v1(?=\/)/, '');
+      const path = String(req.originalUrl ?? req.url ?? '')
+        .split('?')[0]
+        .replace(/^\/v1(?=\/)/, '');
       const blocked = user.age_status !== 'TEEN_ACTIVE' && !teenPendingAllowed(req.method, path);
-      if (blocked) throw new AppError('CONSENT_REQUIRED', user.age_status === 'TEEN_SUSPENDED' ? 'Your account is frozen: parent consent was withdrawn' : 'Parent approval is pending', 403);
+      if (blocked)
+        throw new AppError(
+          'CONSENT_REQUIRED',
+          user.age_status === 'TEEN_SUSPENDED'
+            ? 'Your account is frozen: parent consent was withdrawn'
+            : 'Parent approval is pending',
+          403,
+        );
       if (teenBlocked(req.method, path)) throw new AppError('TEEN_RESTRICTED', 'Not available on a teen account', 403);
     }
     req.user = { id: user.id, roles, sid: claims.sid, activeRole, ageStatus: user.age_status } satisfies AuthUser;
@@ -75,7 +102,8 @@ export class RolesGuard implements CanActivate {
     const user: AuthUser | undefined = ctx.switchToHttp().getRequest().user;
     if (!user) throw new AppError('UNAUTHORIZED');
     const effective = user.activeRole ? [user.activeRole] : user.roles;
-    if (!required.some((r) => effective.includes(r))) throw new AppError('FORBIDDEN', 'Your role cannot perform this action', 403);
+    if (!required.some((r) => effective.includes(r)))
+      throw new AppError('FORBIDDEN', 'Your role cannot perform this action', 403);
     return true;
   }
 }

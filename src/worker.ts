@@ -39,7 +39,11 @@ async function main() {
   const queues = app.get(QueueService);
   observeQueues([SYSTEM_QUEUE, SCHEDULED_QUEUE, NOTIFICATIONS_QUEUE].map((n) => queues.queue(n)));
   contextLogger('Worker').info(`kv-worker started (${SCHEDULED_JOBS.length} scheduled jobs)`);
-  const stop = async () => { await Promise.all([worker.close(), scheduled.close(), notifier.close()]); await app.close(); process.exit(0); };
+  const stop = async () => {
+    await Promise.all([worker.close(), scheduled.close(), notifier.close()]);
+    await app.close();
+    process.exit(0);
+  };
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);
 }

@@ -20,7 +20,10 @@ export class KycService {
     const u = await this.prisma.users.findUniqueOrThrow({ where: { id: userId } });
     if (u.kyc_status === 'PASSED') return { status: 'PASSED' as const };
     const s = await this.provider.start(userId);
-    await this.prisma.users.update({ where: { id: userId }, data: { kyc_status: 'PENDING', kyc_ref: s.ref, updated_at: this.clock.now() } });
+    await this.prisma.users.update({
+      where: { id: userId },
+      data: { kyc_status: 'PENDING', kyc_ref: s.ref, updated_at: this.clock.now() },
+    });
     return { redirectUrl: s.redirectUrl, sdkToken: s.sdkToken, status: 'PENDING' as const };
   }
 
@@ -29,7 +32,12 @@ export class KycService {
     const ev = this.provider.parseWebhook(raw, signature);
     const first = await this.redis.client.set(`wh:kyc:${ev.eventId}`, '1', 'EX', 7 * 86400, 'NX');
     if (first !== 'OK') return { received: true, duplicate: true };
-    try { await this.apply(ev.ref, ev.status); } catch (e) { await this.redis.client.del(`wh:kyc:${ev.eventId}`); throw e; }
+    try {
+      await this.apply(ev.ref, ev.status);
+    } catch (e) {
+      await this.redis.client.del(`wh:kyc:${ev.eventId}`);
+      throw e;
+    }
     return { received: true };
   }
 
@@ -39,9 +47,13 @@ export class KycService {
     if (u.kyc_status === 'PASSED') return; // a late FAILED never downgrades a passed identity
     await this.prisma.users.update({ where: { id: u.id }, data: { kyc_status: status, updated_at: this.clock.now() } });
     await this.notifications.notify({
-      userId: u.id, event: status === 'PASSED' ? 'KYC_PASSED' : 'KYC_FAILED',
+      userId: u.id,
+      event: status === 'PASSED' ? 'KYC_PASSED' : 'KYC_FAILED',
       title: status === 'PASSED' ? 'Identity verified' : 'Identity verification failed',
-      body: status === 'PASSED' ? 'Your identity check is complete.' : 'We could not verify your identity. Please try again.',
+      body:
+        status === 'PASSED'
+          ? 'Your identity check is complete.'
+          : 'We could not verify your identity. Please try again.',
     });
   }
 }

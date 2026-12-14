@@ -10,11 +10,13 @@ import { parse } from '../../common/validation';
 import { resolveCity } from './geo';
 import { cityDto } from '../me/presenters';
 
-const sportRequestSchema = z.object({
-  sportCode: z.string().min(1).optional(),
-  sportName: z.string().trim().min(2).max(80).optional(),
-  cityId: z.string().uuid().optional(),
-}).refine((v) => v.sportCode || v.sportName, { message: 'sportCode or sportName is required', path: ['sportName'] });
+const sportRequestSchema = z
+  .object({
+    sportCode: z.string().min(1).optional(),
+    sportName: z.string().trim().min(2).max(80).optional(),
+    cityId: z.string().uuid().optional(),
+  })
+  .refine((v) => v.sportCode || v.sportName, { message: 'sportCode or sportName is required', path: ['sportName'] });
 
 const MAX_BYTES = 10 * 1024 * 1024;
 const uploadSchema = z.object({
@@ -36,7 +38,10 @@ export class ReferenceService {
 
   /** Onboarding: nearest active city to a position and whether it is inside the supported radius. */
   async resolveGeo(lat: unknown, lng: unknown) {
-    const q = parse(z.object({ lat: z.coerce.number().min(-90).max(90), lng: z.coerce.number().min(-180).max(180) }), { lat, lng });
+    const q = parse(z.object({ lat: z.coerce.number().min(-90).max(90), lng: z.coerce.number().min(-180).max(180) }), {
+      lat,
+      lng,
+    });
     return resolveCity(this.prisma, q.lat, q.lng);
   }
 
@@ -48,7 +53,9 @@ export class ReferenceService {
   /** Sports catalogue; with cityId adds coach counts and BR-01 availability. */
   async sports(cityId?: string) {
     if (cityId && !z.string().uuid().safeParse(cityId).success) {
-      throw new AppError('VALIDATION_FAILED', 'cityId must be a uuid', 400, [{ field: 'cityId', message: 'invalid uuid' }]);
+      throw new AppError('VALIDATION_FAILED', 'cityId must be a uuid', 400, [
+        { field: 'cityId', message: 'invalid uuid' },
+      ]);
     }
     const rows = await this.prisma.sports.findMany({
       where: { enabled: true },
@@ -79,12 +86,19 @@ export class ReferenceService {
       enabled: s.enabled,
       scoringEnabled: s.scoring_enabled,
       venueTypes: s.venue_types,
-      skills: s.sport_skills.map((k) => ({ code: k.code, label: k.label, sortOrder: k.sort_order, optional: k.optional })),
+      skills: s.sport_skills.map((k) => ({
+        code: k.code,
+        label: k.label,
+        sortOrder: k.sort_order,
+        optional: k.optional,
+      })),
       attributes: s.attributes,
-      ...(cityId ? {
-        cityCoachCount: counts.get(s.code) ?? 0,
-        availableInCity: (counts.get(s.code) ?? 0) >= min || forced.has(s.code),
-      } : {}),
+      ...(cityId
+        ? {
+            cityCoachCount: counts.get(s.code) ?? 0,
+            availableInCity: (counts.get(s.code) ?? 0) >= min || forced.has(s.code),
+          }
+        : {}),
     }));
   }
 
@@ -103,7 +117,12 @@ export class ReferenceService {
       throw new AppError('VALIDATION_FAILED', 'Unknown city', 422, [{ field: 'cityId', message: 'unknown city' }]);
     }
     const dup = await this.prisma.sport_requests.findFirst({
-      where: { user_id: userId, sport_code: b.sportCode ?? null, sport_name: b.sportName ?? null, city_id: b.cityId ?? null },
+      where: {
+        user_id: userId,
+        sport_code: b.sportCode ?? null,
+        sport_name: b.sportName ?? null,
+        city_id: b.cityId ?? null,
+      },
     });
     if (dup) return { id: dup.id };
     const id = newId();
@@ -116,7 +135,9 @@ export class ReferenceService {
   async presignUpload(userId: string, body: unknown) {
     const b = parse(uploadSchema, body);
     if (b.purpose !== 'CREDENTIAL' && b.contentType === 'application/pdf') {
-      throw new AppError('VALIDATION_FAILED', 'PDF is only allowed for credentials', 422, [{ field: 'contentType', message: 'PDF only for CREDENTIAL' }]);
+      throw new AppError('VALIDATION_FAILED', 'PDF is only allowed for credentials', 422, [
+        { field: 'contentType', message: 'PDF only for CREDENTIAL' },
+      ]);
     }
     const key = `${b.purpose.toLowerCase()}/${userId}/${newId()}.${EXT[b.contentType]}`;
     const signed = await this.storage.presignPut(key, b.contentType, b.sizeBytes, UPLOAD_TTL_SEC);

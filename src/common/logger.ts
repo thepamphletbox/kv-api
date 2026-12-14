@@ -65,11 +65,21 @@ export function contextLogger(context: string) {
  * main.ts and worker.ts.
  */
 export class WinstonNestLogger implements LoggerService {
-  log(message: unknown, ...params: unknown[]) { this.write('info', message, params); }
-  warn(message: unknown, ...params: unknown[]) { this.write('warn', message, params); }
-  debug(message: unknown, ...params: unknown[]) { this.write('debug', message, params); }
-  verbose(message: unknown, ...params: unknown[]) { this.write('verbose', message, params); }
-  fatal(message: unknown, ...params: unknown[]) { this.write('error', message, params); }
+  log(message: unknown, ...params: unknown[]) {
+    this.write('info', message, params);
+  }
+  warn(message: unknown, ...params: unknown[]) {
+    this.write('warn', message, params);
+  }
+  debug(message: unknown, ...params: unknown[]) {
+    this.write('debug', message, params);
+  }
+  verbose(message: unknown, ...params: unknown[]) {
+    this.write('verbose', message, params);
+  }
+  fatal(message: unknown, ...params: unknown[]) {
+    this.write('error', message, params);
+  }
 
   error(message: unknown, ...params: unknown[]) {
     // Nest passes (message, stack?, context?)

@@ -4,5 +4,10 @@ import { BookingsModule } from '../bookings/bookings.module';
 import { AttendanceController } from './attendance.controller';
 import { AttendanceService } from './attendance.service';
 
-@Module({ imports: [BatchesModule, BookingsModule], controllers: [AttendanceController], providers: [AttendanceService], exports: [AttendanceService] })
+@Module({
+  imports: [BatchesModule, BookingsModule],
+  controllers: [AttendanceController],
+  providers: [AttendanceService],
+  exports: [AttendanceService],
+})
 export class AttendanceModule {}

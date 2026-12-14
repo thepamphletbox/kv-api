@@ -6,7 +6,7 @@ on:
     branches: [main]
   schedule:
     # Weekly full scan picks up rules added to the Semgrep registry since the last PR
-    - cron: "0 3 * * 1"
+    - cron: '0 3 * * 1'
 
 permissions:
   contents: read

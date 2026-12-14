@@ -21,15 +21,25 @@ describe('quiet hours (21:30-07:30 IST)', () => {
 
 describe('template registry follows the PRD §10 matrix', () => {
   it.each([
-    ['COACH_VERIFIED', ['PUSH', 'SMS', 'INBOX']], ['COACH_REJECTED', ['PUSH', 'SMS', 'INBOX']],
-    ['SESSION_REMINDER', ['PUSH']], ['SESSION_CANCELLED', ['PUSH', 'SMS', 'INBOX']], ['WAITLIST_OFFER', ['PUSH', 'SMS', 'INBOX']],
-    ['PAYMENT_SUCCESS', ['PUSH', 'INBOX']], ['RENEWAL_DUE', ['PUSH', 'INBOX', 'WHATSAPP']], ['AUTOPAY_UPCOMING', ['PUSH', 'SMS']],
-    ['ATTENDANCE_MARKED', ['PUSH']], ['ASSESSMENT_NEW', ['PUSH', 'INBOX']], ['REVIEW_PROMPT', ['PUSH', 'INBOX']],
-    ['MESSAGE_NEW', ['PUSH']], ['PAYOUT_SENT', ['PUSH', 'INBOX']], ['BADGE_EARNED', ['PUSH', 'INBOX']],
+    ['COACH_VERIFIED', ['PUSH', 'SMS', 'INBOX']],
+    ['COACH_REJECTED', ['PUSH', 'SMS', 'INBOX']],
+    ['SESSION_REMINDER', ['PUSH']],
+    ['SESSION_CANCELLED', ['PUSH', 'SMS', 'INBOX']],
+    ['WAITLIST_OFFER', ['PUSH', 'SMS', 'INBOX']],
+    ['PAYMENT_SUCCESS', ['PUSH', 'INBOX']],
+    ['RENEWAL_DUE', ['PUSH', 'INBOX', 'WHATSAPP']],
+    ['AUTOPAY_UPCOMING', ['PUSH', 'SMS']],
+    ['ATTENDANCE_MARKED', ['PUSH']],
+    ['ASSESSMENT_NEW', ['PUSH', 'INBOX']],
+    ['REVIEW_PROMPT', ['PUSH', 'INBOX']],
+    ['MESSAGE_NEW', ['PUSH']],
+    ['PAYOUT_SENT', ['PUSH', 'INBOX']],
+    ['BADGE_EARNED', ['PUSH', 'INBOX']],
   ])('%s -> %j', (event, channels) => {
     expect([...TEMPLATES[event].channels].sort()).toEqual([...(channels as string[])].sort());
   });
   it('every SMS channel has a DLT template id', () => {
-    for (const [event, t] of Object.entries(TEMPLATES)) if (t.channels.includes('SMS')) expect([event, !!t.smsTemplateId]).toEqual([event, true]);
+    for (const [event, t] of Object.entries(TEMPLATES))
+      if (t.channels.includes('SMS')) expect([event, !!t.smsTemplateId]).toEqual([event, true]);
   });
 });

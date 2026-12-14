@@ -8,11 +8,17 @@ type Event = 'batch.closed' | 'booking.cancelled' | 'account.deletion_requested'
 const handlers = new Map<string, Handler>();
 export const Hooks = {
   /** One handler per (event, owner): re-registering (e.g. a second Nest app in tests) replaces the old one. */
-  on(event: Event, owner: string, fn: Handler) { handlers.set(`${event}|${owner}`, fn); },
+  on(event: Event, owner: string, fn: Handler) {
+    handlers.set(`${event}|${owner}`, fn);
+  },
   async emit(event: Event, id: string) {
     for (const [k, fn] of handlers) {
       if (!k.startsWith(`${event}|`)) continue;
-      try { await fn(id); } catch (e) { log.error('hook failed', { hook: k, stack: (e as Error)?.stack ?? String(e) }); }
+      try {
+        await fn(id);
+      } catch (e) {
+        log.error('hook failed', { hook: k, stack: (e as Error)?.stack ?? String(e) });
+      }
     }
   },
 };

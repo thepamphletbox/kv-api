@@ -35,18 +35,28 @@ export class AuthService {
     const otp = await this.cfg.get('OTP', OTP_DEFAULTS);
     if (!throttlesOff()) {
       await this.redis.hit(`rl:otp-ip:${ip}`, ipLimit(30), 15 * 60, 'Too many OTP requests from this network');
-      await this.redis.hit(`rl:otp-send:${phone}`, otp.maxSendsPer15Min, 15 * 60, 'Too many OTP requests for this number');
+      await this.redis.hit(
+        `rl:otp-send:${phone}`,
+        otp.maxSendsPer15Min,
+        15 * 60,
+        'Too many OTP requests for this number',
+      );
     }
     const code = this.sender.generate();
     const key = `otp:${phone}`;
-    await this.redis.client.multi().hset(key, { h: otpHash(phone, code), attempts: 0 }).expire(key, otp.ttlSeconds).exec();
+    await this.redis.client
+      .multi()
+      .hset(key, { h: otpHash(phone, code), attempts: 0 })
+      .expire(key, otp.ttlSeconds)
+      .exec();
     await this.sender.send(toE164(phone), code);
     return { resendAfterSeconds: RESEND_AFTER_SECONDS };
   }
 
   async verify(phone: string, code: string, deviceId: string | undefined, ip: string) {
     const otp = await this.cfg.get('OTP', OTP_DEFAULTS);
-    if (!throttlesOff()) await this.redis.hit(`rl:otp-verify-ip:${ip}`, ipLimit(60), 15 * 60, 'Too many attempts from this network');
+    if (!throttlesOff())
+      await this.redis.hit(`rl:otp-verify-ip:${ip}`, ipLimit(60), 15 * 60, 'Too many attempts from this network');
     const key = `otp:${phone}`;
     const stored = await this.redis.client.hgetall(key);
     if (!stored.h) throw new AppError('OTP_EXPIRED', 'OTP expired or not requested', 400);
@@ -65,10 +75,16 @@ export class AuthService {
     if (user?.deleted_at || user?.is_suspended) throw new AppError('UNAUTHORIZED', 'Account unavailable', 401);
     if (!user) {
       try {
-        user = await this.prisma.users.create({ data: { id: newId(), phone_e164: e164 }, include: { user_roles: true } });
+        user = await this.prisma.users.create({
+          data: { id: newId(), phone_e164: e164 },
+          include: { user_roles: true },
+        });
       } catch (e: any) {
         if (e?.code !== 'P2002') throw e; // concurrent first login for the same number: use the winner's row
-        user = await this.prisma.users.findUniqueOrThrow({ where: { phone_e164: e164 }, include: { user_roles: true } });
+        user = await this.prisma.users.findUniqueOrThrow({
+          where: { phone_e164: e164 },
+          include: { user_roles: true },
+        });
       }
     }
     return this.issue(user.id, deviceId, user.user_roles.length === 0);
@@ -79,7 +95,10 @@ export class AuthService {
     const refreshToken = this.tokens.newRefreshToken();
     await this.prisma.refresh_tokens.create({
       data: {
-        id: sid, user_id: userId, token_hash: this.tokens.hashRefresh(refreshToken), device_id: deviceId ?? null,
+        id: sid,
+        user_id: userId,
+        token_hash: this.tokens.hashRefresh(refreshToken),
+        device_id: deviceId ?? null,
         expires_at: new Date(this.clock.now().getTime() + REFRESH_TTL_DAYS * 86400_000),
       },
     });
@@ -88,14 +107,22 @@ export class AuthService {
 
   /** Rotating refresh: each token works once. Presenting a revoked token revokes the whole family (theft signal). */
   async refresh(refreshToken: string) {
-    const row = await this.prisma.refresh_tokens.findFirst({ where: { token_hash: this.tokens.hashRefresh(refreshToken) } });
+    const row = await this.prisma.refresh_tokens.findFirst({
+      where: { token_hash: this.tokens.hashRefresh(refreshToken) },
+    });
     if (!row) throw new AppError('UNAUTHORIZED', 'Invalid refresh token');
     if (row.revoked_at) {
-      await this.prisma.refresh_tokens.updateMany({ where: { user_id: row.user_id, revoked_at: null }, data: { revoked_at: this.clock.now() } });
+      await this.prisma.refresh_tokens.updateMany({
+        where: { user_id: row.user_id, revoked_at: null },
+        data: { revoked_at: this.clock.now() },
+      });
       throw new AppError('UNAUTHORIZED', 'Refresh token already used');
     }
     if (row.expires_at <= this.clock.now()) throw new AppError('UNAUTHORIZED', 'Refresh token expired');
-    const claimed = await this.prisma.refresh_tokens.updateMany({ where: { id: row.id, revoked_at: null }, data: { revoked_at: this.clock.now() } });
+    const claimed = await this.prisma.refresh_tokens.updateMany({
+      where: { id: row.id, revoked_at: null },
+      data: { revoked_at: this.clock.now() },
+    });
     if (claimed.count !== 1) throw new AppError('UNAUTHORIZED', 'Refresh token already used');
     const user = await this.prisma.users.findUnique({ where: { id: row.user_id }, include: { user_roles: true } });
     if (!user || user.deleted_at || user.is_suspended) throw new AppError('UNAUTHORIZED', 'Account unavailable');
@@ -103,6 +130,9 @@ export class AuthService {
   }
 
   async logout(sid: string) {
-    await this.prisma.refresh_tokens.updateMany({ where: { id: sid, revoked_at: null }, data: { revoked_at: this.clock.now() } });
+    await this.prisma.refresh_tokens.updateMany({
+      where: { id: sid, revoked_at: null },
+      data: { revoked_at: this.clock.now() },
+    });
   }
 }

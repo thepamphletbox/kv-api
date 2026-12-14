@@ -6,7 +6,9 @@ import { OtpSender } from './otp.sender';
 export class MockOtpSender implements OtpSender {
   static readonly CODE = '123456';
   readonly outbox: { phone: string; code: string }[] = [];
-  generate() { return MockOtpSender.CODE; }
+  generate() {
+    return MockOtpSender.CODE;
+  }
   async send(phoneE164: string, code: string) {
     this.outbox.push({ phone: phoneE164, code });
     if (this.outbox.length > 100) this.outbox.shift();

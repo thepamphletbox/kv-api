@@ -17,7 +17,22 @@ import { VbScoringService } from './vb-scoring.service';
 import { SettleService } from './settle.service';
 
 @Module({
-  imports: [ScoresModule], controllers: [MatchesController, CompetitionsController, TeamsController],
-  providers: [ScorerService, SessionsService, CompetitionsService, SelectorService, MatchViewService, MatchesService, VolleyballService, TeamsService, RalliesService, VbScoringService, SettleService, PlayerStatsService], exports: [MatchViewService, SettleService, TeamsService],
+  imports: [ScoresModule],
+  controllers: [MatchesController, CompetitionsController, TeamsController],
+  providers: [
+    ScorerService,
+    SessionsService,
+    CompetitionsService,
+    SelectorService,
+    MatchViewService,
+    MatchesService,
+    VolleyballService,
+    TeamsService,
+    RalliesService,
+    VbScoringService,
+    SettleService,
+    PlayerStatsService,
+  ],
+  exports: [MatchViewService, SettleService, TeamsService],
 })
 export class MatchesModule {}

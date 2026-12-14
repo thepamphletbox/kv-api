@@ -1,0 +1,13 @@
+# Secret scan of the staged changes, then format and lint them (lint-staged).
+# CI runs the same checks (gitleaks.yml, pr.yml), so a skipped hook is still caught.
+
+if command -v gitleaks >/dev/null 2>&1; then
+  if ! gitleaks git --pre-commit --staged --redact --no-banner --config .gitleaks.toml; then
+    echo "gitleaks found a possible secret in the staged changes. Commit aborted."
+    exit 1
+  fi
+else
+  echo "gitleaks not installed: skipping the secret scan (CI still runs it). Install: brew install gitleaks"
+fi
+
+npx lint-staged

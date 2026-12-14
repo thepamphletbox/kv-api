@@ -1,0 +1,8 @@
+node_modules
+dist
+coverage
+package-lock.json
+# Copy of kv-kit's contract: must stay byte-identical (npm run spec:sync)
+spec/api/openapi.yaml
+# Applied migrations must never change
+prisma/migrations

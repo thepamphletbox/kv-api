@@ -12,7 +12,11 @@ export function weeklyOccurrences(start: Date, untilDate: string | undefined): D
 
 /** True when [start,end) hits the weekly pattern of a batch (only dates inside the batch's own date range count). */
 export function overlapsBatchPattern(
-  start: Date, end: Date, schedule: ScheduleEntry[], batchStart: string, batchEnd: string | null,
+  start: Date,
+  end: Date,
+  schedule: ScheduleEntry[],
+  batchStart: string,
+  batchEnd: string | null,
 ): boolean {
   // a slot can straddle midnight IST: test the day it starts on and the next day
   for (const day of [istDateOf(start), istDateOf(end)]) {

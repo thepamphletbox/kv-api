@@ -10,7 +10,8 @@ export function securityHeaders() {
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
     res.setHeader('Permissions-Policy', 'geolocation=(), camera=(), microphone=()');
-    if (!String(req.path).includes('/docs')) res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+    if (!String(req.path).includes('/docs'))
+      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
     if (env.isProd) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     if (!String(req.path).includes('/files/')) res.setHeader('Cache-Control', 'no-store'); // API data is per-user
     next();
@@ -21,8 +22,10 @@ export function securityHeaders() {
 export function assertProductionConfig() {
   if (!env.isProd) return;
   const problems: string[] = [];
-  if (env.jwtSecret.length < 32 || env.jwtSecret.includes('dev-only')) problems.push('JWT_SECRET must be a long random secret');
-  if ((process.env.PAYMENT_WEBHOOK_SECRET ?? 'mock-payment-secret') === 'mock-payment-secret') problems.push('PAYMENT_WEBHOOK_SECRET must be set');
+  if (env.jwtSecret.length < 32 || env.jwtSecret.includes('dev-only'))
+    problems.push('JWT_SECRET must be a long random secret');
+  if ((process.env.PAYMENT_WEBHOOK_SECRET ?? 'mock-payment-secret') === 'mock-payment-secret')
+    problems.push('PAYMENT_WEBHOOK_SECRET must be set');
   if (env.adapterMode === 'mock') problems.push('ADAPTER_MODE must be live');
   if (!process.env.CORS_ORIGINS) problems.push('CORS_ORIGINS must list the web origins');
   if (problems.length) throw new Error(`Unsafe production configuration: ${problems.join('; ')}`);
@@ -31,12 +34,19 @@ export function assertProductionConfig() {
 /** Shared bootstrap for main.ts and tests. */
 export function configureApp(app: INestApplication) {
   assertProductionConfig();
-  const origins = (process.env.CORS_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const origins = (process.env.CORS_ORIGINS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
   app.setGlobalPrefix('v1');
   app.use(securityHeaders());
   app.use(requestLogger());
   // bearer-token API: no cookies, so CORS is only a browser convenience; production lists origins explicitly
-  app.enableCors({ origin: origins.length ? origins : !env.isProd, exposedHeaders: ['X-Request-Id', 'Idempotent-Replayed'], maxAge: 600 });
+  app.enableCors({
+    origin: origins.length ? origins : !env.isProd,
+    exposedHeaders: ['X-Request-Id', 'Idempotent-Replayed'],
+    maxAge: 600,
+  });
   (app.getHttpAdapter().getInstance() as any).disable('x-powered-by');
   (app.getHttpAdapter().getInstance() as any).set('trust proxy', true);
   return app;

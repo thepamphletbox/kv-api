@@ -24,10 +24,21 @@ export const TEMPLATES: Record<string, Template> = {
   COACH_SUSPENDED: sys(['PUSH', 'SMS', 'INBOX'], { smsTemplateId: 'KV_COACH_SUSPENDED' }),
   KYC_PASSED: sys(['PUSH', 'INBOX']),
   KYC_FAILED: sys(['PUSH', 'INBOX']),
-  TRIAL_BOOKED: sys(['PUSH', 'INBOX', 'WHATSAPP'], { render: (v) => ({ title: 'Trial booked', body: `${v.player} has a trial for ${v.what} on ${v.when}.` }) }),
-  TRIAL_BOOKED_COACH: sys(['PUSH', 'INBOX'], { render: (v) => ({ title: 'New trial booking', body: `${v.player} booked a trial for ${v.what} on ${v.when}.` }) }),
+  TRIAL_BOOKED: sys(['PUSH', 'INBOX', 'WHATSAPP'], {
+    render: (v) => ({ title: 'Trial booked', body: `${v.player} has a trial for ${v.what} on ${v.when}.` }),
+  }),
+  TRIAL_BOOKED_COACH: sys(['PUSH', 'INBOX'], {
+    render: (v) => ({ title: 'New trial booking', body: `${v.player} booked a trial for ${v.what} on ${v.when}.` }),
+  }),
   ENROLMENT_CONFIRMED: sys(['PUSH', 'INBOX', 'WHATSAPP']),
-  SESSION_REMINDER: { channels: ['PUSH'], category: 'REMINDERS', render: (v) => ({ title: 'Session starting soon', body: `${v.what} starts at ${v.time}${v.venue ? ` at ${v.venue}` : ''}.` }) },
+  SESSION_REMINDER: {
+    channels: ['PUSH'],
+    category: 'REMINDERS',
+    render: (v) => ({
+      title: 'Session starting soon',
+      body: `${v.what} starts at ${v.time}${v.venue ? ` at ${v.venue}` : ''}.`,
+    }),
+  },
   SESSION_CANCELLED: sys(['PUSH', 'SMS', 'INBOX'], { smsTemplateId: 'KV_SESSION_CANCELLED' }), // quiet-hour exemption applies when same-day
   BOOKING_CANCELLED_BY_COACH: sys(['PUSH', 'SMS', 'INBOX'], { smsTemplateId: 'KV_SESSION_CANCELLED' }),
   BOOKING_CANCELLED: sys(['PUSH', 'INBOX']),

@@ -1,7 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
 import { AppError } from '../../common/problem';
-import { FundAccount, GatewayEvent, GatewayOrder, MandateCharge, PaymentGateway, PayoutTarget } from './payment-gateway';
+import {
+  FundAccount,
+  GatewayEvent,
+  GatewayOrder,
+  MandateCharge,
+  PaymentGateway,
+  PayoutTarget,
+} from './payment-gateway';
 
 export function maskPayout(t: PayoutTarget): string {
   if (t.method === 'BANK') return `XXXX${t.accountNumber.slice(-4)}`;
@@ -24,12 +31,16 @@ export class MockPaymentGateway implements PaymentGateway {
   readonly refunded: { gatewayPaymentId: string; amountPaise: number }[] = [];
   readonly cancelledMandates: string[] = [];
   async createMandate(enrolmentId: string, maxAmountPaise: number) {
-    return { mandateId: `mandate_mock_${createHash('sha256').update(`${enrolmentId}:${maxAmountPaise}`).digest('hex').slice(0, 14)}` };
+    return {
+      mandateId: `mandate_mock_${createHash('sha256').update(`${enrolmentId}:${maxAmountPaise}`).digest('hex').slice(0, 14)}`,
+    };
   }
   async chargeMandate(mandateId: string, amountPaise: number, receipt: string): Promise<MandateCharge> {
     const h = createHash('sha256').update(`${mandateId}:${receipt}:${amountPaise}`).digest('hex').slice(0, 14);
     const base = { orderId: `order_mock_${h}`, paymentId: `pay_mock_${h}` };
-    return this.failingMandates.has(mandateId) ? { ...base, status: 'failed', failureReason: 'Mandate debit declined (mock)' } : { ...base, status: 'captured' };
+    return this.failingMandates.has(mandateId)
+      ? { ...base, status: 'failed', failureReason: 'Mandate debit declined (mock)' }
+      : { ...base, status: 'captured' };
   }
   readonly payouts: { fundAccountRef: string; amountPaise: number; payoutId: string }[] = [];
   async payout(fundAccountRef: string, amountPaise: number, receipt: string) {
@@ -38,25 +49,53 @@ export class MockPaymentGateway implements PaymentGateway {
     this.payouts.push({ fundAccountRef, amountPaise, payoutId });
     return { payoutId };
   }
-  async cancelMandate(mandateId: string) { this.cancelledMandates.push(mandateId); }
+  async cancelMandate(mandateId: string) {
+    this.cancelledMandates.push(mandateId);
+  }
   async refund(gatewayPaymentId: string, amountPaise: number, receipt: string) {
     if (gatewayPaymentId.includes('refundfail')) throw new Error('Gateway refused the refund (mock)');
     this.refunded.push({ gatewayPaymentId, amountPaise });
-    return { refundId: `rfnd_mock_${createHash('sha256').update(`${gatewayPaymentId}:${receipt}:${amountPaise}`).digest('hex').slice(0, 14)}` };
+    return {
+      refundId: `rfnd_mock_${createHash('sha256').update(`${gatewayPaymentId}:${receipt}:${amountPaise}`).digest('hex').slice(0, 14)}`,
+    };
   }
-  private get secret() { return process.env.PAYMENT_WEBHOOK_SECRET ?? 'mock-payment-secret'; }
+  private get secret() {
+    return process.env.PAYMENT_WEBHOOK_SECRET ?? 'mock-payment-secret';
+  }
   async createOrder(amountPaise: number, receipt: string): Promise<GatewayOrder> {
-    return { orderId: `order_mock_${createHash('sha256').update(`${receipt}:${amountPaise}`).digest('hex').slice(0, 14)}`, keyId: process.env.PAYMENT_KEY_ID ?? 'rzp_test_mockkey' };
+    return {
+      orderId: `order_mock_${createHash('sha256').update(`${receipt}:${amountPaise}`).digest('hex').slice(0, 14)}`,
+      keyId: process.env.PAYMENT_KEY_ID ?? 'rzp_test_mockkey',
+    };
   }
-  signWebhook(rawBody: Buffer | string): string { return createHmac('sha256', this.secret).update(rawBody).digest('hex'); }
+  signWebhook(rawBody: Buffer | string): string {
+    return createHmac('sha256', this.secret).update(rawBody).digest('hex');
+  }
   verifyWebhook(rawBody: Buffer, signature: string | undefined): GatewayEvent {
     const expected = Buffer.from(this.signWebhook(rawBody), 'hex');
     const given = Buffer.from(signature ?? '', 'hex');
-    if (given.length !== expected.length || !timingSafeEqual(given, expected)) throw new AppError('UNAUTHORIZED', 'Invalid webhook signature', 401);
+    if (given.length !== expected.length || !timingSafeEqual(given, expected))
+      throw new AppError('UNAUTHORIZED', 'Invalid webhook signature', 401);
     let b: any;
-    try { b = JSON.parse(rawBody.toString('utf8')); } catch { throw new AppError('VALIDATION_FAILED', 'Malformed JSON', 400); }
+    try {
+      b = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      throw new AppError('VALIDATION_FAILED', 'Malformed JSON', 400);
+    }
     const p = b?.payload ?? {};
-    if (typeof b?.id !== 'string' || !['payment.captured', 'payment.failed'].includes(b?.event) || typeof p.orderId !== 'string') throw new AppError('VALIDATION_FAILED', 'Unsupported event', 400);
-    return { eventId: b.id, type: b.event, orderId: p.orderId, paymentId: String(p.paymentId ?? `pay_mock_${b.id}`), method: p.method, failureReason: p.reason };
+    if (
+      typeof b?.id !== 'string' ||
+      !['payment.captured', 'payment.failed'].includes(b?.event) ||
+      typeof p.orderId !== 'string'
+    )
+      throw new AppError('VALIDATION_FAILED', 'Unsupported event', 400);
+    return {
+      eventId: b.id,
+      type: b.event,
+      orderId: p.orderId,
+      paymentId: String(p.paymentId ?? `pay_mock_${b.id}`),
+      method: p.method,
+      failureReason: p.reason,
+    };
   }
 }

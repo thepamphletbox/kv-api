@@ -18,16 +18,21 @@ Or use the dev container (next section), which does all of this for you.
 Open the folder in VS Code and choose **Reopen in Container** (Dev Containers extension). It starts Node 26, Postgres+PostGIS 16, Redis 7 and a local Grafana stack (traces, logs, metrics on port 3000), then runs `.devcontainer/setup.sh`: `npm ci`, Prisma client, migrations, `seed:ref`, `seed:admin` and gitleaks. Start the API with `npm run start:dev` (port 3200 is forwarded). The container sets its own `DATABASE_URL` and `REDIS_URL`, publishes no host ports (no clash with kv-kit's stack on 5544/6390), and keeps its Linux `node_modules` in a volume so the host's copy is untouched. Keep `kv-kit` beside `kv-api`: the parent folder is mounted so `../kv-kit` resolves.
 
 ## Tests
-`npm test` runs unit + integration tests (391 today). Integration tests use their own database `khelveer_test` (created and migrated
+`npm test` runs unit + integration tests (391 today); `npm run test:cov` adds coverage and fails below the threshold in `jest.config.js`. Integration tests use their own database `khelveer_test` (created and migrated
 automatically) and the Redis prefix `kvtest:`; no setup needed beyond the running infra. Tests don't type-check (ts-jest
 `diagnostics: false`), so also run `npx tsc --noEmit -p tsconfig.json`.
 Contract tests validate responses against the OpenAPI contract (`test/support/contract.ts`): `../kv-kit/spec/api/openapi.yaml` when
 kv-kit sits beside this repo, else the copy in `spec/api/openapi.yaml` (CI and the image use the copy). Refresh the copy with
 `npm run spec:sync` whenever the contract changes; override the file with `OPENAPI_PATH`.
 
+## Git hooks and formatting
+`npm ci` installs husky hooks. Pre-commit: gitleaks on staged changes (install with `brew install gitleaks`), then Prettier and
+ESLint on staged files. Pre-push: lint, `npm run format:check` and the type-check. Format everything with `npm run format`.
+
 ## CI
-GitHub Actions (`.github/workflows/`): every PR runs lint, type-check, build, the full suite and an image build-and-boot test;
-`main` publishes the image to `ghcr.io/<repo>`; gitleaks, Semgrep and ZAP scan PRs, `main` and weekly. Details: [docs/TDD.md](docs/TDD.md) §12.
+GitHub Actions (`.github/workflows/`): every PR runs lint, Prettier check, type-check, build, the full suite with the coverage gate, and an image build-and-boot test;
+`main` publishes the image to `ghcr.io/thepamphletbox/kv-api`; gitleaks, Semgrep and ZAP scan PRs, `main` and weekly. gitleaks uses the
+`GITLEAKS_LICENSE` secret (required for organisation repos). Details: [docs/TDD.md](docs/TDD.md) §12.
 
 ## Observability
 Logs go through Winston (`src/common/logger.ts`): JSON in production, readable locally, with trace ids. Set

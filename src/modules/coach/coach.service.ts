@@ -19,15 +19,28 @@ const profileSchema = z.object({
   gstin: z.string().regex(GSTIN, 'Invalid GSTIN').optional(),
 });
 const PLAYING_LEVELS = ['CLUB', 'DISTRICT', 'STATE', 'NATIONAL', 'PRO', 'INTERNATIONAL'] as const;
-const coachSportSchema = z.object({
-  yearsCoaching: z.number().int().min(0).max(60),
-  playingLevel: z.enum(PLAYING_LEVELS).optional(),
-  specialisations: z.array(z.string().trim().min(1).max(40)).max(5).optional(),
-  headline: z.string().trim().max(60).optional(),
-  minAge: z.number().int().min(3).max(90).optional(),
-  maxAge: z.number().int().min(3).max(99).optional(),
-}).refine((v) => v.minAge == null || v.maxAge == null || v.minAge <= v.maxAge, { message: 'minAge must be <= maxAge', path: ['maxAge'] });
-const CREDENTIAL_TYPES = ['NIS', 'SAI', 'FEDERATION_LICENCE', 'PLAYING_CERTIFICATE', 'FIRST_AID', 'POLICE_VERIFICATION', 'OTHER'] as const;
+const coachSportSchema = z
+  .object({
+    yearsCoaching: z.number().int().min(0).max(60),
+    playingLevel: z.enum(PLAYING_LEVELS).optional(),
+    specialisations: z.array(z.string().trim().min(1).max(40)).max(5).optional(),
+    headline: z.string().trim().max(60).optional(),
+    minAge: z.number().int().min(3).max(90).optional(),
+    maxAge: z.number().int().min(3).max(99).optional(),
+  })
+  .refine((v) => v.minAge == null || v.maxAge == null || v.minAge <= v.maxAge, {
+    message: 'minAge must be <= maxAge',
+    path: ['maxAge'],
+  });
+const CREDENTIAL_TYPES = [
+  'NIS',
+  'SAI',
+  'FEDERATION_LICENCE',
+  'PLAYING_CERTIFICATE',
+  'FIRST_AID',
+  'POLICE_VERIFICATION',
+  'OTHER',
+] as const;
 const credentialSchema = z.object({
   sportCode: z.string().min(1).optional(),
   type: z.enum(CREDENTIAL_TYPES),
@@ -36,7 +49,10 @@ const credentialSchema = z.object({
   fileKey: z.string().min(1).max(300),
 });
 const payoutSchema = z.discriminatedUnion('method', [
-  z.object({ method: z.literal('UPI'), upiId: z.string().regex(/^[A-Za-z0-9._-]{2,64}@[A-Za-z]{2,32}$/, 'Invalid UPI id') }),
+  z.object({
+    method: z.literal('UPI'),
+    upiId: z.string().regex(/^[A-Za-z0-9._-]{2,64}@[A-Za-z]{2,32}$/, 'Invalid UPI id'),
+  }),
   z.object({
     method: z.literal('BANK'),
     accountNumber: z.string().regex(/^[0-9]{9,18}$/, 'Account number must be 9-18 digits'),
@@ -65,12 +81,20 @@ export class CoachService {
   /** Venue must be usable by this coach (own, or shared by their academy) and offer the sport. Throws 422 otherwise. */
   async assertVenueForSport(coach: { id: string; academy_id: string | null }, venueId: string, sportCode: string) {
     const v = await this.prisma.venues.findFirst({
-      where: { id: venueId, OR: [{ owner_coach_id: coach.id }, ...(coach.academy_id ? [{ academy_id: coach.academy_id }] : [])] },
+      where: {
+        id: venueId,
+        OR: [{ owner_coach_id: coach.id }, ...(coach.academy_id ? [{ academy_id: coach.academy_id }] : [])],
+      },
       include: { venue_sports: true },
     });
-    if (!v) throw new AppError('VALIDATION_FAILED', 'Unknown venue', 422, [{ field: 'venueId', message: 'not one of your venues' }]);
+    if (!v)
+      throw new AppError('VALIDATION_FAILED', 'Unknown venue', 422, [
+        { field: 'venueId', message: 'not one of your venues' },
+      ]);
     if (!v.venue_sports.some((x) => x.sport_code === sportCode)) {
-      throw new AppError('VALIDATION_FAILED', 'Venue does not offer this sport', 422, [{ field: 'venueId', message: `venue does not offer ${sportCode}` }]);
+      throw new AppError('VALIDATION_FAILED', 'Venue does not offer this sport', 422, [
+        { field: 'venueId', message: `venue does not offer ${sportCode}` },
+      ]);
     }
     return v;
   }
@@ -80,14 +104,31 @@ export class CoachService {
     const u = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
     const existing = await this.prisma.coaches.findUnique({ where: { user_id: user.id } });
     const displayName = b.displayName ?? existing?.display_name ?? u.name;
-    if (!displayName) throw new AppError('VALIDATION_FAILED', 'displayName is required', 400, [{ field: 'displayName', message: 'required' }]);
+    if (!displayName)
+      throw new AppError('VALIDATION_FAILED', 'displayName is required', 400, [
+        { field: 'displayName', message: 'required' },
+      ]);
     if (b.photoKey) await this.assertUpload(user.id, b.photoKey, ['AVATAR']);
-    const data = { display_name: displayName, bio: b.bio, languages: b.languages, photo_key: b.photoKey, gstin: b.gstin, updated_at: this.clock.now() };
+    const data = {
+      display_name: displayName,
+      bio: b.bio,
+      languages: b.languages,
+      photo_key: b.photoKey,
+      gstin: b.gstin,
+      updated_at: this.clock.now(),
+    };
     const coach = existing
       ? await this.prisma.coaches.update({ where: { id: existing.id }, data })
-      : await this.prisma.coaches.create({ data: { id: newId(), user_id: user.id, ...data, languages: b.languages ?? [] } });
-    await this.prisma.user_roles.upsert({ where: { user_id_role: { user_id: user.id, role: 'COACH' } }, update: {}, create: { user_id: user.id, role: 'COACH' } });
-    if (!u.last_active_role) await this.prisma.users.update({ where: { id: user.id }, data: { last_active_role: 'COACH' } });
+      : await this.prisma.coaches.create({
+          data: { id: newId(), user_id: user.id, ...data, languages: b.languages ?? [] },
+        });
+    await this.prisma.user_roles.upsert({
+      where: { user_id_role: { user_id: user.id, role: 'COACH' } },
+      update: {},
+      create: { user_id: user.id, role: 'COACH' },
+    });
+    if (!u.last_active_role)
+      await this.prisma.users.update({ where: { id: user.id }, data: { last_active_role: 'COACH' } });
     return this.self(coach.id);
   }
 
@@ -97,7 +138,14 @@ export class CoachService {
     if (b.photoKey) await this.assertUpload(user.id, b.photoKey, ['AVATAR']);
     await this.prisma.coaches.update({
       where: { id: coach.id },
-      data: { display_name: b.displayName, bio: b.bio, languages: b.languages, photo_key: b.photoKey, gstin: b.gstin, updated_at: this.clock.now() },
+      data: {
+        display_name: b.displayName,
+        bio: b.bio,
+        languages: b.languages,
+        photo_key: b.photoKey,
+        gstin: b.gstin,
+        updated_at: this.clock.now(),
+      },
     });
     return this.self(coach.id);
   }
@@ -114,42 +162,75 @@ export class CoachService {
     const current = await this.prisma.coach_sports.findMany({ where: { coach_id: coach.id } });
     const existing = current.find((s) => s.sport_code === sportCode);
     const max = await this.cfg.get<number>('MAX_SPORTS_PER_COACH', 5);
-    if (!existing && current.length >= max) throw new AppError('MAX_SPORTS_REACHED', `A coach can teach at most ${max} sports`, 422);
+    if (!existing && current.length >= max)
+      throw new AppError('MAX_SPORTS_REACHED', `A coach can teach at most ${max} sports`, 422);
     const data = {
-      years_coaching: b.yearsCoaching, playing_level: b.playingLevel ?? null, specialisations: b.specialisations ?? [],
-      headline: b.headline ?? null, min_age: b.minAge ?? null, max_age: b.maxAge ?? null,
+      years_coaching: b.yearsCoaching,
+      playing_level: b.playingLevel ?? null,
+      specialisations: b.specialisations ?? [],
+      headline: b.headline ?? null,
+      min_age: b.minAge ?? null,
+      max_age: b.maxAge ?? null,
     };
     await this.prisma.coach_sports.upsert({
       where: { coach_id_sport_code: { coach_id: coach.id, sport_code: sportCode } },
-      update: data, create: { coach_id: coach.id, sport_code: sportCode, ...data },
+      update: data,
+      create: { coach_id: coach.id, sport_code: sportCode, ...data },
     });
     return this.sportDto(coach.id, sportCode);
   }
 
   async deleteSport(user: AuthUser, sportCode: string) {
     const coach = await this.coachOf(user.id);
-    const cs = await this.prisma.coach_sports.findUnique({ where: { coach_id_sport_code: { coach_id: coach.id, sport_code: sportCode } } });
+    const cs = await this.prisma.coach_sports.findUnique({
+      where: { coach_id_sport_code: { coach_id: coach.id, sport_code: sportCode } },
+    });
     if (!cs) throw new AppError('NOT_FOUND', 'Sport not found on your profile', 404);
-    const active = await this.prisma.batches.count({ where: { coach_id: coach.id, sport_code: sportCode, status: { in: ['ACTIVE', 'PAUSED'] } } });
+    const active = await this.prisma.batches.count({
+      where: { coach_id: coach.id, sport_code: sportCode, status: { in: ['ACTIVE', 'PAUSED'] } },
+    });
     if (active) throw new AppError('ACTIVE_BATCHES_EXIST', 'Close your active batches for this sport first', 409);
-    await this.prisma.coach_sports.delete({ where: { coach_id_sport_code: { coach_id: coach.id, sport_code: sportCode } } });
+    await this.prisma.coach_sports.delete({
+      where: { coach_id_sport_code: { coach_id: coach.id, sport_code: sportCode } },
+    });
   }
 
   /** PRD §6.1: DRAFT|REJECTED -> SUBMITTED, needs BR-10 profile, a credential for the sport, KYC PASSED, payout account. */
   async submit(user: AuthUser, sportCode: string) {
     const coach = await this.coachOf(user.id);
-    const cs = await this.prisma.coach_sports.findUnique({ where: { coach_id_sport_code: { coach_id: coach.id, sport_code: sportCode } } });
+    const cs = await this.prisma.coach_sports.findUnique({
+      where: { coach_id_sport_code: { coach_id: coach.id, sport_code: sportCode } },
+    });
     if (!cs) throw new AppError('NOT_FOUND', 'Add this sport to your profile first', 404);
-    if (cs.status !== 'DRAFT' && cs.status !== 'REJECTED') throw new AppError('CONFLICT', `Cannot submit a ${cs.status} sport`, 409);
+    if (cs.status !== 'DRAFT' && cs.status !== 'REJECTED')
+      throw new AppError('CONFLICT', `Cannot submit a ${cs.status} sport`, 409);
     const missing = await this.missingForSubmission(coach.id, user.id, sportCode);
     if (missing.length) {
       const code = missing.includes('KYC') ? 'KYC_REQUIRED' : 'VALIDATION_FAILED';
-      throw new AppError(code, 'Complete these before submitting', 422, missing.map((m) => ({ field: m, message: 'required for submission' })));
+      throw new AppError(
+        code,
+        'Complete these before submitting',
+        422,
+        missing.map((m) => ({ field: m, message: 'required for submission' })),
+      );
     }
     const now = this.clock.now();
     await this.prisma.$transaction([
-      this.prisma.coach_sports.update({ where: { coach_id_sport_code: { coach_id: coach.id, sport_code: sportCode } }, data: { status: 'SUBMITTED', rejection_reason: null } }),
-      this.prisma.audit_log.create({ data: { actor_user_id: user.id, action: 'COACH_SPORT_SUBMITTED', entity_type: 'coach_sport', entity_id: `${coach.id}:${sportCode}`, before: { status: cs.status }, after: { status: 'SUBMITTED' }, created_at: now } }),
+      this.prisma.coach_sports.update({
+        where: { coach_id_sport_code: { coach_id: coach.id, sport_code: sportCode } },
+        data: { status: 'SUBMITTED', rejection_reason: null },
+      }),
+      this.prisma.audit_log.create({
+        data: {
+          actor_user_id: user.id,
+          action: 'COACH_SPORT_SUBMITTED',
+          entity_type: 'coach_sport',
+          entity_id: `${coach.id}:${sportCode}`,
+          before: { status: cs.status },
+          after: { status: 'SUBMITTED' },
+          created_at: now,
+        },
+      }),
     ]);
     return this.sportDto(coach.id, sportCode);
   }
@@ -158,11 +239,26 @@ export class CoachService {
     const b = parse(credentialSchema, body);
     const coach = await this.coachOf(user.id);
     await this.assertUpload(user.id, b.fileKey, ['CREDENTIAL']);
-    if (b.sportCode && !(await this.prisma.coach_sports.findUnique({ where: { coach_id_sport_code: { coach_id: coach.id, sport_code: b.sportCode } } }))) {
-      throw new AppError('VALIDATION_FAILED', 'Add the sport to your profile before attaching credentials', 422, [{ field: 'sportCode', message: 'not one of your sports' }]);
+    if (
+      b.sportCode &&
+      !(await this.prisma.coach_sports.findUnique({
+        where: { coach_id_sport_code: { coach_id: coach.id, sport_code: b.sportCode } },
+      }))
+    ) {
+      throw new AppError('VALIDATION_FAILED', 'Add the sport to your profile before attaching credentials', 422, [
+        { field: 'sportCode', message: 'not one of your sports' },
+      ]);
     }
     const row = await this.prisma.credentials.create({
-      data: { id: newId(), coach_id: coach.id, sport_code: b.sportCode ?? null, type: b.type, issuer: b.issuer, year: b.year, file_key: b.fileKey },
+      data: {
+        id: newId(),
+        coach_id: coach.id,
+        sport_code: b.sportCode ?? null,
+        type: b.type,
+        issuer: b.issuer,
+        year: b.year,
+        file_key: b.fileKey,
+      },
     });
     return this.credentialDto(row);
   }
@@ -181,7 +277,13 @@ export class CoachService {
     const acct = await this.gateway.createFundAccount(coach.id, target);
     await this.prisma.coaches.update({
       where: { id: coach.id },
-      data: { payout_method: target.method, payout_masked: acct.masked, payout_ref: acct.ref, payout_verified: acct.verified, updated_at: this.clock.now() },
+      data: {
+        payout_method: target.method,
+        payout_masked: acct.masked,
+        payout_ref: acct.ref,
+        payout_verified: acct.verified,
+        updated_at: this.clock.now(),
+      },
     });
     return { masked: acct.masked, verified: acct.verified };
   }
@@ -189,7 +291,9 @@ export class CoachService {
   // ---------- builders ----------
 
   async venueCount(coach: { id: string; academy_id: string | null }) {
-    return this.prisma.venues.count({ where: { OR: [{ owner_coach_id: coach.id }, ...(coach.academy_id ? [{ academy_id: coach.academy_id }] : [])] } });
+    return this.prisma.venues.count({
+      where: { OR: [{ owner_coach_id: coach.id }, ...(coach.academy_id ? [{ academy_id: coach.academy_id }] : [])] },
+    });
   }
 
   /** BR-10 checks, in display order. Codes double as `missingForSubmission` entries. */
@@ -221,9 +325,14 @@ export class CoachService {
   }
 
   async sportDto(coachId: string, sportCode: string) {
-    const cs = await this.prisma.coach_sports.findUniqueOrThrow({ where: { coach_id_sport_code: { coach_id: coachId, sport_code: sportCode } }, include: { coaches: true } });
-    const missing = cs.status === 'DRAFT' || cs.status === 'REJECTED'
-      ? await this.missingForSubmission(coachId, cs.coaches.user_id, sportCode) : [];
+    const cs = await this.prisma.coach_sports.findUniqueOrThrow({
+      where: { coach_id_sport_code: { coach_id: coachId, sport_code: sportCode } },
+      include: { coaches: true },
+    });
+    const missing =
+      cs.status === 'DRAFT' || cs.status === 'REJECTED'
+        ? await this.missingForSubmission(coachId, cs.coaches.user_id, sportCode)
+        : [];
     return this.mapSport(cs, missing);
   }
 
@@ -242,8 +351,13 @@ export class CoachService {
 
   credentialDto(c: any) {
     return {
-      id: c.id, ...(c.sport_code ? { sportCode: c.sport_code } : {}), type: c.type,
-      ...(c.issuer ? { issuer: c.issuer } : {}), ...(c.year ? { year: c.year } : {}), fileKey: c.file_key, verified: c.verified,
+      id: c.id,
+      ...(c.sport_code ? { sportCode: c.sport_code } : {}),
+      type: c.type,
+      ...(c.issuer ? { issuer: c.issuer } : {}),
+      ...(c.year ? { year: c.year } : {}),
+      fileKey: c.file_key,
+      verified: c.verified,
     };
   }
 
@@ -251,15 +365,25 @@ export class CoachService {
   async self(coachId: string) {
     const coach = await this.prisma.coaches.findUniqueOrThrow({
       where: { id: coachId },
-      include: { coach_sports: { orderBy: { created_at: 'asc' } }, credentials: { orderBy: { created_at: 'asc' } }, academies: true, users: true },
+      include: {
+        coach_sports: { orderBy: { created_at: 'asc' } },
+        credentials: { orderBy: { created_at: 'asc' } },
+        academies: true,
+        users: true,
+      },
     });
     const venues = await this.venueCount(coach);
     const gaps = await this.profileGaps(coach, coach.coach_sports, venues);
     const checks = 7;
-    const sports = await Promise.all(coach.coach_sports.map(async (cs) => {
-      const m = cs.status === 'DRAFT' || cs.status === 'REJECTED' ? await this.missingForSubmission(coachId, coach.user_id, cs.sport_code) : [];
-      return this.mapSport(cs, m);
-    }));
+    const sports = await Promise.all(
+      coach.coach_sports.map(async (cs) => {
+        const m =
+          cs.status === 'DRAFT' || cs.status === 'REJECTED'
+            ? await this.missingForSubmission(coachId, coach.user_id, cs.sport_code)
+            : [];
+        return this.mapSport(cs, m);
+      }),
+    );
     return {
       id: coach.id,
       displayName: coach.display_name,
@@ -268,7 +392,9 @@ export class CoachService {
       photoUrl: coach.photo_key ? await this.storage.presignGet(coach.photo_key) : null,
       policeVerified: coach.police_verified,
       kycStatus: coach.users.kyc_status,
-      ...(coach.payout_method ? { payout: { method: coach.payout_method, masked: coach.payout_masked, verified: coach.payout_verified } } : {}),
+      ...(coach.payout_method
+        ? { payout: { method: coach.payout_method, masked: coach.payout_masked, verified: coach.payout_verified } }
+        : {}),
       completenessPct: Math.round(((checks - gaps.length) / checks) * 100),
       sports,
       credentials: coach.credentials.map((c) => this.credentialDto(c)),
@@ -279,7 +405,9 @@ export class CoachService {
   private async assertUpload(userId: string, key: string, purposes: string[]) {
     const up = await this.prisma.uploads.findFirst({ where: { key, owner_user_id: userId } });
     if (!up || !purposes.includes(up.purpose)) {
-      throw new AppError('VALIDATION_FAILED', 'File key must come from POST /uploads for this purpose', 422, [{ field: 'fileKey', message: `unknown upload (expected ${purposes.join('|')})` }]);
+      throw new AppError('VALIDATION_FAILED', 'File key must come from POST /uploads for this purpose', 422, [
+        { field: 'fileKey', message: `unknown upload (expected ${purposes.join('|')})` },
+      ]);
     }
   }
 }

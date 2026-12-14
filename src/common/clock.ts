@@ -6,12 +6,22 @@ const IST_OFFSET_MIN = 330; // Asia/Kolkata, no DST
 @Injectable()
 export class Clock {
   private fixed: Date | null = null;
-  now(): Date { return this.fixed ? new Date(this.fixed) : new Date(); }
-  freeze(at: Date | string): void { this.fixed = new Date(at); }
-  advance(ms: number): void { this.fixed = new Date(this.now().getTime() + ms); }
-  unfreeze(): void { this.fixed = null; }
+  now(): Date {
+    return this.fixed ? new Date(this.fixed) : new Date();
+  }
+  freeze(at: Date | string): void {
+    this.fixed = new Date(at);
+  }
+  advance(ms: number): void {
+    this.fixed = new Date(this.now().getTime() + ms);
+  }
+  unfreeze(): void {
+    this.fixed = null;
+  }
   /** Current IST calendar date as YYYY-MM-DD. */
-  todayIst(): string { return istDate(this.now()); }
+  todayIst(): string {
+    return istDate(this.now());
+  }
 }
 
 export function istDate(d: Date): string {

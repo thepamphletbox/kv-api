@@ -6,8 +6,12 @@ describe('BR-20 Coach Score against the worked examples', () => {
   it.each(cases.coachScore as any[])('$id $name', (c) => {
     const i = c.input;
     const r = coachScore({
-      reviewCount: i.reviewCount, sumStars: i.sumStars, retention: defaults(i.retention, null), meanSkillDelta: defaults(i.meanSkillDelta, null),
-      verification: i.verification, medianFirstResponseHours: i.medianFirstResponseHours,
+      reviewCount: i.reviewCount,
+      sumStars: i.sumStars,
+      retention: defaults(i.retention, null),
+      meanSkillDelta: defaults(i.meanSkillDelta, null),
+      verification: i.verification,
+      medianFirstResponseHours: i.medianFirstResponseHours,
     });
     expect(r.score).toBe(c.expectedScore);
     expect(r.R).toBeCloseTo(c.components.R, 3);
@@ -19,7 +23,11 @@ describe('BR-20 Coach Score against the worked examples', () => {
 
 describe('BR-22 Player Rating against the worked examples', () => {
   it.each(cases.playerRating as any[])('$id $name', (c) => {
-    const r = playerRating({ templateScores: c.input.templateScores, coachVerified: c.input.coachVerified, attendanceRate60d: c.input.attendanceRate60d });
+    const r = playerRating({
+      templateScores: c.input.templateScores,
+      coachVerified: c.input.coachVerified,
+      attendanceRate60d: c.input.attendanceRate60d,
+    });
     expect(r.rating).toBe(c.expectedRating);
     expect(r.meanSkill).toBeCloseTo(c.meanSkill, 3);
   });

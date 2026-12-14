@@ -27,22 +27,45 @@ export async function seedReference(prisma: PrismaClient) {
 
   for (const s of sports.sports as any[]) {
     const data = {
-      name: s.name, name_hi: s.nameHi ?? null, abbr: s.abbr, color: s.color, sort_order: s.sortOrder,
-      enabled: s.enabled ?? true, scoring_enabled: SCORING_SPORTS.includes(s.code), venue_types: s.venueTypes ?? [], attributes: s.attributes ?? [], updated_at: new Date(),
+      name: s.name,
+      name_hi: s.nameHi ?? null,
+      abbr: s.abbr,
+      color: s.color,
+      sort_order: s.sortOrder,
+      enabled: s.enabled ?? true,
+      scoring_enabled: SCORING_SPORTS.includes(s.code),
+      venue_types: s.venueTypes ?? [],
+      attributes: s.attributes ?? [],
+      updated_at: new Date(),
     };
     await prisma.sports.upsert({ where: { code: s.code }, update: data, create: { code: s.code, ...data } });
     const codes: string[] = [];
     for (const k of s.skills as any[]) {
       codes.push(k.code);
-      const kd = { label: k.label, label_hi: k.labelHi ?? null, sort_order: k.sortOrder, optional: !!k.optional, active: true };
+      const kd = {
+        label: k.label,
+        label_hi: k.labelHi ?? null,
+        sort_order: k.sortOrder,
+        optional: !!k.optional,
+        active: true,
+      };
       await prisma.sport_skills.upsert({
-        where: { sport_code_code: { sport_code: s.code, code: k.code } }, update: kd, create: { sport_code: s.code, code: k.code, ...kd },
+        where: { sport_code_code: { sport_code: s.code, code: k.code } },
+        update: kd,
+        create: { sport_code: s.code, code: k.code, ...kd },
       });
     }
     // skills removed from the template are deactivated, never deleted (assessment history keeps its references)
-    await prisma.sport_skills.updateMany({ where: { sport_code: s.code, code: { notIn: codes } }, data: { active: false } });
+    await prisma.sport_skills.updateMany({
+      where: { sport_code: s.code, code: { notIn: codes } },
+      data: { active: false },
+    });
     for (const b of (s.skillBadges ?? []) as any[]) {
-      const bd = { sport_code: s.code, label: b.label, rule: { type: 'SKILL_MIN', skillCode: b.skillCode, minScore: b.minScore } };
+      const bd = {
+        sport_code: s.code,
+        label: b.label,
+        rule: { type: 'SKILL_MIN', skillCode: b.skillCode, minScore: b.minScore },
+      };
       await prisma.badges.upsert({ where: { code: b.code }, update: bd, create: { code: b.code, ...bd } });
     }
   }

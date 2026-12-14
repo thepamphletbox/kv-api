@@ -3,7 +3,14 @@ export type VbMode = 'ROTATION' | 'FIXED';
 export type VbRole = 'STARTER' | 'BENCH' | 'LIBERO';
 
 /** D-182: playing positions, informational and optional, separate from the roster role */
-export const POSITIONS = ['SETTER', 'OUTSIDE_HITTER', 'MIDDLE_BLOCKER', 'OPPOSITE', 'DEFENSIVE_SPECIALIST', 'LIBERO'] as const;
+export const POSITIONS = [
+  'SETTER',
+  'OUTSIDE_HITTER',
+  'MIDDLE_BLOCKER',
+  'OPPOSITE',
+  'DEFENSIVE_SPECIALIST',
+  'LIBERO',
+] as const;
 export type VbPosition = (typeof POSITIONS)[number];
 /** the LIBERO position belongs to the libero role and the other way round */
 export function positionError(role: VbRole, position?: string | null): string | null {
@@ -20,22 +27,42 @@ export const BACK_ROW = [1, 5, 6] as const;
 /** indoor only (D-176) */
 export const DEFAULT_POINTS = 25;
 /** best of 1/3/5 = setsToWin 1/2/3, stored in the badminton-shaped `format` column too so shared views keep working */
-export const formatOf = (setsToWin: number) => (setsToWin === 1 ? 'SINGLE_GAME' : setsToWin === 2 ? 'BEST_OF_3' : 'BEST_OF_5');
+export const formatOf = (setsToWin: number) =>
+  setsToWin === 1 ? 'SINGLE_GAME' : setsToWin === 2 ? 'BEST_OF_3' : 'BEST_OF_5';
 export const maxSets = (setsToWin: number) => 2 * setsToWin - 1;
 
-export interface VbSetup { teamSize: number; mode?: VbMode; setsToWin: number; pointsPerSet?: number; decidingSetPoints?: number; liberoEnabled?: boolean }
-export interface VbResolved { teamSize: number; mode: VbMode; setsToWin: number; pointsPerSet: number; decidingSetPoints: number; liberoEnabled: boolean }
+export interface VbSetup {
+  teamSize: number;
+  mode?: VbMode;
+  setsToWin: number;
+  pointsPerSet?: number;
+  decidingSetPoints?: number;
+  liberoEnabled?: boolean;
+}
+export interface VbResolved {
+  teamSize: number;
+  mode: VbMode;
+  setsToWin: number;
+  pointsPerSet: number;
+  decidingSetPoints: number;
+  liberoEnabled: boolean;
+}
 
 /** resolves defaults and returns field errors (empty when valid) */
 export function resolveSetup(s: VbSetup): { value: VbResolved; errors: { field: string; message: string }[] } {
   const errors: { field: string; message: string }[] = [];
   const mode: VbMode = s.mode ?? (s.teamSize === 6 ? 'ROTATION' : 'FIXED');
-  if (mode === 'ROTATION' && s.teamSize !== 6) errors.push({ field: 'volleyball.mode', message: 'ROTATION needs 6 players per side' });
+  if (mode === 'ROTATION' && s.teamSize !== 6)
+    errors.push({ field: 'volleyball.mode', message: 'ROTATION needs 6 players per side' });
   const liberoEnabled = !!s.liberoEnabled;
-  if (liberoEnabled && mode !== 'ROTATION') errors.push({ field: 'volleyball.liberoEnabled', message: 'a libero needs 6-a-side ROTATION' });
+  if (liberoEnabled && mode !== 'ROTATION')
+    errors.push({ field: 'volleyball.liberoEnabled', message: 'a libero needs 6-a-side ROTATION' });
   const pointsPerSet = s.pointsPerSet ?? DEFAULT_POINTS;
   const decidingSetPoints = s.setsToWin === 1 ? pointsPerSet : (s.decidingSetPoints ?? 15);
-  return { value: { teamSize: s.teamSize, mode, setsToWin: s.setsToWin, pointsPerSet, decidingSetPoints, liberoEnabled }, errors };
+  return {
+    value: { teamSize: s.teamSize, mode, setsToWin: s.setsToWin, pointsPerSet, decidingSetPoints, liberoEnabled },
+    errors,
+  };
 }
 
 /** roster shape per side: exactly N starters, at most 4 bench, at most 1 libero (only when enabled) */

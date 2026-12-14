@@ -15,7 +15,11 @@ export function relevanceScore(i: RankInput): number {
 }
 
 export type SortKey = 'RELEVANCE' | 'DISTANCE' | 'FEE_ASC' | 'RATING';
-export interface Rankable extends RankInput { coachId: string; fromFeePaise: number | null; ratingAvg: number | null }
+export interface Rankable extends RankInput {
+  coachId: string;
+  fromFeePaise: number | null;
+  ratingAvg: number | null;
+}
 
 /** Stable ordering for every sort mode; ties always fall back to coachId so cursors are deterministic. */
 export function sortCards<T extends Rankable>(cards: T[], sort: SortKey): T[] {
@@ -23,7 +27,10 @@ export function sortCards<T extends Rankable>(cards: T[], sort: SortKey): T[] {
   const cmp: Record<SortKey, (a: T, b: T) => number> = {
     RELEVANCE: (a, b) => relevanceScore(b) - relevanceScore(a) || a.distanceKm - b.distanceKm || byId(a, b),
     DISTANCE: (a, b) => a.distanceKm - b.distanceKm || relevanceScore(b) - relevanceScore(a) || byId(a, b),
-    FEE_ASC: (a, b) => (a.fromFeePaise ?? Infinity) - (b.fromFeePaise ?? Infinity) || relevanceScore(b) - relevanceScore(a) || byId(a, b),
+    FEE_ASC: (a, b) =>
+      (a.fromFeePaise ?? Infinity) - (b.fromFeePaise ?? Infinity) ||
+      relevanceScore(b) - relevanceScore(a) ||
+      byId(a, b),
     RATING: (a, b) => (b.ratingAvg ?? -1) - (a.ratingAvg ?? -1) || relevanceScore(b) - relevanceScore(a) || byId(a, b),
   };
   return [...cards].sort(cmp[sort]);
@@ -31,6 +38,7 @@ export function sortCards<T extends Rankable>(cards: T[], sort: SortKey): T[] {
 
 export function haversineKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const r = (d: number) => (d * Math.PI) / 180;
-  const a = Math.sin(r(lat2 - lat1) / 2) ** 2 + Math.cos(r(lat1)) * Math.cos(r(lat2)) * Math.sin(r(lng2 - lng1) / 2) ** 2;
+  const a =
+    Math.sin(r(lat2 - lat1) / 2) ** 2 + Math.cos(r(lat1)) * Math.cos(r(lat2)) * Math.sin(r(lng2 - lng1) / 2) ** 2;
   return 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(a)));
 }

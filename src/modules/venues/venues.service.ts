@@ -14,10 +14,16 @@ const base = z.object({
   address: z.string().trim().min(5).max(300),
   area: z.string().trim().max(80).optional(),
   cityId: z.string().uuid(),
-  pincode: z.string().regex(/^[1-9][0-9]{5}$/, 'Invalid pincode').optional(),
+  pincode: z
+    .string()
+    .regex(/^[1-9][0-9]{5}$/, 'Invalid pincode')
+    .optional(),
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
-  sports: z.array(z.object({ sportCode: z.string().min(1), venueType: z.string().min(1) })).min(1).max(10),
+  sports: z
+    .array(z.object({ sportCode: z.string().min(1), venueType: z.string().min(1) }))
+    .min(1)
+    .max(10),
   facilities: z.array(z.enum(FACILITIES)).max(6).optional(),
   photoKeys: z.array(z.string().max(300)).max(6).optional(),
   academyId: z.string().uuid().optional(),
@@ -56,24 +62,36 @@ export class VenuesService {
     }
   }
 
-  private async validateRefs(b: { cityId?: string; sports?: { sportCode: string; venueType: string }[]; photoKeys?: string[] }, userId: string) {
+  private async validateRefs(
+    b: { cityId?: string; sports?: { sportCode: string; venueType: string }[]; photoKeys?: string[] },
+    userId: string,
+  ) {
     const errors: { field: string; message: string }[] = [];
-    if (b.cityId && !(await this.prisma.cities.findFirst({ where: { id: b.cityId, is_active: true } }))) errors.push({ field: 'cityId', message: 'unknown city' });
+    if (b.cityId && !(await this.prisma.cities.findFirst({ where: { id: b.cityId, is_active: true } })))
+      errors.push({ field: 'cityId', message: 'unknown city' });
     if (b.sports) {
       const seen = new Set<string>();
-      const rows = await this.prisma.sports.findMany({ where: { code: { in: b.sports.map((s) => s.sportCode) }, enabled: true } });
+      const rows = await this.prisma.sports.findMany({
+        where: { code: { in: b.sports.map((s) => s.sportCode) }, enabled: true },
+      });
       b.sports.forEach((s, i) => {
         const sp = rows.find((r) => r.code === s.sportCode);
         if (seen.has(s.sportCode)) errors.push({ field: `sports.${i}.sportCode`, message: 'duplicate sport' });
         seen.add(s.sportCode);
         if (!sp) return void errors.push({ field: `sports.${i}.sportCode`, message: `unknown sport ${s.sportCode}` });
         const types = (sp.venue_types as { code: string }[]).map((t) => t.code);
-        if (!types.includes(s.venueType)) errors.push({ field: `sports.${i}.venueType`, message: `must be one of ${types.join(', ')}` });
+        if (!types.includes(s.venueType))
+          errors.push({ field: `sports.${i}.venueType`, message: `must be one of ${types.join(', ')}` });
       });
     }
     if (b.photoKeys?.length) {
-      const ups = await this.prisma.uploads.findMany({ where: { key: { in: b.photoKeys }, owner_user_id: userId, purpose: 'VENUE_PHOTO' } });
-      b.photoKeys.forEach((k, i) => { if (!ups.some((u) => u.key === k)) errors.push({ field: `photoKeys.${i}`, message: 'unknown VENUE_PHOTO upload' }); });
+      const ups = await this.prisma.uploads.findMany({
+        where: { key: { in: b.photoKeys }, owner_user_id: userId, purpose: 'VENUE_PHOTO' },
+      });
+      b.photoKeys.forEach((k, i) => {
+        if (!ups.some((u) => u.key === k))
+          errors.push({ field: `photoKeys.${i}`, message: 'unknown VENUE_PHOTO upload' });
+      });
     }
     if (errors.length) throw new AppError('VALIDATION_FAILED', 'Venue validation failed', 422, errors);
   }
@@ -86,12 +104,26 @@ export class VenuesService {
     await this.validateRefs(b, user.id);
     const id = newId();
     await this.prisma.$transaction([
-      this.prisma.venues.create({ data: {
-        id, owner_coach_id: coach?.id ?? null, academy_id: b.academyId ?? null, name: b.name, address: b.address, area: b.area,
-        city_id: b.cityId, pincode: b.pincode, lat: b.lat, lng: b.lng, facilities: b.facilities ?? [], photo_keys: b.photoKeys ?? [],
-        created_at: this.clock.now(),
-      } }),
-      this.prisma.venue_sports.createMany({ data: b.sports.map((s) => ({ venue_id: id, sport_code: s.sportCode, venue_type: s.venueType })) }),
+      this.prisma.venues.create({
+        data: {
+          id,
+          owner_coach_id: coach?.id ?? null,
+          academy_id: b.academyId ?? null,
+          name: b.name,
+          address: b.address,
+          area: b.area,
+          city_id: b.cityId,
+          pincode: b.pincode,
+          lat: b.lat,
+          lng: b.lng,
+          facilities: b.facilities ?? [],
+          photo_keys: b.photoKeys ?? [],
+          created_at: this.clock.now(),
+        },
+      }),
+      this.prisma.venue_sports.createMany({
+        data: b.sports.map((s) => ({ venue_id: id, sport_code: s.sportCode, venue_type: s.venueType })),
+      }),
     ]);
     return this.get(id);
   }
@@ -103,13 +135,30 @@ export class VenuesService {
     if (!(await this.canEdit(user, v))) throw new AppError('FORBIDDEN', 'You cannot edit this venue', 403);
     if (b.academyId && b.academyId !== v.academy_id) await this.checkAcademy(user, b.academyId);
     await this.validateRefs(b, user.id);
-    const ops: any[] = [this.prisma.venues.update({ where: { id }, data: {
-      name: b.name, address: b.address, area: b.area, city_id: b.cityId, pincode: b.pincode, lat: b.lat, lng: b.lng,
-      facilities: b.facilities, photo_keys: b.photoKeys, academy_id: b.academyId,
-    } })];
+    const ops: any[] = [
+      this.prisma.venues.update({
+        where: { id },
+        data: {
+          name: b.name,
+          address: b.address,
+          area: b.area,
+          city_id: b.cityId,
+          pincode: b.pincode,
+          lat: b.lat,
+          lng: b.lng,
+          facilities: b.facilities,
+          photo_keys: b.photoKeys,
+          academy_id: b.academyId,
+        },
+      }),
+    ];
     if (b.sports) {
       ops.push(this.prisma.venue_sports.deleteMany({ where: { venue_id: id } }));
-      ops.push(this.prisma.venue_sports.createMany({ data: b.sports.map((s) => ({ venue_id: id, sport_code: s.sportCode, venue_type: s.venueType })) }));
+      ops.push(
+        this.prisma.venue_sports.createMany({
+          data: b.sports.map((s) => ({ venue_id: id, sport_code: s.sportCode, venue_type: s.venueType })),
+        }),
+      );
     }
     await this.prisma.$transaction(ops);
     return this.get(id);
@@ -128,22 +177,34 @@ export class VenuesService {
     if (!coach) throw new AppError('FORBIDDEN', 'No coach profile', 403);
     const rows = await this.prisma.venues.findMany({
       where: { OR: [{ owner_coach_id: coach.id }, ...(coach.academy_id ? [{ academy_id: coach.academy_id }] : [])] },
-      include: { venue_sports: true }, orderBy: { created_at: 'asc' },
+      include: { venue_sports: true },
+      orderBy: { created_at: 'asc' },
     });
     return Promise.all(rows.map((v) => this.dto(v)));
   }
 
   async listForAcademy(academyId: string) {
-    const rows = await this.prisma.venues.findMany({ where: { academy_id: academyId }, include: { venue_sports: true }, orderBy: [{ created_at: 'asc' }, { id: 'asc' }] });
+    const rows = await this.prisma.venues.findMany({
+      where: { academy_id: academyId },
+      include: { venue_sports: true },
+      orderBy: [{ created_at: 'asc' }, { id: 'asc' }],
+    });
     return Promise.all(rows.map((v) => this.dto(v)));
   }
 
   private async dto(v: any) {
     return {
-      id: v.id, name: v.name, address: v.address, ...(v.area ? { area: v.area } : {}), cityId: v.city_id,
-      ...(v.pincode ? { pincode: v.pincode } : {}), lat: Number(v.lat), lng: Number(v.lng),
+      id: v.id,
+      name: v.name,
+      address: v.address,
+      ...(v.area ? { area: v.area } : {}),
+      cityId: v.city_id,
+      ...(v.pincode ? { pincode: v.pincode } : {}),
+      lat: Number(v.lat),
+      lng: Number(v.lng),
       sports: v.venue_sports.map((s: any) => ({ sportCode: s.sport_code, venueType: s.venue_type })),
-      facilities: v.facilities, photoKeys: v.photo_keys,
+      facilities: v.facilities,
+      photoKeys: v.photo_keys,
       ...(v.academy_id ? { academyId: v.academy_id } : {}),
       photoUrls: await Promise.all(v.photo_keys.map((k: string) => this.storage.presignGet(k))),
     };

@@ -29,7 +29,11 @@ export interface ScheduledJob {
 /** AGENTS-BE §6. Every handler is idempotent. Later milestones append their jobs here. */
 export const SCHEDULED_JOBS: ScheduledJob[] = [
   { name: 'generate-sessions', cron: '0 1 * * *', run: (app) => app.get(SessionsService).generateAll() },
-  { name: 'session-reminders', cron: '*/5 * * * *', run: (app) => app.get(NotificationsService).sendSessionReminders() },
+  {
+    name: 'session-reminders',
+    cron: '*/5 * * * *',
+    run: (app) => app.get(NotificationsService).sendSessionReminders(),
+  },
   { name: 'expire-holds', cron: '* * * * *', run: (app) => app.get(BookingsService).expireHolds() },
   { name: 'expire-enrolments', cron: '* * * * *', run: (app) => app.get(EnrolmentsService).expireDue() },
   { name: 'renewals', cron: '0 9 * * *', run: (app) => app.get(RenewalsService).run() },
