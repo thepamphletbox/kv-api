@@ -37,7 +37,7 @@ describe('fixtures (P2 §1)', () => {
       pointsA: pa,
       pointsB: pb,
     });
-    const t = rankTable(
+    rankTable(
       ['A', 'B', 'C'],
       [res('A', 'B', 'A', 2, 0, 42, 30), res('B', 'C', 'B', 2, 0, 42, 30), res('A', 'C', 'C', 0, 2, 30, 42)],
     );

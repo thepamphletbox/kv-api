@@ -7,15 +7,16 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | Tool | Version | Docs |
 | --- | --- | --- |
 | Node.js | 26.13.1 (`.nvmrc`, `engines`, Docker `node:26.13.1-alpine`, CI) | https://nodejs.org/docs/latest-v26.x/api/ |
-| TypeScript | 5.9, `strict: true` | https://www.typescriptlang.org/docs/ |
+| TypeScript | 6.0 (`npm:@typescript/typescript6`, as in pb-api), `strict: true`, `types: [node, jest]` | https://www.typescriptlang.org/docs/ |
+| pnpm | 10.34.9 (`packageManager`; `.npmrc` as pb-api: copy imports, 7-day minimum release age; only Prisma may run install scripts) | https://pnpm.io/ |
 | ts-node, ts-node-dev | 10.9, 2.0 | https://typestrong.org/ts-node/ |
 
 ## Framework
 
 | Tool | Version | Used for | Docs |
 | --- | --- | --- | --- |
-| NestJS core, common, platform-express | 11.2 | Modules, DI, guards, interceptors, filters | https://docs.nestjs.com/ |
-| @nestjs/config | 4.0 | Installed; config is read through `src/common/env.ts` | https://docs.nestjs.com/techniques/configuration |
+| NestJS core, common, platform-express | 12.6 (ESM-only) | Modules, DI, guards, interceptors, filters | https://docs.nestjs.com/ |
+| @nestjs/config | 12.1 | Installed; config is read through `src/common/env.ts` | https://docs.nestjs.com/techniques/configuration |
 | RxJS | 7.8 | Interceptors (idempotency) | https://rxjs.dev/ |
 
 ## Validation and contract
@@ -39,14 +40,14 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | Tool | Version | Used for | Docs |
 | --- | --- | --- | --- |
 | Redis | 7 | OTPs, rate limits, webhook de-duplication, queues | https://redis.io/docs/ |
-| ioredis | 6.1 | Redis client | https://github.com/redis/ioredis |
+| ioredis | 6.2 | Redis client | https://github.com/redis/ioredis |
 | BullMQ | 6.7 | Worker queues and IST cron schedulers | https://docs.bullmq.io/ |
 
 ## Storage and providers (`src/adapters/`)
 
 | Tool | Version | Used for | Docs |
 | --- | --- | --- | --- |
-| @aws-sdk/client-s3, s3-request-presigner | 3.1183 | Presigned uploads and downloads (S3, MinIO locally) | https://docs.aws.amazon.com/AWSJavaScriptSDK/v3/latest/ |
+| @aws-sdk/client-s3, s3-request-presigner | 3.1189 | Presigned uploads and downloads (S3, MinIO locally) | https://docs.aws.amazon.com/AWSJavaScriptSDK/v3/latest/ |
 | MinIO | local | S3-compatible dev storage | https://min.io/docs/ |
 | Payment gateway | Razorpay planned, not confirmed (OQ-2) | Mock only | |
 | KYC provider | not chosen (OQ-3) | Mock only | |
@@ -73,8 +74,8 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 
 | Tool | Version | Used for | Docs |
 | --- | --- | --- | --- |
-| Jest + ts-jest | 29.7, 29.4 | Unit and integration tests, run in band | https://jestjs.io/docs/getting-started |
-| @nestjs/testing | 11.2 | Building the app in tests | https://docs.nestjs.com/fundamentals/testing |
+| Jest + ts-jest | 30.5, 29.4 | Unit and integration tests, run in band; NestJS ESM compiled by `test/support/esm-to-cjs.transformer.js` | https://jestjs.io/docs/getting-started |
+| @nestjs/testing | 12.6 | Building the app in tests | https://docs.nestjs.com/fundamentals/testing |
 | Supertest | 7.3 | HTTP calls in tests | https://github.com/ladjs/supertest |
 | @opentelemetry/sdk-metrics, context-async-hooks; winston-transport | 3.1, 4.9 | In-memory exporters and log capture in telemetry and logger tests | https://opentelemetry.io/docs/languages/js/ |
 
@@ -82,7 +83,7 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 
 | Tool | Version | Docs |
 | --- | --- | --- |
-| ESLint + typescript-eslint | 9.39, 8.74 | https://eslint.org/docs/latest/ |
+| ESLint + typescript-eslint | 10.17, 8.74 | https://eslint.org/docs/latest/ |
 | Prettier | 3.10 (enforced in CI; `.prettierignore` keeps the contract copy and migrations untouched) | https://prettier.io/docs/ |
 | husky | 9.1 | https://typicode.github.io/husky/ |
 | lint-staged | 17.7 | https://github.com/lint-staged/lint-staged |
@@ -98,17 +99,30 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | Docker, Docker Compose | Image build; `api` and `worker` services | https://docs.docker.com/ |
 | Dev Containers (`.devcontainer/`) | Node 26 + Postgres/PostGIS + Redis + Grafana LGTM development environment | https://containers.dev/ |
 
-## npm scripts
+## Scripts
+
+Run with pnpm: `pnpm <script>` (`pnpm test <file>` passes the file to Jest).
+
+Names follow pb-api where the job is the same.
 
 | Script | Does |
 | --- | --- |
-| `start:dev` | API with reload (`ts-node-dev`) |
-| `build`, `start`, `worker` | Compile, then run the API or the worker from `dist/` |
-| `lint`, `format`, `format:check` | ESLint; Prettier write; Prettier check (CI and pre-push) |
-| `test`, `test:unit`, `test:e2e` | All tests; `src/` specs only; `test/` specs only |
-| `test:cov` | All tests with coverage and the threshold (CI) |
-| `prepare` | Installs the husky hooks (skipped when `NODE_ENV=production` or `CI=true`) |
+| `build` | Compile to `dist/` (`tsc`) |
+| `start`, `start:prod` | Run the API from `dist/` |
+| `start:dev`, `start:debug` | API with reload (`ts-node-dev`); `start:debug` adds the inspector |
+| `worker`, `worker:dev` | Run the worker from `dist/`; with reload from source |
+| `lint`, `lint:fix` | ESLint check (CI); ESLint with `--fix` |
+| `typecheck` | `tsc --noEmit` over src, test and seed (CI and pre-push) |
+| `format`, `format:check` | Prettier write; Prettier check (CI and pre-push) |
+| `test`, `test:watch`, `test:cov` | All tests; watch mode; all tests with coverage and the threshold (CI). One file: `pnpm test test/payments.spec.ts` |
+| `test:unit`, `test:e2e` | `src/` specs only; `test/` specs only |
+| `migration:create`, `migration:run`, `migration:status` | New numbered migration; apply pending; list status (prisma/README.md) |
+| `db:pull`, `prisma:generate` | Pull the schema into `schema.prisma`; regenerate the client |
 | `spec:sync` | Copies `../kv-kit/spec/api/openapi.yaml` into `spec/api/` |
-| `db:migrate`, `db:pull`, `prisma:generate` | Apply migrations; pull the schema; regenerate the client |
+| `seed:all` | Everything, in order: `seed:ref`, `seed:admin`, `seed:demo`, `seed:phase2`, `seed:volleyball` (about 2.5 min fresh; re-runs skip existing data) |
+| `seed:run` | Base data only: `seed:ref` then `seed:admin` (dev container setup) |
 | `seed:ref`, `seed:admin`, `seed:demo`, `seed:phase2`, `seed:volleyball` | Reference data, admin login, demo data sets |
 | `seed:clean-e2e` | Removes journey-test residue (`--dry` lists it) |
+| `prepare` | Installs the husky hooks (skipped when `NODE_ENV=production` or `CI=true`) |
+
+pb-api scripts with no kv-api equivalent: per-module `test:<area>` (use `pnpm test <file>`), `coverage:check` (the threshold lives in `jest.config.js`), `migration:revert*` and `seed:revert*` (forward-only migrations, idempotent seeds), `tunnel` (no live webhooks yet), and its `reconcile` / `account:delete` CLIs.

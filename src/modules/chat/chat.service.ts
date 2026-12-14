@@ -124,7 +124,7 @@ export class ChatService {
       throw new AppError('VALIDATION_FAILED', 'Unknown sport', 422, [{ field: 'sportCode', message: 'unknown sport' }]);
     let coachId: string;
     let memberUserId: string;
-    let extra: string[] = [];
+    let extra: string[];
     if (b.coachId) {
       const c = await this.prisma.coaches.findUnique({ where: { id: b.coachId }, include: { users: true } });
       if (!c || !c.first_verified_at || c.users.is_suspended || c.users.deleted_at)

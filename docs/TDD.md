@@ -17,7 +17,7 @@ As of 2026-12-14. Describes kv-api as built. Requirements live in kv-kit: rules 
 | `src/adapters/` | Vendor interfaces with mock and live implementations |
 | `src/jobs/` | Queue helpers and the scheduled-job registry |
 | `prisma/` | Schema and SQL migrations |
-| `spec/api/openapi.yaml` | Copy of the kv-kit contract for CI and the image (`npm run spec:sync`) |
+| `spec/api/openapi.yaml` | Copy of the kv-kit contract for CI and the image (`pnpm spec:sync`) |
 | `seed/` | Reference, admin and demo data loaders |
 | `test/` | Integration and contract tests, test harness in `test/support/` |
 | `.github/workflows/` | PR checks, main publish, security scans (§12) |
@@ -27,7 +27,7 @@ As of 2026-12-14. Describes kv-api as built. Requirements live in kv-kit: rules 
 
 Two processes run from one image and one codebase:
 
-- **API** (`node dist/src/main.js`): NestJS 11 on Express, Node 26.13.1, global prefix `/v1`.
+- **API** (`node dist/src/main.js`): NestJS 12 on Express, Node 26.13.1, TypeScript 6, global prefix `/v1`.
 - **Worker** (`node dist/src/worker.js`): a Nest application context with three BullMQ workers: `system` (ping), `scheduled` (cron jobs) and `notifications` (delayed delivery).
 
 Both use PostgreSQL 16 (Prisma 6) and Redis. Redis holds OTPs, rate-limit counters and BullMQ queues, all under `REDIS_PREFIX` (default `kv:`). Files go to S3-compatible storage (MinIO locally) through presigned URLs. Both send traces, logs and metrics over OTLP when an endpoint is set (§10).
@@ -190,7 +190,7 @@ The API reports as `kv-api` and the worker as `kv-worker`; `service.version` is 
 
 ## 12. CI and deployment
 
-GitHub Actions, all actions pinned to commit SHAs. Node version from `.nvmrc` (26.13.1).
+GitHub Actions, all actions pinned to commit SHAs. Node version from `.nvmrc` (26.13.1); pnpm from `packageManager` (`pnpm/action-setup`), installed with `--frozen-lockfile`.
 
 | Workflow | Runs on | Does |
 | --- | --- | --- |
@@ -200,18 +200,18 @@ GitHub Actions, all actions pinned to commit SHAs. Node version from `.nvmrc` (2
 | `semgrep.yml` | PRs, `main`, Mondays 03:00 UTC | SAST: TypeScript, Node.js, OWASP Top 10 rules |
 | `zap.yml` | PRs, `main`, Mondays 04:00 UTC | OWASP ZAP passive baseline scan of the running API (`.zap/rules.tsv`) |
 
-**Git hooks** (husky, installed by `npm ci` outside CI and production):
+**Git hooks** (husky, installed by `pnpm install --frozen-lockfile` outside CI and production):
 
 | Hook | Runs |
 | --- | --- |
 | pre-commit | gitleaks on the staged changes (skipped with a note if gitleaks isn't installed), then lint-staged: Prettier and `eslint --fix` on staged `.ts`, Prettier on staged JSON and YAML |
-| pre-push | `npm run lint`, `npm run format:check`, `tsc --noEmit` (tests need Postgres and Redis, so they stay in CI) |
+| pre-push | `pnpm lint`, `pnpm format:check`, `tsc --noEmit` (tests need Postgres and Redis, so they stay in CI) |
 
-**Coverage:** `npm run test:cov` enforces `coverageThreshold` in `jest.config.js`: statements 92, branches 79, functions 92, lines 94 (%), just under the 92.9 / 80.0 / 92.7 / 95.0 measured on 2026-12-14. Raise it as coverage grows; never lower it to make a change pass. `main.ts`, `worker.ts`, `telemetry/start-*.ts` and `*.module.ts` are excluded: the image boot test covers them.
+**Coverage:** `pnpm test:cov` enforces `coverageThreshold` in `jest.config.js`: statements 92, branches 79, functions 92, lines 94 (%), just under the 92.9 / 80.0 / 92.7 / 95.0 measured on 2026-12-14. Raise it as coverage grows; never lower it to make a change pass. `main.ts`, `worker.ts`, `telemetry/start-*.ts` and `*.module.ts` are excluded: the image boot test covers them.
 
 First run, on `main` at 12a0640 (2026-12-14): `ci.yml` (checks and image publish), `semgrep.yml`, `zap.yml` and `gitleaks.yml` passed (gitleaks after the `GITLEAKS_LICENSE` secret was added; a repo owned by an organisation needs it). `pr.yml` runs on the first pull request.
 
-The image carries a copy of the contract at `spec/api/openapi.yaml` for CI and `/v1/docs`. Refresh it with `npm run spec:sync` whenever `kv-kit/spec/api/openapi.yaml` changes.
+The image carries a copy of the contract at `spec/api/openapi.yaml` for CI and `/v1/docs`. Refresh it with `pnpm spec:sync` whenever `kv-kit/spec/api/openapi.yaml` changes.
 
 Deployment is not set up. The image runs as the unprivileged `node` user and runs `prisma migrate deploy` before `exec`-ing the API, so Node is PID 1 and receives `SIGTERM` for a graceful shutdown; the worker runs `node dist/src/worker.js` from the same image. A deploy job belongs in `ci.yml` after `publish-image` once the production target is chosen.
 

@@ -17,7 +17,7 @@ services:
       # host's macOS node_modules (native Prisma engines differ).
       - node_modules:/workspaces/kv-api/node_modules
 
-    # Keep the container up; start the API yourself (npm run start:dev)
+    # Keep the container up; start the API yourself (pnpm start:dev)
     command: sleep infinity
 
     # Development values only. They win over any .env file (dotenv never

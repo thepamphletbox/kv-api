@@ -55,33 +55,37 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # pnpm version comes from package.json's packageManager field
+      - name: Set up pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Generate the Prisma client
-        run: npx prisma generate
+        run: pnpm exec prisma generate
 
       - name: Lint
-        run: npm run lint
+        run: pnpm lint
 
       - name: Check formatting
-        run: npm run format:check
+        run: pnpm format:check
 
       - name: Type-check
-        run: npx tsc --noEmit -p tsconfig.json
+        run: pnpm typecheck
 
       - name: Build
-        run: npm run build
+        run: pnpm build
 
       # Fails below the coverage threshold in jest.config.js
       - name: Test with coverage
-        run: npx jest --runInBand --coverage --reporters=default --reporters=github-actions
+        run: pnpm exec jest --runInBand --coverage --reporters=default --reporters=github-actions
 
   # Build the image once and push it to GHCR, tagged with the commit SHA
   # (what a deploy uses) and latest.

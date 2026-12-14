@@ -267,7 +267,7 @@ export async function seedPhase2(app: INestApplicationContext, log: (m: string) 
     await settle.confirm(as(b.userId), m.id);
     return m.id as string;
   }
-  const result = (winner: Person, loser: Person): Games => {
+  const result = (): Games => {
     const three = rand() < 0.25;
     const lo = () => 11 + Math.floor(rand() * 9);
     const w1: [number, number] = [21, lo()];
@@ -282,7 +282,7 @@ export async function seedPhase2(app: INestApplicationContext, log: (m: string) 
       const a = everyone[i];
       const b = everyone[j];
       const aWins = rand() < a.strength / (a.strength + b.strength);
-      const g = result(aWins ? a : b, aWins ? b : a);
+      const g = result();
       await playMatch(a, b, aWins ? g : g.map(([x, y]) => [y, x] as [number, number]), 'CONFIRMED');
       played++;
     }

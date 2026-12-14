@@ -35,12 +35,12 @@ kv-api uses PostgreSQL 16 with PostGIS, through Prisma 6. The SQL files in `pris
 
 ## Adding a schema change
 
-1. Create the next folder: `prisma/migrations/00NN_<short_name>/migration.sql`.
+1. Create the next folder: `pnpm migration:create <short_name>` makes `prisma/migrations/00NN_<short_name>/migration.sql` with a header to fill in.
 2. Write plain SQL. Start with a comment naming the ticket and decision ids.
 3. Keep it additive where you can: new nullable columns or columns with defaults, new tables, new indexes. Put any backfill in the same file.
-4. Apply it: `npx prisma migrate deploy`.
-5. Update `schema.prisma` to match (by hand or `npm run db:pull`, then re-add the `@ignore` fields), then `npx prisma generate`.
-6. Run `npm test`. The test setup migrates `khelveer_test` itself.
+4. Apply it: `pnpm migration:run`.
+5. Update `schema.prisma` to match (by hand or `pnpm db:pull`, then re-add the `@ignore` fields), then `pnpm prisma:generate`.
+6. Run `pnpm test`. The test setup migrates `khelveer_test` itself.
 
 ## Rules
 
@@ -55,10 +55,13 @@ kv-api uses PostgreSQL 16 with PostGIS, through Prisma 6. The SQL files in `pris
 
 | Command | Does |
 | --- | --- |
-| `npm run db:migrate` | `prisma migrate deploy`: applies pending migrations |
-| `npm run db:pull` | Rebuilds `schema.prisma` from the live database |
-| `npm run prisma:generate` | Regenerates the Prisma client |
-| `npx prisma migrate status` | Lists applied and pending migrations |
+| `pnpm migration:create <short_name>` | Creates the next numbered migration folder (pb-api: `migration:create`) |
+| `pnpm migration:run` | `prisma migrate deploy`: applies pending migrations (pb-api: `migration:run`) |
+| `pnpm migration:status` | `prisma migrate status`: lists applied and pending migrations (pb-api: `migration:status`) |
+| `pnpm db:pull` | Rebuilds `schema.prisma` from the live database |
+| `pnpm prisma:generate` | Regenerates the Prisma client |
+
+There is no `migration:revert`: Prisma migrations are forward-only (see Rules).
 
 ## When migrations run
 
@@ -70,7 +73,7 @@ kv-api uses PostgreSQL 16 with PostGIS, through Prisma 6. The SQL files in `pris
 
 | Problem | Fix |
 | --- | --- |
-| `P3009` failed migration recorded | Fix the database by hand, then `npx prisma migrate resolve --applied <name>` or `--rolled-back <name>` |
+| `P3009` failed migration recorded | Fix the database by hand, then `pnpm exec prisma migrate resolve --applied <name>` or `--rolled-back <name>` |
 | Checksum mismatch | Someone edited an applied migration; restore the original file and add a new migration |
-| Client types out of date | `npx prisma generate` |
+| Client types out of date | `pnpm exec prisma generate` |
 | `payout_items` relation errors after `db pull` | Re-add `@ignore` to those relation fields |

@@ -344,7 +344,7 @@ export async function seedVolleyball(app: INestApplicationContext, log: (m: stri
       /* try the next player */
     }
   }
-  lstate = await score(lv, live.id, [2, 1, 1, 2, 1], lstate, true);
+  await score(lv, live.id, [2, 1, 1, 2, 1], lstate, true);
   log(
     `LIVE rotation match ${live.id} (libero, timeouts, ${subbed ? 'substitution' : 'no substitution possible'}), scorer 9000000008`,
   );

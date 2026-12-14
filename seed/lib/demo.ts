@@ -718,7 +718,7 @@ export async function seedDemo(prisma: PrismaClient, log: (m: string) => void = 
     const eid = id(`enrol:${b.id}:${p.id}`);
     const paid = status !== 'WAITLISTED' && status !== 'PENDING_PAYMENT';
     const planned = b.feeType === 'MONTHLY' ? 'MONTHLY' : b.feeType;
-    let cycleStart: string | null = null;
+    let cycleStart: string | null;
     let cycleEnd: string | null = null;
     let firstStart = addDays(today, -int(20, 90));
     let remaining: number | null = null;

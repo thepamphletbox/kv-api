@@ -3,7 +3,13 @@ module.exports = {
   testEnvironment: 'node',
   roots: ['<rootDir>/src', '<rootDir>/test'],
   testRegex: '.*\\.spec\\.ts$',
-  transform: { '^.+\\.ts$': ['ts-jest', { diagnostics: false }] },
+  transform: {
+    // NestJS 12 ships ESM only: compile it to CommonJS for Jest (as pb-api does)
+    'node_modules/.+\\.js$': '<rootDir>/test/support/esm-to-cjs.transformer.js',
+    '^.+\\.ts$': ['ts-jest', { diagnostics: false }],
+  },
+  // pnpm keeps packages under node_modules/.pnpm/<name>@<version>/node_modules/<name>: let @nestjs through
+  transformIgnorePatterns: ['/node_modules/(?!\\.pnpm/@nestjs\\+|@nestjs/)'],
   testTimeout: 30000,
   setupFiles: ['<rootDir>/test/support/env.ts'],
   globalSetup: '<rootDir>/test/support/global-setup.ts',

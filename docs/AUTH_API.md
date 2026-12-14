@@ -106,7 +106,7 @@ Errors are `application/problem+json`:
 
 ## Local testing
 
-With `ADAPTER_MODE=mock` the OTP is always `123456`. Demo logins after `npm run seed:admin` and `npm run seed:demo`:
+With `ADAPTER_MODE=mock` the OTP is always `123456`. Demo logins after `pnpm seed:all`:
 
 | Phone | Persona |
 | --- | --- |
@@ -116,7 +116,10 @@ With `ADAPTER_MODE=mock` the OTP is always `123456`. Demo logins after `npm run 
 | 9000000004 | Fresh student |
 | 9000000005 | Fresh coach |
 | 9000000006 | Academy owner |
+| 9000000007 | Selector |
+| 9000000008 | Scorer (volleyball LIVE match) |
 | 9000000009 | Platform admin |
+| 9000000010 | Player only (matches, no coaching) |
 
 ```bash
 curl -X POST localhost:3200/v1/auth/otp -H 'content-type: application/json' -d '{"phone":"9000000001"}'

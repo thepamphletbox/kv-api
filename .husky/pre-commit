@@ -10,4 +10,4 @@ else
   echo "gitleaks not installed: skipping the secret scan (CI still runs it). Install: brew install gitleaks"
 fi
 
-npx lint-staged
+pnpm exec lint-staged

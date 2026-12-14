@@ -169,7 +169,7 @@ describe('Volleyball scoring: engine, chain, timeouts, substitutions, commentary
       .expect(409);
     l = await live(o, m.id);
     const [a, b] = [l.score.side1, l.score.side2];
-    l = await pts(o, m.id, 1, 24 - a);
+    await pts(o, m.id, 1, 24 - a);
     l = await pts(o, m.id, 2, 24 - b + 0);
     expect(l.matchOver).toBe(false);
     expect(l.score).toEqual({ side1: 24, side2: 24 }); // 24-24: not over

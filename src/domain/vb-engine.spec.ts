@@ -119,11 +119,12 @@ describe('volleyball engine (V-M2)', () => {
     const courts = startCourts(c, r, {});
     let s = ok.state;
     s = applyRally(s, 2, c, r, courts).state; // side 2 serves now
-    let info;
-    ({ state: s, info } = applyRally(s, 1, c, r, courts)); // side 1 back: rotate, libero 6 -> 5
+    s = applyRally(s, 1, c, r, courts).state; // side 1 back: rotate, libero 6 -> 5
     expect(s.court[1].indexOf(9)).toBe(4);
     s = applyRally(s, 2, c, r, courts).state;
-    ({ state: s, info } = applyRally(s, 1, c, r, courts));
+    const back = applyRally(s, 1, c, r, courts);
+    s = back.state;
+    const info = back.info;
     expect(info.liberoAuto).toEqual({ side: 1, liberoSlot: 9, inSlot: 6 });
     expect(s.court[1]).not.toContain(9);
     expect(s.subsUsed[0]).toBe(0);

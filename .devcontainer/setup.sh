@@ -7,17 +7,17 @@ cd "$(dirname "$0")/.."
 sudo chown node:node node_modules
 
 echo "Installing dependencies..."
-npm ci
+# pnpm ships with the base image and switches to package.json's packageManager version
+pnpm install --frozen-lockfile
 
 echo "Generating the Prisma client..."
-npx prisma generate
+pnpm exec prisma generate
 
 echo "Applying migrations..."
-npx prisma migrate deploy
+pnpm migration:run
 
 echo "Loading reference data and the admin login..."
-npm run seed:ref
-npm run seed:admin
+pnpm seed:run
 
 # gitleaks, the same secret scanner CI runs (.github/workflows/gitleaks.yml)
 if ! command -v gitleaks >/dev/null 2>&1; then
@@ -40,8 +40,8 @@ fi
 cat <<'EOF'
 
 Dev container ready.
-  API:     npm run start:dev        -> http://localhost:3200/v1/docs
-  Worker:  npm run build && npm run worker
-  Tests:   npm test                 (uses its own khelveer_test database)
-  Demo:    npm run seed:demo        (logins in docs/AUTH_API.md, OTP 123456)
+  API:     pnpm start:dev           -> http://localhost:3200/v1/docs
+  Worker:  pnpm worker:dev
+  Tests:   pnpm test                (uses its own khelveer_test database)
+  Demo:    pnpm seed:all            (all demo data; logins in docs/AUTH_API.md, OTP 123456)
 EOF

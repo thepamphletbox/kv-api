@@ -54,17 +54,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # pnpm version comes from package.json's packageManager field
+      - name: Set up pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: .nvmrc
-          cache: npm
+          cache: pnpm
 
       - name: Install dependencies
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Generate the Prisma client
-        run: npx prisma generate
+        run: pnpm exec prisma generate
 
       # Each step below tees its output to ci-logs/, so the "Report the
       # failed step" step can surface the end of it as a PR annotation.
@@ -74,27 +78,27 @@ jobs:
         id: lint
         run: |
           set -o pipefail
-          npm run lint 2>&1 | tee ci-logs/lint.log
+          pnpm lint 2>&1 | tee ci-logs/lint.log
 
-      # `npm run format` rewrites files, which would hide problems in CI
+      # `pnpm format` rewrites files, which would hide problems in CI
       - name: Check formatting
         id: format
         run: |
           set -o pipefail
-          npm run format:check 2>&1 | tee ci-logs/format.log
+          pnpm format:check 2>&1 | tee ci-logs/format.log
 
       # tsc on the build config type-checks src/ only; this covers test/ and seed/ too
       - name: Type-check
         id: typecheck
         run: |
           set -o pipefail
-          npx tsc --noEmit -p tsconfig.json 2>&1 | tee ci-logs/typecheck.log
+          pnpm typecheck 2>&1 | tee ci-logs/typecheck.log
 
       - name: Build
         id: build
         run: |
           set -o pipefail
-          npm run build 2>&1 | tee ci-logs/build.log
+          pnpm build 2>&1 | tee ci-logs/build.log
 
       # The github-actions reporter turns each failing test into an
       # annotation on the PR. Coverage below the threshold in jest.config.js
@@ -103,7 +107,7 @@ jobs:
         id: test
         run: |
           set -o pipefail
-          npx jest --runInBand --coverage --reporters=default --reporters=github-actions 2>&1 | tee ci-logs/test.log
+          pnpm exec jest --runInBand --coverage --reporters=default --reporters=github-actions 2>&1 | tee ci-logs/test.log
 
       - name: Coverage summary
         if: always() && steps.test.outcome != 'skipped'
@@ -205,7 +209,7 @@ jobs:
         run: |
           for pass in 1 2; do
             echo "::group::Pass $pass"
-            docker run --rm --network host --env-file image.env kv-api:pr npx prisma migrate deploy
+            docker run --rm --network host --env-file image.env kv-api:pr ./node_modules/.bin/prisma migrate deploy
             echo "::endgroup::"
           done
 

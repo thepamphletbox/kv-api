@@ -247,7 +247,7 @@ export class VbScoringService {
       },
     });
     // the chain closes with the rally: open touches belong to it, plus the point-ending touch
-    let tseq = (await tx.rally_touches.aggregate({ where: { match_id: m.id }, _max: { seq: true } }))._max.seq ?? 0;
+    const tseq = (await tx.rally_touches.aggregate({ where: { match_id: m.id }, _max: { seq: true } }))._max.seq ?? 0;
     if (pending.length)
       await tx.rally_touches.updateMany({
         where: { id: { in: pending.map((t: any) => t.id) } },
@@ -267,7 +267,7 @@ export class VbScoringService {
           id: newId(),
           match_id: m.id,
           rally_id: rallyId,
-          seq: ++tseq,
+          seq: tseq + 1,
           type: closing,
           side_no: actor.s,
           slot_no: actor.n,

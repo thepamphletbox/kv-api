@@ -136,7 +136,7 @@ export class VolleyballService {
     private readonly view: MatchViewService,
     private readonly notifications: NotificationsService,
     private readonly teams: TeamsService,
-  ) {}
+  ) { }
 
   private isMinor(p: { dob: Date }) {
     return ageOn(dateStr(p.dob), this.clock.now()) < 18;
@@ -173,7 +173,6 @@ export class VolleyballService {
     await this.ensureConsent(mine, user.id);
 
     // sides: a saved team ({teamId}) or ad-hoc players (optionally saved as a team afterwards, saveAsTeam)
-    const sideCfg = (n: number) => b.sides.find((x) => x.sideNo === n);
     if (new Set(b.sides.map((x) => x.sideNo)).size !== b.sides.length)
       throw bad('sides', 'A side is listed twice', 400);
     const teamOf = new Map<number, any>();

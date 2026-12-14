@@ -13,7 +13,7 @@ regexes = [
   '''change-me[a-z0-9-]*''',
 ]
 paths = [
-  '''(^|/)package-lock\.json$''',
+  '''(^|/)pnpm-lock\.yaml$''',
   '''(^|/)dist/''',
   '''(^|/)coverage/''',
   '''(^|/)node_modules/''',

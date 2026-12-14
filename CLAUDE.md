@@ -56,17 +56,19 @@ kv-kit's `spec/` is read-only from here, except `openapi.yaml` for contract chan
 ## Database
 
 - PostgreSQL 16 with PostGIS, through Prisma 6. `prisma/migrations/` is the source of truth. See `prisma/README.md`.
-- **Every schema change is a new numbered SQL migration** (`00NN_<name>/migration.sql`). Never edit one that exists. Then update `schema.prisma` and run `npx prisma generate`.
+- **Every schema change is a new numbered SQL migration**: `pnpm migration:create <short_name>` makes `00NN_<short_name>/migration.sql`. Never edit one that exists. Then `pnpm migration:run`, update `schema.prisma` and `pnpm prisma:generate`.
 - Migrations are forward-only (Prisma has no down migrations). Write them additive, with backfills in the same file.
 
 ## Commits and tests
 
 - Commit subjects start with the ticket id from `../kv-kit/spec/BACKLOG.md` or the Phase 2 specs (`BE-42:`, `VB-BE-30/31:`, `U-BE-04:`) and say what changed. Cite rules and decisions by id (`BR-39`, `D-203`, `CC-42`) rather than restating them.
 - Domain rules must reproduce `../kv-kit/spec/seed/business-rule-test-cases.json` exactly (AGENTS-BE §5).
-- `npm test` runs unit and integration tests against a real Postgres and Redis (`khelveer_test`, Redis prefix `kvtest:`). Tests skip type checks, so also run `npx tsc --noEmit -p tsconfig.json`. Run `npm run lint` and `npm run build` before pushing; the PR workflow runs these, `npm run format:check` and the tests with the coverage threshold (`jest.config.js`), plus gitleaks, Semgrep (fails on any finding) and ZAP.
+- `pnpm test` runs unit and integration tests against a real Postgres and Redis (`khelveer_test`, Redis prefix `kvtest:`). Tests skip type checks, so also run `pnpm typecheck`. Run `pnpm lint` and `pnpm build` before pushing; the PR workflow runs these, `pnpm format:check` and the tests with the coverage threshold (`jest.config.js`), plus gitleaks, Semgrep (fails on any finding) and ZAP.
 - Hooks: pre-commit formats and lints staged files and scans them with gitleaks; pre-push runs lint, format check and type-check. Don't bypass them with `--no-verify`.
 - Coverage must not drop below the threshold. Add tests with new code; never lower the threshold to make a change pass.
-- When the contract changes in kv-kit, run `npm run spec:sync` and commit `spec/api/openapi.yaml`: CI and the image use that copy.
+- When the contract changes in kv-kit, run `pnpm spec:sync` and commit `spec/api/openapi.yaml`: CI and the image use that copy.
 - Node 26.13.1 everywhere (`.nvmrc`, `engines`, Dockerfile, dev container). Change all four together.
+- pnpm only (`packageManager: pnpm@10.34.9`, `pnpm-lock.yaml`); never commit a `package-lock.json`. pnpm doesn't hoist: import only packages listed in `package.json`. A dependency that needs install scripts must be added to `pnpm.onlyBuiltDependencies`.
+- Keep framework and tooling majors in step with pb-api (NestJS 12, TypeScript 6, Jest 30, ESLint 10). NestJS 12 is ESM-only: the app loads it through Node's `require(esm)`, and Jest through `test/support/esm-to-cjs.transformer.js`. TypeScript 6 needs `types` listed in `tsconfig.json` and rejects deprecated options such as `baseUrl`.
 - Integration tests build the real app (`createTestApp`) and log in through OTP `123456`. Freeze the clock when a test depends on the date or weekday.
 - Test phone numbers are random; `9000000xxx` numbers belong to demo seeds and `97xxxxxxxx` to journey tests (`seed:clean-e2e`).

@@ -239,8 +239,8 @@ export class SearchService {
       const nearestId = venuesHit.sort((a, b) => dist(a) - dist(b))[0];
       const nv = vrows.find((v) => v.venue_id === nearestId)!;
 
-      let fromFee: number | null = null;
-      let feeUnit: 'MONTH' | 'SESSION' | 'PACKAGE' = 'MONTH';
+      let fromFee: number | null;
+      let feeUnit: 'MONTH' | 'SESSION' | 'PACKAGE';
       if (mBatches.length) {
         const cheapest = [...mBatches].sort((a, b) => a.fee_paise - b.fee_paise)[0];
         fromFee = cheapest.fee_paise;
