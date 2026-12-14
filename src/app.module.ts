@@ -10,6 +10,7 @@ import { ProblemFilter } from './common/problem';
 import { PrismaService } from './common/prisma.service';
 import { RedisService } from './common/redis.service';
 import { QueueService } from './jobs/queues';
+import { TelemetryLifecycle } from './telemetry/telemetry.lifecycle';
 import { AdminModule } from './modules/admin/admin.module';
 import { CoachModule } from './modules/coach/coach.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
@@ -42,7 +43,7 @@ import { ReferenceModule } from './modules/reference/reference.module';
 
 @Global()
 @Module({
-  providers: [PrismaService, RedisService, Clock, AppConfig, QueueService],
+  providers: [PrismaService, RedisService, Clock, AppConfig, QueueService, TelemetryLifecycle],
   exports: [PrismaService, RedisService, Clock, AppConfig, QueueService],
 })
 class CoreModule {}

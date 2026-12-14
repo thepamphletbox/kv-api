@@ -1,3 +1,7 @@
+import { contextLogger } from './logger';
+
+const log = contextLogger('Hooks');
+
 /** Tiny in-process hook bus so modules can react to each other without circular imports (e.g. batch closed -> refunds). */
 type Handler = (id: string) => Promise<unknown> | unknown;
 type Event = 'batch.closed' | 'booking.cancelled' | 'account.deletion_requested' | 'consent.withdrawn';
@@ -8,7 +12,7 @@ export const Hooks = {
   async emit(event: Event, id: string) {
     for (const [k, fn] of handlers) {
       if (!k.startsWith(`${event}|`)) continue;
-      try { await fn(id); } catch (e) { console.error(`hook ${k} failed`, e); }
+      try { await fn(id); } catch (e) { log.error('hook failed', { hook: k, stack: (e as Error)?.stack ?? String(e) }); }
     }
   },
 };

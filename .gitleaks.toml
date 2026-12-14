@@ -1,0 +1,20 @@
+title = "kv-api gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Dev-only placeholders and generated files"
+# Documented dev defaults that are refused in production by
+# assertProductionConfig() (src/setup.ts), and CI dummies
+regexes = [
+  '''dev-only-[a-z0-9-]*secret[a-z0-9-]*''',
+  '''ci-only-dummy-[a-z0-9-]*''',
+  '''change-me[a-z0-9-]*''',
+]
+paths = [
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)dist/''',
+  '''(^|/)coverage/''',
+  '''(^|/)node_modules/''',
+]

@@ -1,4 +1,5 @@
 import { ArgumentsHost, Catch, ExceptionFilter, HttpException, Logger } from '@nestjs/common';
+import { SpanStatusCode, trace } from '@opentelemetry/api';
 import { ZodError } from 'zod';
 
 export type ErrorCode =
@@ -67,7 +68,13 @@ export class ProblemFilter implements ExceptionFilter {
       this.logger.error(`unhandled ${(exception as Error)?.name}: ${(exception as Error)?.message}`, (exception as Error)?.stack);
       detail = 'Unexpected error';
     }
-    if (status >= 500) detail = status === 500 ? 'Unexpected error' : detail;
+    if (status >= 500) {
+      detail = status === 500 ? 'Unexpected error' : detail;
+      // The request's trace keeps the real cause (the response never does)
+      const span = trace.getActiveSpan();
+      if (span && exception instanceof Error) span.recordException(exception);
+      span?.setStatus({ code: SpanStatusCode.ERROR });
+    }
 
     const body = {
       type: `https://api.khelveer.in/problems/${code.toLowerCase().replace(/_/g, '-')}`,

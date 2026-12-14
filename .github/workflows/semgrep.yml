@@ -1,0 +1,36 @@
+name: Semgrep SAST
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Weekly full scan picks up rules added to the Semgrep registry since the last PR
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep:
+    name: Semgrep Scan
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Findings fail this check through --error and show in the Actions log.
+      # SARIF upload to GitHub code scanning needs GitHub Advanced Security,
+      # so it is left out on purpose.
+      - name: Run Semgrep
+        run: |
+          semgrep scan \
+            --config auto \
+            --config p/typescript \
+            --config p/nodejs \
+            --config p/owasp-top-ten \
+            --error
+        env:
+          # Optional: findings history in Semgrep Cloud. Leave unset to run offline.
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}

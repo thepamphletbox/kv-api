@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Runs once after the dev container is created (postCreateCommand).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# The node_modules volume is created by root; hand it to the dev user
+sudo chown node:node node_modules
+
+echo "Installing dependencies..."
+npm ci
+
+echo "Generating the Prisma client..."
+npx prisma generate
+
+echo "Applying migrations..."
+npx prisma migrate deploy
+
+echo "Loading reference data and the admin login..."
+npm run seed:ref
+npm run seed:admin
+
+# gitleaks, the same secret scanner CI runs (.github/workflows/gitleaks.yml)
+if ! command -v gitleaks >/dev/null 2>&1; then
+  echo "Installing gitleaks..."
+  GITLEAKS_VERSION="8.21.2"
+  case "$(dpkg --print-architecture)" in
+    arm64) GL_ARCH=arm64 ;;
+    *) GL_ARCH=x64 ;;
+  esac
+  curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_${GL_ARCH}.tar.gz" -o /tmp/gitleaks.tar.gz
+  tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+  sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+  rm -f /tmp/gitleaks /tmp/gitleaks.tar.gz
+fi
+
+if [ ! -f ../kv-kit/spec/api/openapi.yaml ]; then
+  echo "Note: ../kv-kit not found beside kv-api; using the vendored spec/api/openapi.yaml"
+fi
+
+cat <<'EOF'
+
+Dev container ready.
+  API:     npm run start:dev        -> http://localhost:3200/v1/docs
+  Worker:  npm run build && npm run worker
+  Tests:   npm test                 (uses its own khelveer_test database)
+  Demo:    npm run seed:demo        (logins in docs/AUTH_API.md, OTP 123456)
+EOF

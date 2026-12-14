@@ -27,7 +27,7 @@ describe('volleyball engine (V-M2)', () => {
     ({ state } = run([...times(1, 24), ...times(2, 24), 1, 2, 1, 1]));
     expect(state.sets).toEqual([{ setNo: 1, side1: 27, side2: 25, winnerSide: 1 }]); expect(state.setNo).toBe(2); expect(state.setsWon).toEqual([1, 0]);
     // set 2 starts with side 2 serving; side 2 takes sets 2 and 3 -> deciding set to 15
-    const s1 = times(1, 25); const s2 = times(2, 25); const s3 = [...times(1, 14), ...times(2, 14), 1, 2, 2, 2];
+    const s1 = times(1, 25); const s2 = times(2, 25); const s3: Side[] = [...times(1, 14), ...times(2, 14), 1, 2, 2, 2];
     ({ state } = run([...s1, ...s2, ...s3]));
     expect(state.sets[2]).toMatchObject({ side1: 15, side2: 17, winnerSide: 2 }); // 14-14, then 15-14, 15-15, 15-16, 15-17: win by 2, no cap
   });
@@ -35,7 +35,7 @@ describe('volleyball engine (V-M2)', () => {
     const c = cfg();
     const sets = [...times(1, 25), ...times(2, 25)];
     let st = replayVb(c, roster(), {}, sets).state; expect(st.setNo).toBe(3);
-    const courts = startCourts(c, roster(), {}); let infos: any[] = [];
+    const courts = startCourts(c, roster(), {}); const infos: any[] = [];
     for (let i = 0; i < 8; i++) { const r = applyRally(st, 1, c, roster(), courts); st = r.state; infos.push(r.info); }
     expect(infos.map((i) => i.changeEnds)).toEqual([null, null, null, null, null, null, null, 'MID_DECIDER']);
     for (let i = 0; i < 7; i++) { const r = applyRally(st, 1, c, roster(), courts); st = r.state; }
@@ -49,7 +49,7 @@ describe('volleyball engine (V-M2)', () => {
     expect(slots([2, 1, 2])[2][0]).toBe(3); // side 2 regains serve twice: 2 then 3
   });
   it('libero: back row only, cannot serve, swap is not a substitution, auto swap back before the front row', () => {
-    const c = cfg(); const r = roster(); let { state } = run([]);
+    const c = cfg(); const r = roster(); const { state } = run([]);
     // libero for position 5 (slot 5) while serving is fine; for position 1 (the server) it is refused
     expect(applySub(state, c, r, 1, 1, 9, true).error).toMatch(/cannot serve/);
     expect(applySub(state, c, r, 1, 2, 9, true).error).toMatch(/back-row/); // position 2 is front row

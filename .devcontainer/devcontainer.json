@@ -1,0 +1,54 @@
+{
+  "name": "kv-api",
+  "dockerComposeFile": "docker-compose.yml",
+  "service": "app",
+  "workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+
+  "features": {
+    "ghcr.io/devcontainers/features/git:1": {},
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+
+  // API, Grafana, Postgres, Redis
+  "forwardPorts": [3200, "lgtm:3000", "postgres:5432", "redis:6379"],
+  "portsAttributes": {
+    "3200": { "label": "kv-api" },
+    "lgtm:3000": { "label": "Grafana" },
+    "postgres:5432": { "label": "Postgres", "onAutoForward": "silent" },
+    "redis:6379": { "label": "Redis", "onAutoForward": "silent" }
+  },
+
+  "mounts": [
+    "source=${localEnv:HOME}/.gitconfig,target=/home/node/.gitconfig,type=bind,consistency=cached",
+    "source=${localEnv:HOME}/.ssh,target=/home/node/.ssh,type=bind,consistency=cached"
+  ],
+
+  "postCreateCommand": "bash .devcontainer/setup.sh",
+
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "anthropic.claude-code",
+        "dbaeumer.vscode-eslint",
+        "esbenp.prettier-vscode",
+        "Prisma.prisma",
+        "Orta.vscode-jest",
+        "redhat.vscode-yaml",
+        "42Crunch.vscode-openapi",
+        "eamodio.gitlens",
+        "ms-azuretools.vscode-docker",
+        "cweijan.vscode-postgresql-client2",
+        "github.vscode-github-actions",
+        "semgrep.semgrep"
+      ],
+      "settings": {
+        "editor.formatOnSave": false,
+        "editor.defaultFormatter": "esbenp.prettier-vscode",
+        "typescript.tsdk": "node_modules/typescript/lib",
+        "jest.runMode": "on-demand"
+      }
+    }
+  },
+
+  "remoteUser": "node"
+}

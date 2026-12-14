@@ -1,0 +1,3193 @@
+openapi: 3.1.0
+info:
+  title: KhelVeer API
+  version: 1.0.0-phase1
+  description: |
+    Phase 1 REST contract for the KhelVeer mobile app and admin console.
+    Conventions (see PRD §13): camelCase JSON, UUID ids, ISO-8601 UTC timestamps, money in integer paise (`*Paise`),
+    cursor pagination (`cursor`, `limit` → `items`, `nextCursor`), RFC 9457 problem errors with stable `code`,
+    `Idempotency-Key` required on money/booking/attendance/assessment POSTs.
+    Business rule references (BR-xx) point to docs/PRD.md.
+servers:
+  - url: https://api.khelveer.in/v1
+    description: Production (placeholder)
+  - url: http://localhost:3000/v1
+    description: Local
+security:
+  - bearerAuth: []
+tags:
+  - {name: auth}
+  - {name: me}
+  - {name: reference}
+  - {name: players}
+  - {name: coach-self}
+  - {name: venues}
+  - {name: batches}
+  - {name: sessions}
+  - {name: slots}
+  - {name: discovery}
+  - {name: bookings}
+  - {name: enrolments}
+  - {name: payments}
+  - {name: assessments}
+  - {name: reviews}
+  - {name: leaderboards}
+  - {name: chat}
+  - {name: notifications}
+  - {name: academy}
+  - {name: admin}
+  - {name: webhooks}
+  - {name: matches}
+  - {name: competitions}
+  - {name: selector}
+  - {name: sessions}
+
+paths:
+  # ---------------- AUTH ----------------
+  /auth/otp:
+    post:
+      tags: [auth]
+      security: []
+      summary: Send OTP to an Indian mobile number (BR OTP limits in seed/config.json)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone]
+              properties:
+                phone: {type: string, pattern: '^[6-9][0-9]{9}$', description: 10-digit number without +91}
+      responses:
+        '202': {description: OTP sent, content: {application/json: {schema: {type: object, properties: {resendAfterSeconds: {type: integer, example: 30}}}}}}
+        '429': {$ref: '#/components/responses/Problem'}
+  /auth/verify:
+    post:
+      tags: [auth]
+      security: []
+      summary: Verify OTP and get tokens
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, otp]
+              properties:
+                phone: {type: string}
+                otp: {type: string, pattern: '^[0-9]{6}$'}
+                deviceId: {type: string}
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AuthTokens'}}}}
+        '400': {$ref: '#/components/responses/Problem'}
+  /auth/refresh:
+    post:
+      tags: [auth]
+      security: []
+      summary: Rotate refresh token
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [refreshToken], properties: {refreshToken: {type: string}}}}}
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AuthTokens'}}}}
+        '401': {$ref: '#/components/responses/Problem'}
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: Revoke current refresh token
+      responses: {'204': {description: Logged out}}
+
+  # ---------------- ME ----------------
+  /me:
+    get:
+      tags: [me]
+      summary: Current account with roles, sports, players and coach summary
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Me'}}}}}
+    patch:
+      tags: [me]
+      summary: Update name, email, language, city, avatar, WhatsApp opt-in, last active role
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: {type: string}
+                email: {type: string, format: email}
+                language: {type: string, enum: [en, hi]}
+                cityId: {type: string, format: uuid}
+                lat: {type: number, minimum: -90, maximum: 90, description: 'Optional; stored rounded to 2 decimals (~1 km). Send with lng. Without cityId, a position within 60 km of a supported city sets the city (CC-09).'}
+                lng: {type: number, minimum: -180, maximum: 180}
+                avatarKey: {type: string}
+                whatsappOptIn: {type: boolean}
+                lastActiveRole: {$ref: '#/components/schemas/Role'}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Me'}}}}}
+    delete:
+      tags: [me]
+      summary: Request account deletion (DPDP; completed within 30 days)
+      responses: {'202': {description: Deletion scheduled}}
+  /me/data-export:
+    get:
+      tags: [me]
+      summary: DPDP data export of the caller and their children as JSON (additive, CC-07)
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {exportedAt: {type: string, format: date-time}, account: {type: object}, players: {type: array, items: {type: object}}}, additionalProperties: true}}}}}
+  /me/roles:
+    post:
+      tags: [me]
+      summary: Add a role (S01). STUDENT requires dob ≥ 18 years (creates self player).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: {$ref: '#/components/schemas/Role'}
+                selfPlayer: {$ref: '#/components/schemas/PlayerCreate'}
+                playerOnly: {type: boolean, description: 'STUDENT role only: Player (matches only), no coach or batch needed (D-161)'}
+      responses:
+        '201': {description: Added, content: {application/json: {schema: {$ref: '#/components/schemas/Me'}}}}
+        '422': {$ref: '#/components/responses/Problem'}
+  /me/age-check:
+    post:
+      tags: [me]
+      summary: "CC-42 (U18). Asked after OTP. over18=true: DOB (optional here, required later) must not contradict. over18=false: dob + firstName required; 13-17 creates the teen self player and ageStatus TEEN_PENDING; under 13 gets 422 AGE_UNDER_13 and nothing is stored. A teen cannot flip to adult (409)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [over18]
+              properties:
+                over18: {type: boolean}
+                dob: {type: string, format: date}
+                firstName: {type: string}
+                lastName: {type: string}
+                gender: {type: string, enum: [MALE, FEMALE, OTHER, UNDISCLOSED]}
+      responses:
+        '200': {description: Updated, content: {application/json: {schema: {$ref: '#/components/schemas/Me'}}}}
+        '409': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
+  /me/teen/parent-invite:
+    post:
+      tags: [me]
+      summary: "CC-42. TEEN_PENDING teen sends (or re-sends / changes) the parent's number; an SMS link is sent, valid 48 h. Replaces any earlier open invite. 429 after 5 in 24 h."
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [parentPhone], properties: {parentPhone: {type: string, description: '10-digit Indian mobile'}}}}}
+      responses:
+        '201': {description: Sent, content: {application/json: {schema: {$ref: '#/components/schemas/ParentInviteSent'}}}}
+        '409': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
+  /me/teen/claim-login:
+    post:
+      tags: [me]
+      summary: "CC-42. A teen logs in with the number a parent entered in give-login and takes over the managed child profile (same player id, stats, consents); account becomes TEEN_ACTIVE."
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [token], properties: {token: {type: string}}}}}
+      responses:
+        '200': {description: Attached, content: {application/json: {schema: {$ref: '#/components/schemas/TeenLinkResult'}}}}
+        '404': {$ref: '#/components/responses/Problem'}
+        '409': {$ref: '#/components/responses/Problem'}
+        '410': {$ref: '#/components/responses/Problem'}
+  /me/teens:
+    get:
+      tags: [me]
+      summary: "CC-42. A parent's linked teens (ACTIVE and REVOKED)"
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/LinkedTeen'}}}}}
+  /parents/invites/{token}:
+    parameters: [{name: token, in: path, required: true, schema: {type: string}}]
+    get:
+      tags: [me]
+      summary: "CC-42. Parent (logged in with the invited number) reads the request. 404 for any other number; 410 INVITE_EXPIRED."
+      responses:
+        '200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/ParentInviteView'}}}}
+        '404': {$ref: '#/components/responses/Problem'}
+        '410': {$ref: '#/components/responses/Problem'}
+  /parents/invites/{token}/approve:
+    parameters: [{name: token, in: path, required: true, schema: {type: string}}]
+    post:
+      tags: [me]
+      summary: "CC-42. Parent grants consent. 403 KYC_REQUIRED until the parent's KYC passed; 422 CONSENT_REQUIRED unless DATA_PROCESSING is granted. This is the only way a teen becomes TEEN_ACTIVE. LEADERBOARD_PUBLIC/MEDIA_PUBLIC are optional and default off."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [textVersion, consents]
+              properties:
+                textVersion: {type: string}
+                consents: {type: array, minItems: 1, items: {type: object, required: [type, granted], properties: {type: {type: string, enum: [DATA_PROCESSING, LEADERBOARD_PUBLIC, MEDIA_PUBLIC]}, granted: {type: boolean}}}}
+      responses:
+        '200': {description: Approved, content: {application/json: {schema: {$ref: '#/components/schemas/TeenLinkResult'}}}}
+        '403': {$ref: '#/components/responses/Problem'}
+        '404': {$ref: '#/components/responses/Problem'}
+        '410': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
+  /parents/links/{teenUserId}:
+    parameters: [{name: teenUserId, in: path, required: true, schema: {type: string, format: uuid}}]
+    delete:
+      tags: [me]
+      summary: "CC-42. Parent revokes consent: the teen is TEEN_SUSPENDED at once (every endpoint but GET/PATCH/DELETE /me returns 403 CONSENT_REQUIRED), enrolments end, data is purged after 30 days."
+      responses: {'204': {description: Revoked}, '404': {$ref: '#/components/responses/Problem'}}
+  /players/{playerId}/give-login:
+    parameters: [{name: playerId, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [players]
+      summary: "CC-42. Parent gives a managed child aged 13-17 their own login: SMS link to the teen's number, valid 48 h. Needs parent KYC and the DATA_PROCESSING consent."
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [phone], properties: {phone: {type: string, description: '10-digit Indian mobile of the teen'}}}}}
+      responses:
+        '201': {description: Sent, content: {application/json: {schema: {$ref: '#/components/schemas/ParentInviteSent'}}}}
+        '404': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
+  /me/sports:
+    put:
+      tags: [me]
+      summary: Add selected sports (S02); additive since CC-12, also adds them to the caller's own player
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [sportCodes], properties: {sportCodes: {type: array, minItems: 1, items: {$ref: '#/components/schemas/SportCode'}}}}}}
+      responses: {'204': {description: Saved}}
+  /me/sports/{sportCode}:
+    parameters: [{$ref: '#/components/parameters/sportCode'}]
+    delete:
+      tags: [me]
+      summary: Remove a sport from the caller's own player (history kept). 409 SPORT_IN_USE with an active enrolment or upcoming trial
+      responses: {'204': {description: Removed}, '409': {$ref: '#/components/responses/Problem'}}
+  /me/devices:
+    post:
+      tags: [me]
+      summary: Register push token
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [platform, pushToken], properties: {platform: {type: string, enum: [android, ios, web]}, pushToken: {type: string}, appVersion: {type: string}}}}}
+      responses: {'204': {description: Registered}}
+  /me/notification-prefs:
+    get:
+      tags: [me]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/NotificationPref'}}}}}}
+    put:
+      tags: [me]
+      requestBody: {required: true, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/NotificationPref'}}}}}
+      responses: {'204': {description: Saved}}
+  /me/kyc:
+    post:
+      tags: [me]
+      summary: Start identity verification (parents before adding a child; coaches before submission). Result arrives by webhook.
+      responses:
+        '201': {description: Started, content: {application/json: {schema: {type: object, properties: {redirectUrl: {type: string, format: uri}, sdkToken: {type: string}, status: {$ref: '#/components/schemas/KycStatus'}}}}}}
+  /me/favourites:
+    get:
+      tags: [me]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/CoachCard'}}}}}}
+  /me/favourites/{coachId}:
+    parameters: [{$ref: '#/components/parameters/coachId'}]
+    put:
+      tags: [me]
+      summary: Save coach; optional seat alert for a full batch
+      requestBody: {content: {application/json: {schema: {type: object, properties: {seatAlertBatchId: {type: string, format: uuid}}}}}}
+      responses: {'204': {description: Saved}}
+    delete:
+      tags: [me]
+      responses: {'204': {description: Removed}}
+  /me/sessions:
+    get:
+      tags: [me]
+      summary: Student/parent sessions across self and children (S18)
+      parameters:
+        - {name: tab, in: query, required: true, schema: {type: string, enum: [UPCOMING, PAST]}}
+        - {name: playerId, in: query, schema: {type: string, format: uuid}}
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/StudentSessionPage'}}}}}
+  /me/home:
+    get:
+      tags: [me]
+      summary: Student home feed (S27)
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/StudentHome'}}}}}
+
+  # ---------------- REFERENCE ----------------
+  /cities:
+    get:
+      tags: [reference]
+      security: []
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/City'}}}}}}
+  /geo/resolve:
+    get:
+      tags: [reference]
+      security: []
+      summary: Nearest active city to a position; supported=true when within 60 km (CC-09)
+      parameters:
+        - {name: lat, in: query, required: true, schema: {type: number, minimum: -90, maximum: 90}}
+        - {name: lng, in: query, required: true, schema: {type: number, minimum: -180, maximum: 180}}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [cityId, cityName, distanceKm, supported]
+                properties:
+                  cityId: {type: [string, 'null'], format: uuid}
+                  cityName: {type: [string, 'null']}
+                  distanceKm: {type: [number, 'null']}
+                  supported: {type: boolean}
+        '400': {$ref: '#/components/responses/Problem'}
+  /sports:
+    get:
+      tags: [reference]
+      security: []
+      summary: Sports catalogue with skills; with cityId adds coach counts and availability (BR-01)
+      parameters:
+        - {name: cityId, in: query, schema: {type: string, format: uuid}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Sport'}}}}}}
+  /sport-requests:
+    post:
+      tags: [reference]
+      summary: Request a sport / notify me (US-SPORT-02)
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, properties: {sportCode: {$ref: '#/components/schemas/SportCode'}, sportName: {type: string}, cityId: {type: string, format: uuid}}}}}
+      responses: {'201': {description: Recorded}}
+  /uploads:
+    post:
+      tags: [reference]
+      summary: Get a pre-signed upload URL (valid 10 min)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [purpose, contentType, sizeBytes]
+              properties:
+                purpose: {type: string, enum: [AVATAR, CREDENTIAL, VENUE_PHOTO, CHAT_IMAGE, PLAYER_AVATAR]}
+                contentType: {type: string, enum: [image/jpeg, image/png, application/pdf]}
+                sizeBytes: {type: integer, maximum: 10485760}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {type: object, properties: {key: {type: string}, uploadUrl: {type: string, format: uri}, headers: {type: object, additionalProperties: {type: string}}, expiresAt: {type: string, format: date-time}}}}}}
+  /events:
+    post:
+      tags: [reference]
+      summary: Batched analytics events (PRD §12). Never send child identifiers.
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, properties: {events: {type: array, maxItems: 100, items: {type: object, required: [name, occurredAt], properties: {name: {type: string}, occurredAt: {type: string, format: date-time}, props: {type: object}}}}}}}}
+      responses: {'202': {description: Accepted}}
+
+  # ---------------- PLAYERS ----------------
+  /players:
+    get:
+      tags: [players]
+      summary: Players owned by the caller (self + children)
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Player'}}}}}}
+    post:
+      tags: [players]
+      summary: Create a child player (parent, KYC PASSED required; BR-40). Consents must follow before enrolment.
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PlayerCreate'}}}}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Player'}}}}
+        '403': {$ref: '#/components/responses/Problem'}
+  /players/{playerId}:
+    parameters: [{$ref: '#/components/parameters/playerId'}]
+    get:
+      tags: [players]
+      summary: Player profile (owner, or coach with relationship per BR-03)
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Player'}}}}}
+    patch:
+      tags: [players]
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/PlayerUpdate'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Player'}}}}}
+  /players/{playerId}/sports/{sportCode}:
+    parameters: [{$ref: '#/components/parameters/playerId'}, {$ref: '#/components/parameters/sportCode'}]
+    put:
+      tags: [players]
+      summary: Add/update a sport on a player with level and attributes
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PlayerSportInput'}}}}
+      responses: {'204': {description: Saved}}
+    delete:
+      tags: [players]
+      summary: Remove a sport from a player (history kept). 409 SPORT_IN_USE with an active enrolment or upcoming trial
+      responses: {'204': {description: Removed}, '409': {$ref: '#/components/responses/Problem'}}
+    get:
+      tags: [players]
+      summary: Per-sport summary for S07 (rating, rank, attendance, latest assessment, badges)
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlayerSportSummary'}}}}}
+  /players/{playerId}/assessments:
+    parameters: [{$ref: '#/components/parameters/playerId'}]
+    get:
+      tags: [players]
+      parameters: [{name: sportCode, in: query, required: true, schema: {$ref: '#/components/schemas/SportCode'}}, {$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/AssessmentPage'}}}}}
+  /players/{playerId}/consents:
+    parameters: [{$ref: '#/components/parameters/playerId'}]
+    get:
+      tags: [players]
+      responses: {'200': {description: Current state per consent type, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Consent'}}}}}}
+    post:
+      tags: [players]
+      summary: Grant or withdraw consents (parent only). DATA_PROCESSING withdrawal triggers BR-40 effects.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [consents, textVersion]
+              properties:
+                textVersion: {type: string, example: '2026-12-01'}
+                consents: {type: array, items: {type: object, required: [type, granted], properties: {type: {$ref: '#/components/schemas/ConsentType'}, granted: {type: boolean}}}}
+      responses: {'201': {description: Recorded, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Consent'}}}}}}
+
+  # ---------------- COACH SELF ----------------
+  /coach/profile:
+    post:
+      tags: [coach-self]
+      summary: Create coach profile (adds COACH role)
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CoachProfileInput'}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/CoachSelf'}}}}}
+    get:
+      tags: [coach-self]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CoachSelf'}}}}}
+    patch:
+      tags: [coach-self]
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/CoachProfileInput'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CoachSelf'}}}}}
+  /coach/sports/{sportCode}:
+    parameters: [{$ref: '#/components/parameters/sportCode'}]
+    put:
+      tags: [coach-self]
+      summary: Add/update a coached sport (max 5, BR-12)
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CoachSportInput'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CoachSport'}}}}}
+    delete:
+      tags: [coach-self]
+      summary: Remove sport (only if no active batches)
+      responses: {'204': {description: Removed}, '409': {$ref: '#/components/responses/Problem'}}
+  /coach/sports/{sportCode}/submit:
+    parameters: [{$ref: '#/components/parameters/sportCode'}]
+    post:
+      tags: [coach-self]
+      summary: Submit coach-sport for verification (requirements in PRD §6.1)
+      responses: {'200': {description: Submitted, content: {application/json: {schema: {$ref: '#/components/schemas/CoachSport'}}}}, '422': {$ref: '#/components/responses/Problem'}}
+  /coach/credentials:
+    post:
+      tags: [coach-self]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CredentialInput'}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Credential'}}}}}
+  /coach/credentials/{credentialId}:
+    delete:
+      tags: [coach-self]
+      parameters: [{name: credentialId, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses: {'204': {description: Deleted}}
+  /coach/payout-account:
+    put:
+      tags: [coach-self]
+      summary: Set payout UPI or bank; verified by penny-drop (async)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - {type: object, required: [method, upiId], properties: {method: {const: UPI}, upiId: {type: string}}}
+                - {type: object, required: [method, accountNumber, ifsc, accountName], properties: {method: {const: BANK}, accountNumber: {type: string}, ifsc: {type: string, pattern: '^[A-Z]{4}0[A-Z0-9]{6}$'}, accountName: {type: string}}}
+      responses: {'202': {description: Verification started, content: {application/json: {schema: {type: object, properties: {masked: {type: string}, verified: {type: boolean}}}}}}}
+  /coach/dashboard:
+    get:
+      tags: [coach-self]
+      summary: S08 data
+      parameters: [{name: sportCode, in: query, schema: {$ref: '#/components/schemas/SportCode'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CoachDashboard'}}}}}
+  /coach/schedule:
+    get:
+      tags: [coach-self]
+      summary: S09 timeline of sessions, slots and blocks
+      parameters:
+        - {name: from, in: query, required: true, schema: {type: string, format: date}}
+        - {name: to, in: query, required: true, schema: {type: string, format: date}}
+        - {name: venueId, in: query, schema: {type: string, format: uuid}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/ScheduleItem'}}}}}}
+  /coach/time-off:
+    post:
+      tags: [coach-self]
+      summary: Block time; cancels overlapping sessions with BR-17 notices and blocks slots
+      parameters: [{$ref: '#/components/parameters/idempotencyKey'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [from, to, reason], properties: {from: {type: string, format: date-time}, to: {type: string, format: date-time}, reason: {type: string}, venueId: {type: string, format: uuid}}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {type: object, properties: {cancelledSessionIds: {type: array, items: {type: string, format: uuid}}, blockedSlotIds: {type: array, items: {type: string, format: uuid}}}}}}}}
+  /coach/venues:
+    get:
+      tags: [coach-self]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Venue'}}}}}}
+  /coach/batches:
+    get:
+      tags: [coach-self]
+      parameters: [{name: status, in: query, schema: {$ref: '#/components/schemas/BatchStatus'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Batch'}}}}}}
+  /coach/students:
+    get:
+      tags: [coach-self]
+      summary: S24
+      parameters:
+        - {name: sportCode, in: query, schema: {$ref: '#/components/schemas/SportCode'}}
+        - {name: batchId, in: query, schema: {type: string, format: uuid}}
+        - {name: status, in: query, schema: {type: string, enum: [ACTIVE, RENEWAL_DUE, LAPSED, TRIAL]}}
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CoachStudentPage'}}}}}
+  /coach/assessments-due:
+    get:
+      tags: [coach-self, assessments]
+      summary: Players needing an assessment this month (US-ASSESS-02)
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/CoachStudent'}}}}}}
+  /coach/earnings:
+    get:
+      tags: [coach-self]
+      summary: S23 monthly summary
+      parameters: [{name: month, in: query, required: true, schema: {type: string, pattern: '^[0-9]{4}-[0-9]{2}$'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/EarningsSummary'}}}}}
+  /coach/payouts:
+    get:
+      tags: [coach-self]
+      parameters: [{$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PayoutPage'}}}}}
+
+  # ---------------- VENUES ----------------
+  /venues:
+    post:
+      tags: [venues]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/VenueInput'}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Venue'}}}}}
+  /venues/{venueId}:
+    parameters: [{name: venueId, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [venues]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Venue'}}}}}
+    patch:
+      tags: [venues]
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/VenueInput'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Venue'}}}}}
+
+  # ---------------- BATCHES ----------------
+  /batches:
+    post:
+      tags: [batches]
+      summary: Create batch (BR-15, BR-41). status ACTIVE publishes it.
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/BatchInput'}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Batch'}}}}, '422': {$ref: '#/components/responses/Problem'}}
+  /batches/{batchId}:
+    parameters: [{$ref: '#/components/parameters/batchId'}]
+    get:
+      tags: [batches]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Batch'}}}}}
+    patch:
+      tags: [batches]
+      summary: Edit; fee changes apply from next cycle (US-BATCH-02)
+      requestBody: {content: {application/json: {schema: {$ref: '#/components/schemas/BatchInput'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Batch'}}}}}
+  /batches/{batchId}/status:
+    parameters: [{$ref: '#/components/parameters/batchId'}]
+    post:
+      tags: [batches]
+      summary: Pause, resume or close (close triggers BR-38 refunds)
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [status], properties: {status: {type: string, enum: [ACTIVE, PAUSED, CLOSED]}, endDate: {type: string, format: date}, reason: {type: string}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Batch'}}}}}
+  /batches/{batchId}/sessions:
+    parameters: [{$ref: '#/components/parameters/batchId'}]
+    get:
+      tags: [batches]
+      summary: Upcoming sessions (used by trial booking S17)
+      parameters: [{name: from, in: query, schema: {type: string, format: date}}, {name: to, in: query, schema: {type: string, format: date}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Session'}}}}}}
+
+  # ---------------- SESSIONS & ATTENDANCE ----------------
+  /sessions/{sessionId}/cancel:
+    parameters: [{$ref: '#/components/parameters/sessionId'}]
+    post:
+      tags: [sessions]
+      summary: Coach cancels a session (BR-17)
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [reason], properties: {reason: {type: string}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Session'}}}}}
+  /sessions/{sessionId}/roster:
+    parameters: [{$ref: '#/components/parameters/sessionId'}]
+    get:
+      tags: [sessions]
+      summary: S19 roster with current attendance
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Roster'}}}}}
+  /sessions/{sessionId}/attendance:
+    parameters: [{$ref: '#/components/parameters/sessionId'}]
+    put:
+      tags: [sessions]
+      summary: Mark attendance in bulk (BR-44). Offline-safe via Idempotency-Key.
+      parameters: [{$ref: '#/components/parameters/idempotencyKey'}]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [entries], properties: {entries: {type: array, items: {type: object, required: [playerId, status], properties: {playerId: {type: string, format: uuid}, status: {$ref: '#/components/schemas/AttendanceStatus'}}}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Roster'}}}}, '409': {$ref: '#/components/responses/Problem'}}
+  /sessions/{sessionId}/qr:
+    parameters: [{$ref: '#/components/parameters/sessionId'}]
+    get:
+      tags: [sessions]
+      summary: Current rotating QR token (BR-45); poll every 50 s
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {token: {type: string}, expiresAt: {type: string, format: date-time}, checkedIn: {type: integer}, expected: {type: integer}}}}}}}
+  /sessions/checkin:
+    post:
+      tags: [sessions]
+      summary: Student/parent scans QR to check in a player
+      parameters: [{$ref: '#/components/parameters/idempotencyKey'}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [token, playerId], properties: {token: {type: string}, playerId: {type: string, format: uuid}}}}}}
+      responses: {'200': {description: Checked in}, '410': {$ref: '#/components/responses/Problem'}}
+
+  # ---------------- SLOTS ----------------
+  /slots:
+    post:
+      tags: [slots]
+      summary: Create one slot or weekly repeating slots (BR-18). 409 on overlap.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sportCode, venueId, startsAt, durationMin, pricePaise]
+              properties:
+                sportCode: {$ref: '#/components/schemas/SportCode'}
+                venueId: {type: string, format: uuid}
+                startsAt: {type: string, format: date-time}
+                durationMin: {type: integer, enum: [30, 45, 60, 90]}
+                bufferMin: {type: integer, minimum: 0, maximum: 30}
+                pricePaise: {type: integer, minimum: 0}
+                repeatWeeklyUntil: {type: string, format: date}
+      responses: {'201': {description: Created, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Slot'}}}}}, '409': {$ref: '#/components/responses/Problem'}}
+  /slots/{slotId}:
+    delete:
+      tags: [slots]
+      parameters: [{name: slotId, in: path, required: true, schema: {type: string, format: uuid}}, {name: allInSeries, in: query, schema: {type: boolean}}]
+      responses: {'204': {description: Deleted}, '409': {$ref: '#/components/responses/Problem'}}
+
+  # ---------------- DISCOVERY (public) ----------------
+  /search/coaches:
+    get:
+      tags: [discovery]
+      summary: S03 coach search (BR-55 ranking; verified only)
+      parameters:
+        - {name: lat, in: query, required: true, schema: {type: number}}
+        - {name: lng, in: query, required: true, schema: {type: number}}
+        - {name: sportCode, in: query, schema: {$ref: '#/components/schemas/SportCode'}}
+        - {name: radiusKm, in: query, schema: {type: integer, enum: [2, 5, 10, 20], default: 10}}
+        - {name: q, in: query, description: 'Free text on coach name, academy or specialisation', schema: {type: string}}
+        - {name: level, in: query, schema: {$ref: '#/components/schemas/Level'}}
+        - {name: age, in: query, description: 'Player age for eligibility', schema: {type: integer}}
+        - {name: gender, in: query, schema: {$ref: '#/components/schemas/BatchGender'}}
+        - {name: timeOfDay, in: query, schema: {type: string, enum: [MORNING, AFTERNOON, EVENING]}}
+        - {name: days, in: query, schema: {type: string, enum: [WEEKDAYS, WEEKEND]}}
+        - {name: venueType, in: query, schema: {type: string}}
+        - {name: mode, in: query, schema: {type: string, enum: [BATCH, ONE_ON_ONE]}}
+        - {name: feeMaxPaise, in: query, schema: {type: integer}}
+        - {name: minRating, in: query, schema: {type: number}}
+        - {name: trialOnly, in: query, schema: {type: boolean}}
+        - {name: sort, in: query, schema: {type: string, enum: [RELEVANCE, DISTANCE, FEE_ASC, RATING], default: RELEVANCE}}
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CoachCardPage'}}}}}
+  /coaches/{coachId}:
+    parameters: [{$ref: '#/components/parameters/coachId'}]
+    get:
+      tags: [discovery]
+      summary: S04 public coach profile; stats per sport
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CoachPublic'}}}}}
+  /coaches/{coachId}/batches:
+    parameters: [{$ref: '#/components/parameters/coachId'}]
+    get:
+      tags: [discovery]
+      parameters: [{name: sportCode, in: query, schema: {$ref: '#/components/schemas/SportCode'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Batch'}}}}}}
+  /coaches/{coachId}/slots:
+    parameters: [{$ref: '#/components/parameters/coachId'}]
+    get:
+      tags: [discovery]
+      parameters:
+        - {name: sportCode, in: query, required: true, schema: {$ref: '#/components/schemas/SportCode'}}
+        - {name: from, in: query, schema: {type: string, format: date}}
+        - {name: to, in: query, schema: {type: string, format: date}}
+      responses: {'200': {description: Open slots, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Slot'}}}}}}
+  /coaches/{coachId}/reviews:
+    parameters: [{$ref: '#/components/parameters/coachId'}]
+    get:
+      tags: [discovery, reviews]
+      parameters: [{name: sportCode, in: query, schema: {$ref: '#/components/schemas/SportCode'}}, {$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/ReviewPage'}}}}}
+
+  # ---------------- BOOKINGS ----------------
+  /bookings:
+    post:
+      tags: [bookings]
+      summary: Book a trial (BR-32) or 1-on-1. Paid bookings return HELD + payment order is created separately.
+      parameters: [{$ref: '#/components/parameters/idempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, playerId]
+              properties:
+                type: {$ref: '#/components/schemas/BookingType'}
+                playerId: {type: string, format: uuid}
+                sessionId: {type: string, format: uuid, description: trial on a batch session}
+                slotId: {type: string, format: uuid}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Booking'}}}}
+        '409': {$ref: '#/components/responses/Problem'}
+        '422': {$ref: '#/components/responses/Problem'}
+  /bookings/{bookingId}:
+    parameters: [{name: bookingId, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [bookings]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Booking'}}}}}
+  /bookings/{bookingId}/cancel:
+    parameters: [{name: bookingId, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [bookings]
+      summary: Cancel (student ≥12 h before for full refund; coach any time with notice)
+      requestBody: {content: {application/json: {schema: {type: object, properties: {reason: {type: string}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Booking'}}}}}
+
+  # ---------------- ENROLMENTS ----------------
+  /enrolments:
+    get:
+      tags: [enrolments]
+      summary: Caller's enrolments (self + children)
+      parameters: [{name: playerId, in: query, schema: {type: string, format: uuid}}, {name: status, in: query, schema: {$ref: '#/components/schemas/EnrolmentStatus'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Enrolment'}}}}}}
+    post:
+      tags: [enrolments]
+      summary: Enrol or join waitlist (BR-19, BR-34). Returns PENDING_PAYMENT (seat held 15 min) or WAITLISTED.
+      parameters: [{$ref: '#/components/parameters/idempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [batchId, playerId, plan]
+              properties:
+                batchId: {type: string, format: uuid}
+                playerId: {type: string, format: uuid}
+                plan: {type: string, enum: [MONTHLY, QUARTERLY, PER_SESSION, PACKAGE]}
+                startDate: {type: string, format: date}
+                joinWaitlistIfFull: {type: boolean, default: true}
+      responses:
+        '201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Enrolment'}}}}
+        '422': {$ref: '#/components/responses/Problem'}
+  /enrolments/{enrolmentId}:
+    parameters: [{$ref: '#/components/parameters/enrolmentId'}]
+    get:
+      tags: [enrolments]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Enrolment'}}}}}
+  /enrolments/{enrolmentId}/cancel:
+    parameters: [{$ref: '#/components/parameters/enrolmentId'}]
+    post:
+      tags: [enrolments]
+      summary: Stop renewal (ends at cycle end) or leave waitlist
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Enrolment'}}}}}
+  /enrolments/{enrolmentId}/refund-quote:
+    parameters: [{$ref: '#/components/parameters/enrolmentId'}]
+    get:
+      tags: [enrolments, payments]
+      summary: Computed refund per BR-38 before requesting
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/RefundQuote'}}}}}
+  /refunds:
+    post:
+      tags: [payments]
+      summary: Request refund (US-PAY-03)
+      parameters: [{$ref: '#/components/parameters/idempotencyKey'}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [enrolmentId], properties: {enrolmentId: {type: string, format: uuid}, reason: {type: string}}}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Refund'}}}}}
+
+  # ---------------- PAYMENTS ----------------
+  /payments/orders:
+    post:
+      tags: [payments]
+      summary: Create gateway order for an enrolment or booking. Client opens gateway SDK with returned data.
+      parameters: [{$ref: '#/components/parameters/idempotencyKey'}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enrolmentId: {type: string, format: uuid}
+                bookingId: {type: string, format: uuid}
+                enableAutopay: {type: boolean, default: false}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/PaymentOrder'}}}}}
+  /payments/{paymentId}:
+    get:
+      tags: [payments]
+      summary: Poll status after SDK returns (truth comes from webhook)
+      parameters: [{name: paymentId, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Payment'}}}}}
+  /me/payments:
+    get:
+      tags: [payments]
+      parameters: [{$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PaymentPage'}}}}}
+  /invoices/{invoiceId}/pdf:
+    get:
+      tags: [payments]
+      parameters: [{name: invoiceId, in: path, required: true, schema: {type: string, format: uuid}}]
+      responses: {'302': {description: Redirect to short-lived signed URL}}
+  /autopay/mandates/{enrolmentId}:
+    parameters: [{$ref: '#/components/parameters/enrolmentId'}]
+    delete:
+      tags: [payments]
+      summary: Cancel UPI AutoPay for an enrolment
+      responses: {'204': {description: Cancelled}}
+
+  # ---------------- ASSESSMENTS ----------------
+  /assessments:
+    post:
+      tags: [assessments]
+      summary: Create or replace this month's assessment (BR-47). Recalculates Player Rating.
+      parameters: [{$ref: '#/components/parameters/idempotencyKey'}]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/AssessmentInput'}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Assessment'}}}}, '422': {$ref: '#/components/responses/Problem'}}
+
+  # ---------------- REVIEWS ----------------
+  /reviews:
+    post:
+      tags: [reviews]
+      summary: Write review (BR-30)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enrolmentId, stars]
+              properties:
+                enrolmentId: {type: string, format: uuid}
+                stars: {type: integer, minimum: 1, maximum: 5}
+                tags: {type: array, items: {$ref: '#/components/schemas/ReviewTag'}}
+                body: {type: string, maxLength: 500}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Review'}}}}, '422': {$ref: '#/components/responses/Problem'}}
+  /reviews/{reviewId}:
+    parameters: [{$ref: '#/components/parameters/reviewId'}]
+    patch:
+      tags: [reviews]
+      summary: Edit within 7 days
+      requestBody: {content: {application/json: {schema: {type: object, properties: {stars: {type: integer, minimum: 1, maximum: 5}, tags: {type: array, items: {$ref: '#/components/schemas/ReviewTag'}}, body: {type: string, maxLength: 500}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Review'}}}}}
+  /reviews/{reviewId}/reply:
+    parameters: [{$ref: '#/components/parameters/reviewId'}]
+    post:
+      tags: [reviews]
+      summary: Coach reply (once)
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [body], properties: {body: {type: string, maxLength: 300}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Review'}}}}}
+  /reports:
+    post:
+      tags: [reviews, chat]
+      summary: Report a review, chat thread, coach or user
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [targetType, targetId, reason], properties: {targetType: {type: string, enum: [REVIEW, CHAT_THREAD, COACH, USER]}, targetId: {type: string, format: uuid}, reason: {type: string}}}}}}
+      responses: {'201': {description: Reported}}
+
+  # ---------------- LEADERBOARDS ----------------
+  /leaderboards:
+    get:
+      tags: [leaderboards]
+      summary: S10 per-sport leaderboard (BR-21, BR-23, BR-24)
+      parameters:
+        - {name: type, in: query, required: true, schema: {type: string, enum: [COACH, PROGRESS, PLAYER, ACADEMY], description: 'PROGRESS = coach-assessment progress board; PLAYER = match-based Elo rating (Phase 2; minimum 5 rated matches; gender and ageBand apply)'}}
+        - {name: sportCode, in: query, required: true, schema: {$ref: '#/components/schemas/SportCode'}}
+        - {name: scope, in: query, required: true, schema: {type: string, enum: [CITY, STATE, INDIA]}}
+        - {name: cityId, in: query, schema: {type: string, format: uuid}}
+        - {name: state, in: query, schema: {type: string}}
+        - {name: gender, in: query, schema: {type: string, enum: [MALE, FEMALE]}}
+        - {name: ageBand, in: query, schema: {type: string, enum: [U12, U14, U16, U18, U23, OPEN]}}
+        - $ref: '#/components/parameters/cursor'
+        - $ref: '#/components/parameters/limit'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Leaderboard'}}}}}
+
+  # ---------------- CHAT ----------------
+  /chat/threads:
+    get:
+      tags: [chat]
+      parameters: [{$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/ChatThreadPage'}}}}}
+    post:
+      tags: [chat]
+      summary: Start (or get existing) thread with a coach (student/parent) or with a related student/parent (coach) — BR-03, BR-42
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {coachId: {type: string, format: uuid}, memberUserId: {type: string, format: uuid}, sportCode: {$ref: '#/components/schemas/SportCode'}}}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/ChatThread'}}}}}
+  /chat/threads/{threadId}/messages:
+    parameters: [{name: threadId, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [chat]
+      parameters: [{$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: Newest first, content: {application/json: {schema: {$ref: '#/components/schemas/ChatMessagePage'}}}}}
+    post:
+      tags: [chat]
+      summary: Send message (BR-50 masking applied server-side)
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {body: {type: string, maxLength: 2000}, imageKey: {type: string}}}}}}
+      responses: {'201': {description: Sent, content: {application/json: {schema: {$ref: '#/components/schemas/ChatMessage'}}}}}
+  /chat/threads/{threadId}/read:
+    parameters: [{name: threadId, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [chat]
+      responses: {'204': {description: Marked read}}
+
+  # ---------------- NOTIFICATIONS ----------------
+  /notifications:
+    get:
+      tags: [notifications]
+      parameters: [{$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/NotificationPage'}}}}}
+  /notifications/read-all:
+    post:
+      tags: [notifications]
+      responses: {'204': {description: Done}}
+
+  # ---------------- ACADEMY (SHOULD) ----------------
+  /academies:
+    post:
+      tags: [academy]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [name, cityId], properties: {name: {type: string}, cityId: {type: string, format: uuid}, logoKey: {type: string}, payoutToAcademy: {type: boolean}}}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Academy'}}}}}
+  /academies/{academyId}/invites:
+    post:
+      tags: [academy]
+      summary: Invite coach by phone
+      parameters: [{name: academyId, in: path, required: true, schema: {type: string, format: uuid}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [phone], properties: {phone: {type: string}}}}}}
+      responses: {'201': {description: Invited}}
+    get:
+      tags: [academy]
+      summary: Pending invites (owner only, CC-10)
+      parameters:
+        - {name: academyId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    id: {type: string, format: uuid}
+                    status: {type: string}
+                    phone: {type: string}
+                    createdAt: {type: string, format: date-time}
+  /academies/{academyId}/venues:
+    get:
+      tags: [academy]
+      summary: Academy venues (owner only, CC-10)
+      parameters:
+        - {name: academyId, in: path, required: true, schema: {type: string, format: uuid}}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: '#/components/schemas/Venue'}
+  /academies/{academyId}/batches:
+    get:
+      tags: [academy]
+      summary: Batches of the academy's member coaches, newest first (owner only, CC-10)
+      parameters:
+        - {name: academyId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: cursor, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, maximum: 50, default: 20}}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/Batch'
+  /academies/{academyId}/students:
+    get:
+      tags: [academy]
+      summary: Students with an ACTIVE/RENEWAL_DUE/LAPSED enrolment in academy batches (owner only, CC-10)
+      parameters:
+        - {name: academyId, in: path, required: true, schema: {type: string, format: uuid}}
+        - {name: cursor, in: query, schema: {type: string}}
+        - {name: limit, in: query, schema: {type: integer, maximum: 50, default: 20}}
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/PageMeta'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            enrolmentId: {type: string, format: uuid}
+                            player: {$ref: '#/components/schemas/Player'}
+                            sportCode: {type: string}
+                            batchId: {type: string, format: uuid}
+                            batchTitle: {type: string}
+                            coachId: {type: string, format: uuid}
+                            coachName: {type: string}
+                            enrolmentStatus: {$ref: '#/components/schemas/EnrolmentStatus'}
+                            parentChatAvailable: {type: boolean}
+  /academies/mine:
+    get:
+      tags: [academy]
+      summary: The academy the caller administers (additive, CC-08)
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Academy'}}}}}
+  /academies/{academyId}:
+    parameters: [{name: academyId, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [academy]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Academy'}}}}}
+    patch:
+      tags: [academy]
+      requestBody: {content: {application/json: {schema: {type: object, properties: {name: {type: string}, cityId: {type: string, format: uuid}, logoKey: {type: string}, payoutToAcademy: {type: boolean}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Academy'}}}}}
+  /academies/{academyId}/coaches/{coachId}:
+    parameters: [{name: academyId, in: path, required: true, schema: {type: string, format: uuid}}, {name: coachId, in: path, required: true, schema: {type: string, format: uuid}}]
+    delete:
+      tags: [academy]
+      summary: Admin removes a coach, or a coach leaves
+      responses: {'204': {description: Removed}}
+  /academies/{academyId}/earnings:
+    get:
+      tags: [academy]
+      summary: Academy earnings for a month, totals and per coach
+      parameters: [{name: academyId, in: path, required: true, schema: {type: string, format: uuid}}, {name: month, in: query, required: true, schema: {type: string, pattern: '^[0-9]{4}-[0-9]{2}$'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {month: {type: string}, grossPaise: {type: integer}, commissionPaise: {type: integer}, gstOnCommissionPaise: {type: integer}, refundsPaise: {type: integer}, netPaise: {type: integer}, coaches: {type: array, items: {type: object}}}}}}}}
+  /coach/academy-invites:
+    get:
+      tags: [coach-self]
+      summary: Pending academy invites addressed to my phone
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {type: object, properties: {id: {type: string, format: uuid}, status: {type: string}, academy: {type: object}, createdAt: {type: string, format: date-time}}}}}}}}
+  /coach/academy-invites/{inviteId}/accept:
+    parameters: [{name: inviteId, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [coach-self]
+      responses: {'204': {description: Joined}}
+  /coach/academy-invites/{inviteId}/decline:
+    parameters: [{name: inviteId, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [coach-self]
+      responses: {'204': {description: Declined}}
+
+  # ---------------- ADMIN ----------------
+  /admin/verifications:
+    get:
+      tags: [admin]
+      summary: A01 queue of SUBMITTED coach-sports, oldest first
+      parameters: [{name: status, in: query, schema: {$ref: '#/components/schemas/VerificationStatus'}}, {$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/VerificationItemPage'}}}}}
+  /admin/verifications/{coachId}/{sportCode}/decision:
+    parameters: [{$ref: '#/components/parameters/coachId'}, {$ref: '#/components/parameters/sportCode'}]
+    post:
+      tags: [admin]
+      requestBody:
+        required: true
+        content: {application/json: {schema: {type: object, required: [decision], properties: {decision: {type: string, enum: [APPROVE, REJECT, REQUEST_INFO, SUSPEND]}, reason: {type: string}, policeVerified: {type: boolean}, verifiedCredentialIds: {type: array, items: {type: string, format: uuid}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CoachSport'}}}}}
+  /admin/users:
+    get:
+      tags: [admin]
+      parameters: [{name: q, in: query, required: true, schema: {type: string}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/AdminUser'}}}}}}
+  /admin/users/{userId}/suspend:
+    post:
+      tags: [admin]
+      parameters: [{name: userId, in: path, required: true, schema: {type: string, format: uuid}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [suspended, reason], properties: {suspended: {type: boolean}, reason: {type: string}}}}}}
+      responses: {'204': {description: Done}}
+  /admin/refunds:
+    get:
+      tags: [admin]
+      parameters: [{name: status, in: query, schema: {$ref: '#/components/schemas/RefundStatus'}}, {$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/RefundPage'}}}}}
+  /admin/refunds/{refundId}/decision:
+    post:
+      tags: [admin]
+      parameters: [{name: refundId, in: path, required: true, schema: {type: string, format: uuid}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [approve], properties: {approve: {type: boolean}, approvedPaise: {type: integer}, note: {type: string}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Refund'}}}}}
+  /coach/refunds:
+    get:
+      tags: [coach-self, payments]
+      summary: Refund requests on this coach's payments (CC-05, additive)
+      parameters: [{name: status, in: query, schema: {$ref: '#/components/schemas/RefundStatus'}}, {$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/RefundPage'}}}}}
+  /coach/refunds/{refundId}/decision:
+    post:
+      tags: [coach-self, payments]
+      summary: Coach approves (default = unused share) or declines (goes to admin) within 48 h (CC-05, additive)
+      parameters: [{name: refundId, in: path, required: true, schema: {type: string, format: uuid}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [approve], properties: {approve: {type: boolean}, approvedPaise: {type: integer}, note: {type: string}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Refund'}}}}}
+  /admin/sports/{sportCode}:
+    parameters: [{$ref: '#/components/parameters/sportCode'}]
+    put:
+      tags: [admin]
+      summary: Create/update sport incl. skills, attributes, venue types (US-SPORT-03)
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/Sport'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Sport'}}}}}
+  /admin/sports/{sportCode}/cities/{cityId}:
+    put:
+      tags: [admin]
+      summary: Force-enable sport in a city (BR-01)
+      parameters: [{$ref: '#/components/parameters/sportCode'}, {name: cityId, in: path, required: true, schema: {type: string, format: uuid}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [forceEnabled], properties: {forceEnabled: {type: boolean}}}}}}
+      responses: {'204': {description: Saved}}
+  /admin/config:
+    get:
+      tags: [admin]
+      summary: List config keys with current and default values (A04; additive, CC-03)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [key, value]
+                  properties:
+                    key: {type: string}
+                    value: {}
+                    defaultValue: {}
+                    updatedAt: {type: [string, 'null'], format: date-time}
+                    updatedBy: {type: [string, 'null'], format: uuid}
+  /admin/config/{key}:
+    put:
+      tags: [admin]
+      summary: Update a config key from seed/config.json (audit-logged)
+      parameters: [{name: key, in: path, required: true, schema: {type: string}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [value], properties: {value: {}}}}}}
+      responses: {'204': {description: Saved}}
+  /admin/reviews:
+    get:
+      tags: [admin]
+      parameters: [{name: status, in: query, schema: {$ref: '#/components/schemas/ReviewStatus'}}, {$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/ReviewPage'}}}}}
+  /admin/reviews/{reviewId}/moderate:
+    parameters: [{$ref: '#/components/parameters/reviewId'}]
+    post:
+      tags: [admin]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [status], properties: {status: {$ref: '#/components/schemas/ReviewStatus'}, note: {type: string}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Review'}}}}}
+  /admin/reports:
+    get:
+      tags: [admin]
+      parameters: [{name: status, in: query, schema: {type: string, enum: [OPEN, ACTIONED, DISMISSED]}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Report'}}}}}}
+  /admin/reports/{reportId}/resolve:
+    post:
+      tags: [admin]
+      parameters: [{name: reportId, in: path, required: true, schema: {type: string, format: uuid}}]
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [status], properties: {status: {type: string, enum: [ACTIONED, DISMISSED]}, note: {type: string}}}}}}
+      responses: {'204': {description: Resolved}}
+  /admin/payouts:
+    get:
+      tags: [admin]
+      parameters: [{name: status, in: query, schema: {$ref: '#/components/schemas/PayoutStatus'}}, {name: scheduledFor, in: query, schema: {type: string, format: date}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PayoutPage'}}}}}
+  /admin/payouts/approve:
+    post:
+      tags: [admin]
+      summary: Approve a weekly payout batch
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [payoutIds], properties: {payoutIds: {type: array, items: {type: string, format: uuid}}}}}}}
+      responses: {'202': {description: Processing}}
+  /admin/sport-requests:
+    get:
+      tags: [admin]
+      summary: Aggregated sport demand by city
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {type: object, properties: {sport: {type: string}, cityId: {type: string, format: uuid}, count: {type: integer}}}}}}}}
+
+  # ---------------- WEBHOOKS ----------------
+  /webhooks/payments:
+    post:
+      tags: [webhooks]
+      security: []
+      summary: Payment gateway events (signature header verified; idempotent on event id)
+      requestBody: {required: true, content: {application/json: {schema: {type: object}}}}
+      responses: {'200': {description: Acknowledged}}
+  /webhooks/kyc:
+    post:
+      tags: [webhooks]
+      security: []
+      requestBody: {required: true, content: {application/json: {schema: {type: object}}}}
+      responses: {'200': {description: Acknowledged}}
+  /webhooks/payouts:
+    post:
+      tags: [webhooks]
+      security: []
+      requestBody: {required: true, content: {application/json: {schema: {type: object}}}}
+      responses: {'200': {description: Acknowledged}}
+
+  # ---------------- PHASE 2: MATCHES, TOURNAMENTS, SELECTOR (CC-15) ----------------
+  /matches:
+    get:
+      tags: [matches]
+      summary: 'My matches (participant, scorer or creator). needsMyAction marks confirm/accept cards'
+      parameters: [{name: status, in: query, schema: {$ref: '#/components/schemas/MatchStatus'}}, {name: sportCode, in: query, schema: {$ref: '#/components/schemas/SportCode'}}, {name: needsMyAction, in: query, schema: {type: boolean}}, {$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchPage'}}}}}
+    post:
+      tags: [matches]
+      summary: 'Start a friendly match (P2 §1). Caller side 1 slot 1 is myPlayerId (default own self player); other slots are playerId or an invite'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatchCreate'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/live:
+    get:
+      tags: [matches]
+      summary: 'Live matches only (status LIVE), newest first'
+      parameters: [{name: sportCode, in: query, schema: {$ref: '#/components/schemas/SportCode'}}, {$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchPage'}}}}}
+  /matches/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [matches]
+      summary: 'Match detail (participants, scorer, creator, admin; anyone signed in once LIVE or later)'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+    patch:
+      tags: [matches]
+      summary: 'Edit settings before start (creator). Organiser may override fun commentary'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatchPatch'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/invites:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Invite a player to a slot (creator, before start). Non-users get an invite link'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatchInviteCreate'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/invites/accept:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Accept a slot (owner of the player; a minor needs the parent as owner plus DATA_PROCESSING consent = parent approval)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatchInviteAccept'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/invites/decline:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Decline a slot'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatchInviteAccept'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /match-invites/{token}:
+    parameters: [{name: token, in: path, required: true, schema: {type: string}}]
+    get:
+      tags: [matches]
+      summary: 'Preview an invite link (signed in)'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchInvitePreview'}}}}}
+  /matches/{id}/start:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Start scoring (scorer, creator or a participant when self-scored). All slots must be accepted'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchLive'}}}}}
+  /matches/{id}/rallies:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Record one rally (2-3 taps; a bare pointWinnerSide is valid). 409 once the match is over: undo first'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RallyCreate'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchLive'}}}}}
+    delete:
+      tags: [matches]
+      summary: 'Undo the last rally; ?count=n repeats (max 20). Score, server and game state are recomputed'
+      parameters: [{name: count, in: query, schema: {type: integer, minimum: 1, maximum: 20, default: 1}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchLive'}}}}}
+  /matches/{id}/touches:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Volleyball DETAILED: a standalone no-point touch (DIG, SET, RECEPTION, ATTACK, BLOCK_TOUCH) in the open rally chain (D-183). The point-ending rally closes the chain; a KILL takes its assist/dig credit from the last SET/DIG of the attacking side. DELETE /rallies removes the last open touch first (CC-36)'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [type, sideNo, slotNo], properties: {type: {type: string, enum: [DIG, SET, RECEPTION, ATTACK, BLOCK_TOUCH]}, sideNo: {type: integer, enum: [1, 2]}, slotNo: {type: integer}}}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchLive'}}}}}
+  /matches/{id}/timeouts:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Volleyball timeout (D-184): 2 per team per set, logged with set and score. A 3rd is 409 (errors[0].message TIMEOUT_LIMIT) in DETAILED, allowed with warnings:[TIMEOUT_LIMIT] in QUICK (CC-37)'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [sideNo], properties: {sideNo: {type: integer, enum: [1, 2]}}}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchLive'}}}}}
+  /matches/{id}/substitutions:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Volleyball substitution or libero swap on the current set. A swap involving the libero is a libero swap (not counted). DETAILED enforces: libero back-row only (1,5,6), cannot serve, swaps back with the player it replaced; at most teamSize subs per set; a substituted player returns only for their replacement, once per set. QUICK only shows them. 422 with the rule in errors (CC-37)'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [sideNo, outSlotNo, inSlotNo], properties: {sideNo: {type: integer, enum: [1, 2]}, outSlotNo: {type: integer}, inSlotNo: {type: integer}}}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchLive'}}}}}
+  /matches/{id}/positions:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    put:
+      tags: [matches]
+      summary: 'Set volleyball playing positions per match (informational; organiser, scorer or admin; SCHEDULED or LIVE) (CC-35)'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [positions], properties: {positions: {type: array, items: {type: object, required: [sideNo, slotNo, position], properties: {sideNo: {type: integer, enum: [1, 2]}, slotNo: {type: integer}, position: {type: [string, 'null'], enum: [SETTER, OUTSIDE_HITTER, MIDDLE_BLOCKER, OPPOSITE, DEFENSIVE_SPECIALIST, LIBERO, null]}}}}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/rallies/{rallyId}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}, {name: rallyId, in: path, required: true, schema: {type: string, format: uuid}}]
+    patch:
+      tags: [matches]
+      summary: 'Edit shot details of a rally (cannot change who won the point: undo instead). Audited'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/RallyPatch'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchLive'}}}}}
+  /matches/{id}/rallies/audit:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [matches]
+      summary: 'Rally audit log (creator/organiser/admin)'
+      parameters: [{$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/RallyAuditPage'}}}}}
+  /matches/{id}/live:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [matches]
+      summary: 'Poll the live score (public to signed-in users). Use version to detect change'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchLive'}}}}}
+  /matches/{id}/commentary:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [matches]
+      summary: 'Commentary feed. after = last seq seen; retractedSeqs lists lines removed by undo'
+      parameters: [{name: after, in: query, schema: {type: integer, minimum: 0, default: 0}}, {name: locale, in: query, schema: {$ref: '#/components/schemas/Locale'}}, {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CommentaryFeed'}}}}}
+  /matches/{id}/submit:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Scorer submits the finished (or retired / walkover) match; picks player of the match'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatchSubmit'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/confirm:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'One player (or parent) per side confirms; both sides confirmed = CONFIRMED and rating/stats update'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/dispute:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Dispute the result (goes to creator/organiser or admin)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatchDispute'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/resolve:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Resolve a dispute: CONFIRM (rates) or VOID (creator of a friendly, organiser or admin)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatchResolve'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /match-players/search:
+    get:
+      tags: [matches]
+      summary: 'Find players for match setup by name or exact phone (10 digits) or player id (QR). BR-24 names'
+      parameters: [{name: q, in: query, required: true, schema: {type: string, minLength: 2, maxLength: 60}}, {name: sportCode, in: query, schema: {$ref: '#/components/schemas/SportCode'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/PlayerCard'}}}}}}
+  /match-players/recent:
+    get:
+      tags: [matches]
+      summary: 'Recent opponents and partners of the caller'
+      parameters: [{name: sportCode, in: query, schema: {$ref: '#/components/schemas/SportCode'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/PlayerCard'}}}}}}
+  /players/{id}/career:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [players]
+      summary: 'Career stats, rating and city/state/India ranks (Player section)'
+      parameters: [{name: sportCode, in: query, required: true, schema: {$ref: '#/components/schemas/SportCode'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlayerCareer'}}}}}
+  /me/highlights:
+    get:
+      tags: [players]
+      summary: Home Highlights (CC-39, D-186) - volleyball awards of me and the players I follow, confirmed in the last 14 days (max 20, newest first)
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: object, required: [items], properties: {sinceDays: {type: integer}, items: {type: array, items: {type: object, properties: {matchId: {type: string, format: uuid}, sportCode: {type: string}, award: {type: string}, playerId: {type: string, format: uuid}, displayName: {type: string}, isMine: {type: boolean}, at: {type: string, format: date-time}}}}}}}}}}
+  /players/{id}/form:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [players]
+      summary: 'Last 5 rated results (newest first) and win rate'
+      parameters: [{name: sportCode, in: query, required: true, schema: {$ref: '#/components/schemas/SportCode'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlayerForm'}}}}}
+  /players/{id}/h2h:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [players]
+      summary: 'Head to head vs vsPlayerId (default: the caller''s own player)'
+      parameters: [{name: sportCode, in: query, required: true, schema: {$ref: '#/components/schemas/SportCode'}}, {name: vsPlayerId, in: query, schema: {type: string, format: uuid}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlayerH2H'}}}}}
+  /competitions:
+    get:
+      tags: [competitions]
+      summary: 'Tournaments list (P2-B)'
+      parameters: [{name: sportCode, in: query, schema: {$ref: '#/components/schemas/SportCode'}}, {name: status, in: query, schema: {$ref: '#/components/schemas/CompetitionStatus'}}, {name: cityId, in: query, schema: {type: string, format: uuid}}, {name: mine, in: query, schema: {type: boolean}}, {$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CompetitionPage'}}}}}
+    post:
+      tags: [competitions]
+      summary: 'Create (coach, academy admin, verified player). No entry fees (P2-B)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CompetitionCreate'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Competition'}}}}}
+  /competitions/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [competitions]
+      summary: 'Detail (P2-B)'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Competition'}}}}}
+    patch:
+      tags: [competitions]
+      summary: 'Edit / open or close entries / assign scorers (organiser, P2-B)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CompetitionPatch'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Competition'}}}}}
+  /competitions/{id}/entries:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [competitions]
+      summary: 'Entries (P2-B)'
+      parameters: [{name: category, in: query, schema: {$ref: '#/components/schemas/MatchCategory'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/CompetitionEntry'}}}}}}
+    post:
+      tags: [competitions]
+      summary: 'Enter a category; doubles need a partner who accepts (P2-B)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/CompetitionEntryCreate'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CompetitionEntry'}}}}}
+    delete:
+      tags: [competitions]
+      summary: 'Withdraw an entry (?entryId) (P2-B)'
+      parameters: [{name: entryId, in: query, required: true, schema: {type: string, format: uuid}}]
+      responses: {'204': {description: OK}}
+  /competitions/{id}/fixture:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [competitions]
+      summary: 'Generate fixture for a category (organiser, P2-B)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/FixtureGenerate'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Fixture'}}}}}
+    get:
+      tags: [competitions]
+      summary: 'Fixture, bracket and table (P2-B)'
+      parameters: [{name: category, in: query, required: true, schema: {$ref: '#/components/schemas/MatchCategory'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Fixture'}}}}}
+  /competitions/{id}/awards:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [competitions]
+      summary: 'Volleyball tournament awards (CC-40): stats summed over DETAILED confirmed matches, same formulas as a match; needs 50% of the team matches and at least 2'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CompetitionAwards'}}}}}
+  /selector/players:
+    get:
+      tags: [selector]
+      summary: 'Search players (SELECTOR role, P2-C)'
+      parameters: [{name: sportCode, in: query, required: true, schema: {$ref: '#/components/schemas/SportCode'}}, {name: cityId, in: query, schema: {type: string, format: uuid}}, {name: state, in: query, schema: {type: string}}, {name: ageBand, in: query, schema: {type: string, enum: [U12, U14, U16, U18, U23, OPEN]}}, {name: gender, in: query, schema: {type: string, enum: [MALE, FEMALE]}}, {name: minRating, in: query, schema: {type: integer}}, {name: minWinRate, in: query, schema: {type: number}}, {name: minMatches, in: query, schema: {type: integer}}, {$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/SelectorPlayerPage'}}}}}
+  /selector/shortlists:
+    get:
+      tags: [selector]
+      summary: 'My shortlists (P2-C)'
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Shortlist'}}}}}}
+    post:
+      tags: [selector]
+      summary: 'Create shortlist (P2-C)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ShortlistInput'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Shortlist'}}}}}
+  /selector/shortlists/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    patch:
+      tags: [selector]
+      summary: 'Rename / note (P2-C)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ShortlistInput'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Shortlist'}}}}}
+    delete:
+      tags: [selector]
+      summary: 'Delete (P2-C)'
+      responses: {'204': {description: OK}}
+  /selector/shortlists/{id}/players:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [selector]
+      summary: 'Players in the shortlist with private notes (P2-C)'
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/ShortlistPlayer'}}}}}}
+    post:
+      tags: [selector]
+      summary: 'Add a player with a private note (P2-C)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/ShortlistPlayerInput'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/ShortlistPlayer'}}}}}
+    delete:
+      tags: [selector]
+      summary: 'Remove a player (?playerId) (P2-C)'
+      parameters: [{name: playerId, in: query, required: true, schema: {type: string, format: uuid}}]
+      responses: {'204': {description: OK}}
+
+  /competitions/{id}/entries/{entryId}/accept:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}, {name: entryId, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [competitions]
+      summary: Doubles partner (or the parent of a minor partner) accepts the pairing
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/CompetitionEntry'}}}}}
+  /admin/matches/disputes:
+    get:
+      tags: [admin]
+      summary: Dispute queue (DISPUTED matches, oldest first). Resolve with POST /matches/{id}/resolve; audit via GET /matches/{id}/rallies/audit
+      parameters: [{$ref: '#/components/parameters/cursor'}, {$ref: '#/components/parameters/limit'}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/MatchPage'}}}}}
+  /selector/apply:
+    post:
+      tags: [selector]
+      summary: Ask to become a selector (admin verifies)
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [orgName], properties: {orgName: {type: string, minLength: 2, maxLength: 80}}}}}}
+      responses: {'201': {description: Applied, content: {application/json: {schema: {$ref: '#/components/schemas/SelectorProfile'}}}}}
+  /admin/selectors:
+    get:
+      tags: [admin]
+      parameters: [{name: status, in: query, schema: {type: string, enum: [PENDING, VERIFIED, REJECTED]}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/SelectorProfile'}}}}}}
+  /admin/selectors/{userId}/verify:
+    parameters: [{name: userId, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [admin]
+      summary: Approve (grants SELECTOR role) or reject
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [approve], properties: {approve: {type: boolean}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/SelectorProfile'}}}}}
+
+  /selector/contact-requests:
+    get:
+      tags: [selector]
+      summary: My contact requests (contactPhone only once ACCEPTED)
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/ContactRequest'}}}}}}
+    post:
+      tags: [selector]
+      summary: Ask a player (or the parent of a minor) for contact. Nothing is shared until they accept
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [playerId], properties: {playerId: {type: string, format: uuid}, message: {type: string, maxLength: 300}}}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/ContactRequest'}}}}}
+  /me/contact-requests:
+    get:
+      tags: [selector]
+      summary: Requests for my players (a parent sees their children's)
+      parameters: [{name: status, in: query, schema: {type: string, enum: [PENDING, ACCEPTED, DECLINED]}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/ContactRequest'}}}}}}
+  /contact-requests/{id}/respond:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [selector]
+      summary: Owner (the player, or the parent of a minor, who needs DATA_PROCESSING consent) accepts or declines
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [accept], properties: {accept: {type: boolean}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/ContactRequest'}}}}}
+
+  /users/lookup:
+    get:
+      tags: [matches]
+      summary: Find a person by 10 digit phone to pick them as scorer (minimal card, 404 if none; never the caller)
+      parameters: [{name: phone, in: query, required: true, schema: {type: string, pattern: '^[6-9][0-9]{9}$'}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/UserCard'}}}}}
+  /sessions:
+    get:
+      tags: [sessions]
+      summary: 'My play sessions (created, or I am a member)'
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/PlaySession'}}}}}}
+    post:
+      tags: [sessions]
+      summary: 'Create a play session (P2 section 12)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySessionCreate'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySession'}}}}}
+  /sessions/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [sessions]
+      summary: 'Session with members and the match queue (creator, members, followers, or anyone if PUBLIC)'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySession'}}}}}
+    patch:
+      tags: [sessions]
+      summary: 'Edit (creator)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySessionPatch'}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySession'}}}}}
+  /sessions/{id}/close:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [sessions]
+      summary: 'Close the session (creator); no more queueing'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySession'}}}}}
+  /sessions/{id}/reopen:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [sessions]
+      summary: 'Reopen a CLOSED session (creator). Members and history are kept; 409 if already open'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySession'}}}}}
+  /sessions/{id}/clone:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [sessions]
+      summary: 'Start again with the same group (creator): a new OPEN session; members (not declined) are re-invited'
+      requestBody: {required: false, content: {application/json: {schema: {type: object, properties: {name: {type: string}, startsAt: {type: [string, 'null'], format: date-time}}}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySession'}}}}}
+  /sessions/{id}/members:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [sessions]
+      summary: 'Invite a friend as MEMBER, or promote a follower to SCORER (creator). The invitee must accept'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySessionMemberInvite'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySession'}}}}}
+  /sessions/{id}/members/{userId}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}, {name: userId, in: path, required: true, schema: {type: string, format: uuid}}]
+    patch:
+      tags: [sessions]
+      summary: 'The invitee accepts or declines'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [accept], properties: {accept: {type: boolean}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySession'}}}}}
+    delete:
+      tags: [sessions]
+      summary: 'Creator removes a member, or a member leaves'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySession'}}}}}
+  /sessions/{id}/matches:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [sessions]
+      summary: 'Queue a match in the session (creator). Same body as POST /matches. Every player must be a session member (invited or accepted); players[].userId adds someone new in one call; a USER scorer must be an accepted member not playing'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/MatchCreate'}}}}
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+    patch:
+      tags: [sessions]
+      summary: 'Reorder the queue (creator): matchIds in the new order (unfinished matches of the session)'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [matchIds], properties: {matchIds: {type: array, items: {type: string, format: uuid}}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/PlaySession'}}}}}
+  /sessions/{id}/follow:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [sessions]
+      summary: 'Follow a session (PUBLIC, or one you are invited to). Followers read live scores and commentary'
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Follow'}}}}}
+    delete:
+      tags: [sessions]
+      responses: {'204': {description: OK}}
+  /users/{id}/follow:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [sessions]
+      summary: 'Follow a player (an adult account with a self player; minors cannot be followed). Followers see that player FOLLOWERS-visible matches'
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Follow'}}}}}
+    delete:
+      tags: [sessions]
+      responses: {'204': {description: OK}}
+  /matches/{id}/public-consent:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    put:
+      tags: [matches]
+      summary: 'Parent of a minor player opts the match in to (or out of) PUBLIC visibility'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [allow], properties: {allow: {type: boolean}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/lineup:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    put:
+      tags: [matches]
+      summary: 'Set the starting lineup of a set for one side (volleyball ROTATION, 6-a-side). Organiser, scorer or admin; SCHEDULED or LIVE. Replaces that set+side. Set 1 uses STARTER entries; the libero is never part of the six (CC-31)'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [setNo, side, positions], properties: {setNo: {type: integer, minimum: 1, maximum: 5}, side: {type: integer, enum: [1, 2]}, positions: {type: array, description: 'exactly 6, positions 1-6 each once, each slotNo once', items: {type: object, required: [position, slotNo], properties: {position: {type: integer, minimum: 1, maximum: 6}, slotNo: {type: integer}}}}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /teams:
+    post:
+      tags: [matches]
+      summary: 'Create a saved team (volleyball): name, players and guests with roles STARTER/BENCH/LIBERO (bench <= 4, libero <= 1). The creator manages it. Roster size is checked when the team is used in a match (CC-34)'
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/TeamCreate'}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Team'}}}}}
+    get:
+      tags: [matches]
+      summary: 'My teams (mine=true) or teams of a sport searchable by name (q) to pick an opponent; max 50 (CC-34)'
+      parameters: [{name: mine, in: query, schema: {type: boolean}}, {name: sportCode, in: query, schema: {type: string}}, {name: q, in: query, schema: {type: string}}]
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Team'}}}}}}}}
+  /teams/{id}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    get:
+      tags: [matches]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Team'}}}}}
+    patch:
+      tags: [matches]
+      summary: 'Manager renames the team and/or replaces its members (CC-34)'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, properties: {name: {type: string}, members: {type: array, items: {$ref: '#/components/schemas/TeamMemberInput'}}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Team'}}}}}
+    delete:
+      tags: [matches]
+      responses: {'204': {description: OK}}
+  /teams/{id}/members:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      requestBody: {required: true, content: {application/json: {schema: {$ref: '#/components/schemas/TeamMemberInput'}}}}
+      responses: {'201': {description: Created, content: {application/json: {schema: {$ref: '#/components/schemas/Team'}}}}}
+  /teams/{id}/members/{memberId}:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}, {name: memberId, in: path, required: true, schema: {type: string, format: uuid}}]
+    delete:
+      tags: [matches]
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Team'}}}}}
+  /competitions/{id}/follow:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [competitions]
+      summary: 'Follow a tournament'
+      responses: {'201': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Follow'}}}}}
+    delete:
+      tags: [competitions]
+      responses: {'204': {description: OK}}
+  /follows:
+    get:
+      tags: [sessions]
+      summary: 'Sessions and tournaments I follow'
+      responses: {'200': {description: OK, content: {application/json: {schema: {type: array, items: {$ref: '#/components/schemas/Follow'}}}}}}
+  /matches/{id}/scorer:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    put:
+      tags: [matches]
+      summary: 'Nominate a scorer (creator or current scorer). The nominee accepts. Session matches need an accepted session member who is not playing'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [userId], properties: {userId: {type: string, format: uuid}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/scorer/accept:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Nominee accepts. If the match is LIVE this completes a handover (audit action HANDOVER)'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/scorer/decline:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Nominee declines'
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+  /matches/{id}/handover:
+    parameters: [{name: id, in: path, required: true, schema: {type: string, format: uuid}}]
+    post:
+      tags: [matches]
+      summary: 'Mid-match handover (LIVE only): same as nominating; rallies continue from the same score once the nominee accepts'
+      requestBody: {required: true, content: {application/json: {schema: {type: object, required: [userId], properties: {userId: {type: string, format: uuid}}}}}}
+      responses: {'200': {description: OK, content: {application/json: {schema: {$ref: '#/components/schemas/Match'}}}}}
+
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer, bearerFormat: JWT}
+  parameters:
+    cursor: {name: cursor, in: query, schema: {type: string}}
+    limit: {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 50, default: 20}}
+    idempotencyKey: {name: Idempotency-Key, in: header, required: true, schema: {type: string, minLength: 8, maxLength: 64}}
+    coachId: {name: coachId, in: path, required: true, schema: {type: string, format: uuid}}
+    playerId: {name: playerId, in: path, required: true, schema: {type: string, format: uuid}}
+    batchId: {name: batchId, in: path, required: true, schema: {type: string, format: uuid}}
+    sessionId: {name: sessionId, in: path, required: true, schema: {type: string, format: uuid}}
+    enrolmentId: {name: enrolmentId, in: path, required: true, schema: {type: string, format: uuid}}
+    reviewId: {name: reviewId, in: path, required: true, schema: {type: string, format: uuid}}
+    sportCode: {name: sportCode, in: path, required: true, schema: {$ref: '#/components/schemas/SportCode'}}
+  responses:
+    Problem:
+      description: Error (RFC 9457)
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+
+  schemas:
+    # ---------- primitives & enums ----------
+    Problem:
+      type: object
+      required: [type, title, status, code]
+      properties:
+        type: {type: string, format: uri}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}
+        code: {$ref: '#/components/schemas/ErrorCode'}
+        errors: {type: array, items: {type: object, properties: {field: {type: string}, message: {type: string}}}}
+    ErrorCode:
+      type: string
+      enum: [VALIDATION_FAILED, UNAUTHORIZED, FORBIDDEN, NOT_FOUND, RATE_LIMITED, OTP_INVALID, OTP_EXPIRED,
+             AGE_UNDER_18, AGE_UNDER_13, AGE_CHECK_REQUIRED, INVITE_EXPIRED, TEEN_RESTRICTED, KYC_REQUIRED, CONSENT_REQUIRED, COACH_NOT_VERIFIED, POLICE_VERIFICATION_REQUIRED,
+             MAX_SPORTS_REACHED, MAX_CHILDREN_REACHED, SEAT_UNAVAILABLE, NOT_ELIGIBLE_AGE, NOT_ELIGIBLE_GENDER,
+             TRIAL_ALREADY_USED, SLOT_UNAVAILABLE, SLOT_OVERLAP, HOLD_EXPIRED, ALREADY_ENROLLED,
+             ATTENDANCE_WINDOW_CLOSED, QR_EXPIRED, ASSESSMENT_INCOMPLETE, REVIEW_NOT_ELIGIBLE, REVIEW_EDIT_WINDOW_CLOSED,
+             PAYMENT_FAILED, REFUND_NOT_ALLOWED, ACTIVE_BATCHES_EXIST, SPORT_IN_USE, CONFLICT, PLAYERS_PENDING, INTERNAL]
+    SportCode:
+      type: string
+      description: Code from seed/sports.json (extensible; validate against /sports, not this example list)
+      examples: [CRICKET, FOOTBALL, BADMINTON, VOLLEYBALL, TENNIS, TABLE_TENNIS, BASKETBALL, PICKLEBALL, SWIMMING, ATHLETICS]
+    Role: {type: string, enum: [STUDENT, PARENT, COACH, ACADEMY_ADMIN, PLATFORM_ADMIN, SELECTOR]}
+    Gender: {type: string, enum: [MALE, FEMALE, OTHER, UNDISCLOSED]}
+    BatchGender: {type: string, enum: [OPEN, GIRLS, BOYS, WOMEN, MEN]}
+    Level: {type: string, enum: [BEGINNER, INTERMEDIATE, ADVANCED, ELITE]}
+    FeeType: {type: string, enum: [MONTHLY, PER_SESSION, PACKAGE]}
+    VerificationStatus: {type: string, enum: [DRAFT, SUBMITTED, VERIFIED, REJECTED, SUSPENDED]}
+    KycStatus: {type: string, enum: [NOT_STARTED, PENDING, PASSED, FAILED]}
+    BatchStatus: {type: string, enum: [DRAFT, ACTIVE, PAUSED, CLOSED]}
+    BookingType: {type: string, enum: [TRIAL, ONE_ON_ONE]}
+    BookingStatus: {type: string, enum: [HELD, CONFIRMED, COMPLETED, NO_SHOW, CANCELLED_BY_STUDENT, CANCELLED_BY_COACH, EXPIRED]}
+    EnrolmentStatus: {type: string, enum: [WAITLISTED, OFFERED, PENDING_PAYMENT, ACTIVE, RENEWAL_DUE, LAPSED, CANCELLED, EXPIRED]}
+    AttendanceStatus: {type: string, enum: [PRESENT, ABSENT, EXCUSED]}
+    PaymentStatus: {type: string, enum: [CREATED, AUTHORIZED, CAPTURED, FAILED, REFUNDED, PARTIALLY_REFUNDED]}
+    RefundStatus: {type: string, enum: [REQUESTED, PENDING_COACH, PENDING_ADMIN, APPROVED, REJECTED, PROCESSED, FAILED]}
+    PayoutStatus: {type: string, enum: [PENDING, APPROVED, PROCESSING, PAID, FAILED]}
+    ConsentType: {type: string, enum: [DATA_PROCESSING, LEADERBOARD_PUBLIC, MEDIA_PUBLIC]}
+    ReviewStatus: {type: string, enum: [PUBLISHED, FLAGGED, HIDDEN]}
+    ReviewTag: {type: string, enum: [PUNCTUAL, TECHNICAL, MOTIVATING, SAFE, GOOD_WITH_KIDS, VALUE_FOR_MONEY]}
+    CredentialType: {type: string, enum: [NIS, SAI, FEDERATION_LICENCE, PLAYING_CERTIFICATE, FIRST_AID, POLICE_VERIFICATION, OTHER]}
+    Money:
+      type: integer
+      description: Amount in paise (₹1 = 100)
+
+    # ---------- auth / me ----------
+    AuthTokens:
+      type: object
+      required: [accessToken, refreshToken, expiresIn, isNewUser]
+      properties:
+        accessToken: {type: string}
+        refreshToken: {type: string}
+        expiresIn: {type: integer, example: 900}
+        isNewUser: {type: boolean}
+    Me:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        phoneMasked: {type: string, example: '+91 98•••••210'}
+        name: {type: string}
+        email: {type: string}
+        language: {type: string, enum: [en, hi]}
+        city: {$ref: '#/components/schemas/City'}
+        lat: {type: number, description: 'Coarse (2 decimals), present only when the user shared a location'}
+        lng: {type: number}
+        avatarUrl: {type: string, format: uri}
+        roles: {type: array, items: {$ref: '#/components/schemas/Role'}}
+        lastActiveRole: {$ref: '#/components/schemas/Role'}
+        kycStatus: {$ref: '#/components/schemas/KycStatus'}
+        ageStatus: {type: string, enum: [ADULT, TEEN_PENDING, TEEN_ACTIVE, TEEN_SUSPENDED], description: 'CC-43. TEEN_* = 13-17 own login under a parent link; the app routes by it'}
+        parentLinked: {type: boolean, description: 'CC-43. TEEN_ACTIVE with an active parent link; false otherwise'}
+        whatsappOptIn: {type: boolean}
+        sportCodes: {type: array, items: {$ref: '#/components/schemas/SportCode'}}
+        players: {type: array, items: {$ref: '#/components/schemas/Player'}}
+        coachId: {type: [string, 'null'], format: uuid}
+        academyId: {type: [string, 'null'], format: uuid}
+        unreadNotifications: {type: integer}
+        unreadMessages: {type: integer}
+        personas: {type: object, required: [student, player], properties: {student: {type: boolean}, player: {type: boolean}}, description: 'Derived (D-91). student = has enrolledSports; player = has played matches or chose Player at onboarding'}
+        playedSports: {type: array, items: {type: object, required: [sportCode, matches], properties: {sportCode: {type: string}, rating: {type: integer, description: 'omitted until a rated match'}, matches: {type: integer}}}}
+        scorerTasks: {type: object, required: [count], properties: {count: {type: integer}, next: {oneOf: [{$ref: '#/components/schemas/Match'}, {type: 'null'}]}}, description: 'Matches I am scoring or nominated to score (SCHEDULED/LIVE); next = LIVE first, else soonest'}
+    ParentInviteSent:
+      type: object
+      required: [status, expiresAt]
+      properties:
+        status: {type: string, enum: [PENDING]}
+        parentPhoneMasked: {type: string}
+        phoneMasked: {type: string}
+        expiresAt: {type: string, format: date-time}
+    ParentInviteView:
+      type: object
+      required: [teen, expiresAt, consentTextVersion, requiresKyc]
+      properties:
+        teen: {type: object, required: [firstName, age], properties: {firstName: {type: string}, age: {type: integer}}}
+        expiresAt: {type: string, format: date-time}
+        consentTextVersion: {type: string}
+        kycStatus: {$ref: '#/components/schemas/KycStatus'}
+        requiresKyc: {type: boolean}
+    TeenLinkResult:
+      type: object
+      required: [teenUserId, playerId, status]
+      properties: {teenUserId: {type: string, format: uuid}, playerId: {type: string, format: uuid}, status: {type: string, enum: [ACTIVE]}}
+    LinkedTeen:
+      type: object
+      required: [teenUserId, name, ageStatus, status, linkedAt]
+      properties:
+        teenUserId: {type: string, format: uuid}
+        playerId: {type: [string, 'null'], format: uuid}
+        name: {type: string}
+        ageStatus: {type: string, enum: [ADULT, TEEN_PENDING, TEEN_ACTIVE, TEEN_SUSPENDED]}
+        status: {type: string, enum: [ACTIVE, REVOKED, ENDED]}
+        linkedAt: {type: string, format: date-time}
+    NotificationPref:
+      type: object
+      properties:
+        category: {type: string, enum: [REMINDERS, PAYMENTS, ATTENDANCE, ASSESSMENTS, MESSAGES, MARKETING]}
+        enabled: {type: boolean}
+    City:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        state: {type: string}
+        lat: {type: number}
+        lng: {type: number}
+
+    # ---------- sports ----------
+    Sport:
+      type: object
+      required: [code, name, abbr, color, skills]
+      properties:
+        code: {$ref: '#/components/schemas/SportCode'}
+        name: {type: string}
+        nameHi: {type: [string, 'null']}
+        abbr: {type: string, maxLength: 3}
+        color: {type: string, pattern: '^#[0-9A-Fa-f]{6}$'}
+        sortOrder: {type: integer}
+        enabled: {type: boolean}
+        scoringEnabled: {type: boolean, description: 'matches/sessions/tournaments can be created for this sport; true for BADMINTON and VOLLEYBALL (CC-31)'}
+        venueTypes: {type: array, items: {type: object, properties: {code: {type: string}, label: {type: string}}}}
+        skills: {type: array, items: {$ref: '#/components/schemas/Skill'}}
+        attributes: {type: array, items: {type: object, properties: {code: {type: string}, label: {type: string}, type: {type: string, enum: [ENUM, TEXT, NUMBER]}, options: {type: array, items: {type: string}}}}}
+        cityCoachCount: {type: integer, description: present when cityId given}
+        availableInCity: {type: boolean, description: BR-01}
+    Skill:
+      type: object
+      properties:
+        code: {type: string}
+        label: {type: string}
+        sortOrder: {type: integer}
+        optional: {type: boolean}
+
+    # ---------- players ----------
+    PlayerCreate:
+      type: object
+      required: [firstName, lastName, dob, gender]
+      properties:
+        firstName: {type: string, maxLength: 40}
+        lastName: {type: string, maxLength: 40}
+        dob: {type: string, format: date}
+        gender: {$ref: '#/components/schemas/Gender'}
+        cityId: {type: string, format: uuid}
+        sports: {type: array, items: {$ref: '#/components/schemas/PlayerSportInput'}}
+    PlayerUpdate:
+      type: object
+      properties:
+        firstName: {type: string}
+        lastName: {type: string}
+        avatarKey: {type: string}
+        heightCm: {type: integer}
+        weightKg: {type: integer}
+        cityId: {type: string, format: uuid}
+    PlayerSportInput:
+      type: object
+      required: [sportCode]
+      properties:
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        level: {$ref: '#/components/schemas/Level'}
+        attributes: {type: object, additionalProperties: {type: string}, example: {POSITION: Outside hitter}}
+    Player:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        isSelf: {type: boolean}
+        isMinor: {type: boolean}
+        enrolledSports: {type: array, description: 'D-83: sports the player has an enrolment in (profile sport tabs)', items: {type: object, required: [sportCode, status, firstEnrolledAt], properties: {sportCode: {$ref: '#/components/schemas/SportCode'}, status: {type: string, enum: [ACTIVE, PAST, UPCOMING]}, firstEnrolledAt: {type: string, format: date-time}}}}
+        firstName: {type: string}
+        lastName: {type: string}
+        displayName: {type: string, description: 'Ananya S (privacy-safe)'}
+        initials: {type: string}
+        dob: {type: string, format: date, description: only to owner}
+        age: {type: integer}
+        gender: {$ref: '#/components/schemas/Gender'}
+        city: {$ref: '#/components/schemas/City'}
+        avatarUrl: {type: [string, 'null'], format: uri}
+        sports: {type: array, items: {type: object, properties: {sportCode: {$ref: '#/components/schemas/SportCode'}, level: {$ref: '#/components/schemas/Level'}, attributes: {type: object}, progressScore: {type: [integer, 'null'], description: 'Progress score (D-80)'}, rating: {type: [integer, 'null'], deprecated: true, description: 'Deprecated alias of progressScore'}, coachName: {type: [string, 'null']}}}}
+        consentsComplete: {type: boolean, description: minors only; false blocks enrolment}
+    PlayerSportSummary:
+      type: object
+      properties:
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        progressScore: {type: [integer, 'null'], example: 1284}
+        progressPrevious: {type: [integer, 'null'], description: 'score at the previous assessment (same attendance and verification factors); null without one (CC-30)'}
+        progressMax: {type: integer, example: 1875, description: 'top of the score scale (skill 10, verified, full attendance) for progress bars (CC-30)'}
+        sessionsCompletedYtd: {type: integer, description: 'sessions of this sport the player attended since 1 January (IST) (CC-30)'}
+        progressProvisional: {type: boolean}
+        progressEligibility: {type: object, properties: {attendedSessions: {type: integer}, hasAssessment: {type: boolean}}}
+        progressRank: {type: [object, 'null'], properties: {rank: {type: integer, example: 37}, scope: {type: string, example: STATE}, scopeLabel: {type: string, example: Kerala}, segmentLabel: {type: string, example: Women U-23}}}
+        rating: {type: [integer, 'null'], deprecated: true, description: Deprecated alias of progressScore}
+        ratingProvisional: {type: boolean, deprecated: true}
+        ratingEligibility: {type: object, deprecated: true, properties: {attendedSessions: {type: integer}, hasAssessment: {type: boolean}}}
+        rank: {type: [object, 'null'], deprecated: true, description: Deprecated alias of progressRank, properties: {rank: {type: integer, example: 37}, scope: {type: string, example: STATE}, scopeLabel: {type: string, example: Kerala}, segmentLabel: {type: string, example: Women U-23}}}
+        attendanceThisMonth: {type: object, properties: {attended: {type: integer, example: 11}, held: {type: integer, example: 12}}}
+        currentCoach: {$ref: '#/components/schemas/CoachMini'}
+        latestAssessment: {$ref: '#/components/schemas/Assessment'}
+        badges: {type: array, items: {type: object, properties: {code: {type: string}, label: {type: string}, awardedAt: {type: string, format: date-time}}}}
+    Consent:
+      type: object
+      properties:
+        type: {$ref: '#/components/schemas/ConsentType'}
+        granted: {type: boolean}
+        textVersion: {type: string}
+        at: {type: string, format: date-time}
+
+    # ---------- coaches ----------
+    CoachMini:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        displayName: {type: string}
+        initials: {type: string}
+        photoUrl: {type: [string, 'null'], format: uri}
+    CoachProfileInput:
+      type: object
+      properties:
+        displayName: {type: string, maxLength: 60}
+        bio: {type: string, minLength: 80, maxLength: 1000}
+        languages: {type: array, items: {type: string}, example: [Malayalam, English, Hindi]}
+        photoKey: {type: string}
+        gstin: {type: string, pattern: '^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$'}
+    CoachSportInput:
+      type: object
+      required: [yearsCoaching]
+      properties:
+        yearsCoaching: {type: integer, minimum: 0, maximum: 60}
+        playingLevel: {type: string, enum: [CLUB, DISTRICT, STATE, NATIONAL, PRO, INTERNATIONAL]}
+        specialisations: {type: array, items: {type: string}, maxItems: 5}
+        headline: {type: string, maxLength: 60}
+        minAge: {type: integer}
+        maxAge: {type: integer}
+    CoachSport:
+      type: object
+      properties:
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        yearsCoaching: {type: integer}
+        playingLevel: {type: string}
+        specialisations: {type: array, items: {type: string}}
+        headline: {type: string}
+        status: {$ref: '#/components/schemas/VerificationStatus'}
+        rejectionReason: {type: [string, 'null']}
+        missingForSubmission: {type: array, items: {type: string}, description: 'e.g. KYC, PAYOUT, CREDENTIAL, VENUE, BIO'}
+    CredentialInput:
+      type: object
+      required: [type, fileKey]
+      properties:
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        type: {$ref: '#/components/schemas/CredentialType'}
+        issuer: {type: string}
+        year: {type: integer}
+        fileKey: {type: string}
+    Credential:
+      allOf:
+        - $ref: '#/components/schemas/CredentialInput'
+        - type: object
+          properties:
+            id: {type: string, format: uuid}
+            verified: {type: boolean}
+    CoachSelf:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        displayName: {type: string}
+        bio: {type: string}
+        languages: {type: array, items: {type: string}}
+        photoUrl: {type: [string, 'null'], format: uri}
+        policeVerified: {type: boolean}
+        kycStatus: {$ref: '#/components/schemas/KycStatus'}
+        payout: {type: object, properties: {method: {type: string, enum: [UPI, BANK]}, masked: {type: string}, verified: {type: boolean}}}
+        completenessPct: {type: integer}
+        sports: {type: array, items: {$ref: '#/components/schemas/CoachSport'}}
+        credentials: {type: array, items: {$ref: '#/components/schemas/Credential'}}
+        academy: {type: [object, 'null'], properties: {id: {type: string, format: uuid}, name: {type: string}}}
+    CoachSportStats:
+      type: object
+      properties:
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        verified: {type: boolean}
+        headline: {type: string, example: 'Setter & serve specialist'}
+        yearsCoaching: {type: integer}
+        coachScore: {type: [integer, 'null'], example: 862}
+        cityRank: {type: [integer, 'null'], example: 4}
+        ratingAvg: {type: [number, 'null'], example: 4.8}
+        reviewCount: {type: integer, example: 126}
+        retentionPct: {type: [integer, 'null'], example: 92}
+        activeStudents: {type: integer, example: 64}
+    CoachPublic:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        displayName: {type: string}
+        initials: {type: string}
+        photoUrl: {type: [string, 'null'], format: uri}
+        bio: {type: string}
+        languages: {type: array, items: {type: string}}
+        credentialsSummary: {type: array, items: {type: object, properties: {label: {type: string, example: NIS Diploma}, tone: {type: string, enum: [blue, green, orange]}}}}
+        sports: {type: array, items: {$ref: '#/components/schemas/CoachSportStats'}}
+        venues: {type: array, items: {$ref: '#/components/schemas/Venue'}}
+        oneOnOne: {type: [object, 'null'], properties: {fromPricePaise: {$ref: '#/components/schemas/Money'}, slotsThisWeek: {type: integer}}}
+        trialAvailable: {type: boolean}
+        trialUsedByPlayerIds: {type: array, items: {type: string, format: uuid}}
+        isFavourite: {type: boolean}
+        academy: {type: [object, 'null'], properties: {id: {type: string, format: uuid}, name: {type: string}}}
+    CoachCard:
+      type: object
+      description: S03 card
+      properties:
+        coachId: {type: string, format: uuid}
+        displayName: {type: string, example: Ravi Kumar}
+        initials: {type: string, example: RK}
+        photoUrl: {type: [string, 'null'], format: uri}
+        verified: {type: boolean}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        headline: {type: string, example: 'Setter & serve specialist'}
+        yearsCoaching: {type: integer, example: 12}
+        area: {type: string, example: 'Kadavanthra, Kochi'}
+        distanceKm: {type: number, example: 2.1}
+        ratingAvg: {type: [number, 'null'], example: 4.8}
+        reviewCount: {type: integer, example: 126}
+        coachScore: {type: [integer, 'null'], example: 862}
+        fromFeePaise: {$ref: '#/components/schemas/Money'}
+        feeUnit: {type: string, enum: [MONTH, SESSION, PACKAGE]}
+        availabilityLine: {type: string, example: '4 seats left in Evening Advanced'}
+        availabilityTone: {type: string, enum: [success, warning, info]}
+        venuePins: {type: array, items: {type: object, properties: {venueId: {type: string, format: uuid}, lat: {type: number}, lng: {type: number}}}}
+
+    # ---------- venues / batches / sessions / slots ----------
+    VenueInput:
+      type: object
+      required: [name, address, cityId, lat, lng, sports]
+      properties:
+        name: {type: string}
+        address: {type: string}
+        area: {type: string}
+        cityId: {type: string, format: uuid}
+        pincode: {type: string, pattern: '^[1-9][0-9]{5}$'}
+        lat: {type: number}
+        lng: {type: number}
+        sports: {type: array, items: {type: object, required: [sportCode, venueType], properties: {sportCode: {$ref: '#/components/schemas/SportCode'}, venueType: {type: string}}}}
+        facilities: {type: array, items: {type: string, enum: [PARKING, CHANGING_ROOM, DRINKING_WATER, FLOODLIGHTS, WASHROOM, FIRST_AID]}}
+        photoKeys: {type: array, maxItems: 6, items: {type: string}}
+        academyId: {type: string, format: uuid}
+    Venue:
+      allOf:
+        - $ref: '#/components/schemas/VenueInput'
+        - type: object
+          properties:
+            id: {type: string, format: uuid}
+            photoUrls: {type: array, items: {type: string, format: uri}}
+    ScheduleEntry:
+      type: object
+      required: [weekday, startTime, durationMin]
+      properties:
+        weekday: {type: integer, minimum: 1, maximum: 7, description: 'ISO weekday (1 = Monday)'}
+        startTime: {type: string, pattern: '^[0-2][0-9]:[0-5][0-9]$', description: IST, example: '18:00'}
+        durationMin: {type: integer, minimum: 30, maximum: 240}
+    BatchInput:
+      type: object
+      required: [sportCode, venueId, title, level, minAge, maxAge, gender, schedule, capacity, feeType, feePaise, startDate]
+      properties:
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        venueId: {type: string, format: uuid}
+        title: {type: string, maxLength: 40}
+        level: {$ref: '#/components/schemas/Level'}
+        minAge: {type: integer, minimum: 3}
+        maxAge: {type: integer, maximum: 99}
+        gender: {$ref: '#/components/schemas/BatchGender'}
+        schedule: {type: array, minItems: 1, maxItems: 7, items: {$ref: '#/components/schemas/ScheduleEntry'}}
+        capacity: {type: integer, minimum: 1, maximum: 60}
+        feeType: {$ref: '#/components/schemas/FeeType'}
+        feePaise: {type: integer, minimum: 0, maximum: 5000000}
+        packageSessions: {type: integer}
+        packageValidDays: {type: integer}
+        quarterlyEnabled: {type: boolean}
+        quarterlyDiscountPct: {type: integer, minimum: 0, maximum: 30}
+        trialAllowed: {type: boolean}
+        trialFeePaise: {type: integer, minimum: 0}
+        customSkills: {type: array, maxItems: 3, items: {type: object, properties: {code: {type: string}, label: {type: string, maxLength: 24}}}}
+        startDate: {type: string, format: date}
+        endDate: {type: string, format: date}
+        status: {type: string, enum: [DRAFT, ACTIVE, PAUSED, CLOSED], description: 'Input accepts DRAFT or ACTIVE only; PAUSED/CLOSED appear in responses (use POST /batches/{id}/status to change)'}
+    Batch:
+      allOf:
+        - $ref: '#/components/schemas/BatchInput'
+        - type: object
+          properties:
+            id: {type: string, format: uuid}
+            coach: {$ref: '#/components/schemas/CoachMini'}
+            venue: {$ref: '#/components/schemas/Venue'}
+            status: {$ref: '#/components/schemas/BatchStatus'}
+            scheduleLabel: {type: string, example: 'Mon · Wed · Fri  6–8 PM'}
+            enrolledCount: {type: integer}
+            seatsLeft: {type: integer}
+            waitlistCount: {type: integer}
+            quarterlyPricePaise: {$ref: '#/components/schemas/Money'}
+    Session:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        kind: {type: string, enum: [BATCH, ONE_ON_ONE]}
+        batchId: {type: [string, 'null'], format: uuid}
+        title: {type: string}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        venue: {type: object, properties: {id: {type: string, format: uuid}, name: {type: string}, lat: {type: number}, lng: {type: number}}}
+        startsAt: {type: string, format: date-time}
+        endsAt: {type: string, format: date-time}
+        status: {type: string, enum: [SCHEDULED, CANCELLED, COMPLETED]}
+        cancelReason: {type: [string, 'null']}
+        seatsLeftForTrial: {type: integer}
+    Slot:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        venueId: {type: string, format: uuid}
+        startsAt: {type: string, format: date-time}
+        durationMin: {type: integer}
+        pricePaise: {$ref: '#/components/schemas/Money'}
+        status: {type: string, enum: [OPEN, HELD, BOOKED, BLOCKED, CANCELLED]}
+        repeatGroupId: {type: [string, 'null'], format: uuid}
+    ScheduleItem:
+      type: object
+      description: S09 timeline row
+      properties:
+        type: {type: string, enum: [BATCH_SESSION, SLOTS_OPEN, ONE_ON_ONE, BLOCKED]}
+        startsAt: {type: string, format: date-time}
+        endsAt: {type: string, format: date-time}
+        title: {type: string, example: Evening Advanced}
+        subtitle: {type: string, example: '6:00 · 6:45 · 7:30 AM · ₹800 each'}
+        sessionId: {type: [string, 'null'], format: uuid}
+        slotIds: {type: array, items: {type: string, format: uuid}}
+        enrolled: {type: integer}
+        capacity: {type: integer}
+        waitlist: {type: integer}
+        isTrial: {type: boolean}
+        tone: {type: string, enum: [primary, accent, success, muted]}
+    Roster:
+      type: object
+      properties:
+        session: {$ref: '#/components/schemas/Session'}
+        windowOpen: {type: boolean}
+        entries:
+          type: array
+          items:
+            type: object
+            properties:
+              playerId: {type: string, format: uuid}
+              displayName: {type: string}
+              initials: {type: string}
+              age: {type: integer}
+              isTrial: {type: boolean}
+              status: {oneOf: [{$ref: '#/components/schemas/AttendanceStatus'}, {type: 'null'}]}
+              source: {type: [string, 'null'], enum: [COACH, QR, ADMIN, null]}
+
+    # ---------- bookings / enrolments / payments ----------
+    Booking:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        type: {$ref: '#/components/schemas/BookingType'}
+        status: {$ref: '#/components/schemas/BookingStatus'}
+        player: {$ref: '#/components/schemas/Player'}
+        coach: {$ref: '#/components/schemas/CoachMini'}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        session: {$ref: '#/components/schemas/Session'}
+        pricePaise: {$ref: '#/components/schemas/Money'}
+        holdExpiresAt: {type: [string, 'null'], format: date-time}
+        slot: {$ref: '#/components/schemas/Slot', description: 'present for slot (1-on-1 or slot trial) bookings'}
+        refundEligible: {type: boolean, description: 'set on cancelled bookings: true when cancelled >= 12 h before start (student) or by the coach and a payment exists'}
+    Enrolment:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/EnrolmentStatus'}
+        plan: {type: string, enum: [MONTHLY, QUARTERLY, PER_SESSION, PACKAGE]}
+        batch: {$ref: '#/components/schemas/Batch'}
+        player: {$ref: '#/components/schemas/Player'}
+        cycleStart: {type: [string, 'null'], format: date}
+        cycleEnd: {type: [string, 'null'], format: date}
+        amountDuePaise: {$ref: '#/components/schemas/Money'}
+        priceBreakdown: {type: array, items: {type: object, properties: {label: {type: string, example: Batch fee (Dec)}, amountPaise: {type: integer}, note: {type: string, example: Included}}}}
+        waitlistPosition: {type: [integer, 'null']}
+        offerExpiresAt: {type: [string, 'null'], format: date-time}
+        holdExpiresAt: {type: [string, 'null'], format: date-time}
+        autopayActive: {type: boolean}
+        endsAtCycleEnd: {type: boolean, description: 'renewal stopped; enrolment closes at cycleEnd (CC-04)'}
+        attendedSessions: {type: integer}
+        canReview: {type: boolean}
+    PaymentOrder:
+      type: object
+      properties:
+        paymentId: {type: string, format: uuid}
+        gateway: {type: string, example: razorpay}
+        gatewayOrderId: {type: string}
+        gatewayKeyId: {type: string}
+        amountPaise: {$ref: '#/components/schemas/Money'}
+        currency: {type: string, const: INR}
+        mandate: {type: [object, 'null'], properties: {maxAmountPaise: {type: integer}, frequency: {type: string, const: MONTHLY}}}
+        prefill: {type: object, properties: {name: {type: string}, contact: {type: string}}}
+    Payment:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/PaymentStatus'}
+        purpose: {type: string, enum: [ENROLMENT, TRIAL, ONE_ON_ONE, RENEWAL]}
+        amountPaise: {$ref: '#/components/schemas/Money'}
+        method: {type: [string, 'null']}
+        description: {type: string, example: 'Evening Advanced · Dec 2026'}
+        invoiceId: {type: [string, 'null'], format: uuid}
+        createdAt: {type: string, format: date-time}
+        failureReason: {type: [string, 'null']}
+    RefundQuote:
+      type: object
+      properties:
+        eligible: {type: boolean}
+        amountPaise: {$ref: '#/components/schemas/Money'}
+        rule: {type: string, enum: [BEFORE_START_FULL, FIRST_7_DAYS_PRORATA, AFTER_7_DAYS_NEEDS_APPROVAL, COACH_CANCELLED_FULL]}
+        explanation: {type: string}
+    Refund:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        paymentId: {type: string, format: uuid}
+        computedPaise: {$ref: '#/components/schemas/Money'}
+        approvedPaise: {type: [integer, 'null']}
+        status: {$ref: '#/components/schemas/RefundStatus'}
+        reason: {type: [string, 'null']}
+        createdAt: {type: string, format: date-time}
+        paymentAmountPaise: {type: integer, description: 'CC-05, additive'}
+        enrolmentId: {type: [string, 'null'], format: uuid}
+        batchTitle: {type: [string, 'null']}
+        playerName: {type: [string, 'null']}
+        decisionNote: {type: [string, 'null']}
+
+    # ---------- assessments / reviews / leaderboards ----------
+    AssessmentInput:
+      type: object
+      required: [playerId, sportCode, scores]
+      properties:
+        playerId: {type: string, format: uuid}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        batchId: {type: string, format: uuid}
+        scores: {type: array, items: {type: object, required: [skillCode, score], properties: {skillCode: {type: string}, score: {type: integer, minimum: 1, maximum: 10}}}}
+        note: {type: string, maxLength: 300}
+    Assessment:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        coach: {$ref: '#/components/schemas/CoachMini'}
+        periodMonth: {type: string, format: date}
+        createdAt: {type: string, format: date-time}
+        note: {type: [string, 'null']}
+        scores:
+          type: array
+          items:
+            type: object
+            properties:
+              skillCode: {type: string}
+              label: {type: string}
+              score: {type: integer}
+              previous: {type: [integer, 'null']}
+              delta: {type: [integer, 'null']}
+              isCustom: {type: boolean}
+    Review:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        stars: {type: integer}
+        tags: {type: array, items: {$ref: '#/components/schemas/ReviewTag'}}
+        body: {type: [string, 'null']}
+        authorLabel: {type: string, example: 'Ananya S · verified student, 6 months'}
+        coachReply: {type: [string, 'null']}
+        status: {$ref: '#/components/schemas/ReviewStatus'}
+        createdAt: {type: string, format: date-time}
+        editableUntil: {type: string, format: date-time}
+    Leaderboard:
+      type: object
+      properties:
+        type: {type: string, enum: [COACH, PROGRESS, PLAYER, ACADEMY]}
+        comingSoon: {type: boolean, deprecated: true, description: 'Phase 1 placeholder, no longer sent'}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        scopeLabel: {type: string, example: Kochi}
+        snapshotAt: {type: string, format: date-time}
+        formulaNote: {type: string}
+        me: {oneOf: [{$ref: '#/components/schemas/LeaderboardEntry'}, {type: 'null'}], description: caller's own (or their child/coach) entry for pinning}
+        items: {type: array, items: {$ref: '#/components/schemas/LeaderboardEntry'}}
+        nextCursor: {type: [string, 'null']}
+    LeaderboardEntry:
+      type: object
+      properties:
+        rank: {type: integer}
+        rankChange: {type: integer, description: positive = moved up}
+        ratingChange: {type: [number, 'null'], description: 'PROGRESS and PLAYER boards: score now minus score in the last weekly snapshot; null when there is no snapshot for this entry (CC-30)'}
+        entityId: {type: string, format: uuid}
+        displayName: {type: string, description: 'BR-24 privacy rules applied'}
+        initials: {type: string}
+        avatarUrl: {type: [string, 'null'], format: uri}
+        subtitle: {type: string, example: 'Setter specialist · 64 students'}
+        score: {type: integer}
+        isPrivate: {type: boolean}
+        isMe: {type: boolean}
+
+    # ---------- dashboards / lists ----------
+    CoachDashboard:
+      type: object
+      properties:
+        greetingName: {type: string}
+        collectedThisMonthPaise: {$ref: '#/components/schemas/Money'}
+        changeVsLastMonthPct: {type: number, example: 12}
+        nextPayout: {type: [object, 'null'], properties: {amountPaise: {type: integer}, date: {type: string, format: date}}}
+        occupancyPct: {type: integer, example: 78}
+        newEnquiries7d: {type: integer, example: 9}
+        coachScore: {type: [integer, 'null'], example: 862}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        today: {type: array, items: {type: object, properties: {session: {$ref: '#/components/schemas/Session'}, isLive: {type: boolean}, checkedIn: {type: integer}, expected: {type: integer}, oneOnOnePlayer: {type: [string, 'null']}, isTrial: {type: boolean}}}}
+        assessmentsDue: {type: integer, example: 3}
+    CoachStudent:
+      type: object
+      properties:
+        player: {$ref: '#/components/schemas/Player'}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        batchTitle: {type: [string, 'null']}
+        enrolmentStatus: {oneOf: [{$ref: '#/components/schemas/EnrolmentStatus'}, {type: 'null'}]}
+        attendancePct30d: {type: [integer, 'null']}
+        lastAssessmentAt: {type: [string, 'null'], format: date-time}
+        parentChatAvailable: {type: boolean}
+    EarningsSummary:
+      type: object
+      properties:
+        month: {type: string}
+        grossPaise: {type: integer}
+        commissionPaise: {type: integer}
+        gstOnCommissionPaise: {type: integer}
+        refundsPaise: {type: integer}
+        netPaise: {type: integer}
+        commissionFreeUntil: {type: [string, 'null'], format: date}
+    Payout:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        periodStart: {type: string, format: date}
+        periodEnd: {type: string, format: date}
+        netPaise: {type: integer}
+        status: {$ref: '#/components/schemas/PayoutStatus'}
+        scheduledFor: {type: string, format: date}
+        paidAt: {type: [string, 'null'], format: date-time}
+        statementUrl: {type: [string, 'null'], format: uri}
+        payeeName: {type: string, description: 'admin list only'}
+        grossPaise: {type: integer, description: 'admin list only'}
+        commissionPaise: {type: integer, description: 'admin list only'}
+        gstOnCommissionPaise: {type: integer, description: 'admin list only'}
+        refundsPaise: {type: integer, description: 'admin list only'}
+    StudentSession:
+      type: object
+      properties:
+        session: {$ref: '#/components/schemas/Session'}
+        player: {type: object, properties: {id: {type: string, format: uuid}, displayName: {type: string}}}
+        coach: {$ref: '#/components/schemas/CoachMini'}
+        attendance: {oneOf: [{$ref: '#/components/schemas/AttendanceStatus'}, {type: 'null'}]}
+        canCheckIn: {type: boolean}
+        bookingId: {type: [string, 'null'], format: uuid}
+        canCancel: {type: boolean}
+    StudentHome:
+      type: object
+      properties:
+        nextSession: {oneOf: [{$ref: '#/components/schemas/StudentSession'}, {type: 'null'}]}
+        sports: {type: array, items: {$ref: '#/components/schemas/SportCode'}}
+        latestAssessment: {oneOf: [{$ref: '#/components/schemas/Assessment'}, {type: 'null'}]}
+        recommended: {type: array, items: {$ref: '#/components/schemas/CoachCard'}}
+        renewalsDue: {type: array, items: {$ref: '#/components/schemas/Enrolment'}}
+    ChatThread:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        counterpart: {type: object, properties: {name: {type: string}, initials: {type: string}, avatarUrl: {type: [string, 'null']}, role: {$ref: '#/components/schemas/Role'}}}
+        sportCode: {oneOf: [{$ref: '#/components/schemas/SportCode'}, {type: 'null'}]}
+        lastMessage: {type: [string, 'null']}
+        lastMessageAt: {type: [string, 'null'], format: date-time}
+        unread: {type: integer}
+        blocked: {type: boolean}
+    ChatMessage:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        threadId: {type: string, format: uuid}
+        mine: {type: boolean}
+        body: {type: [string, 'null']}
+        imageUrl: {type: [string, 'null'], format: uri}
+        masked: {type: boolean}
+        createdAt: {type: string, format: date-time}
+        readAt: {type: [string, 'null'], format: date-time}
+    Notification:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        event: {type: string}
+        title: {type: string}
+        body: {type: string}
+        deepLink: {type: [string, 'null'], example: 'khelveer://sessions/123'}
+        readAt: {type: [string, 'null'], format: date-time}
+        createdAt: {type: string, format: date-time}
+    Academy:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        city: {$ref: '#/components/schemas/City'}
+        logoUrl: {type: [string, 'null']}
+        coaches: {type: array, items: {$ref: '#/components/schemas/CoachMini'}}
+        payoutToAcademy: {type: boolean}
+    AdminUser:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        phone: {type: string}
+        roles: {type: array, items: {$ref: '#/components/schemas/Role'}}
+        coachId: {type: [string, 'null'], format: uuid}
+        isSuspended: {type: boolean}
+        createdAt: {type: string, format: date-time}
+    VerificationItem:
+      type: object
+      properties:
+        coach: {$ref: '#/components/schemas/CoachSelf'}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        submittedAt: {type: string, format: date-time}
+        slaHoursLeft: {type: integer}
+        documents: {type: array, items: {type: object, properties: {credentialId: {type: string, format: uuid}, type: {$ref: '#/components/schemas/CredentialType'}, url: {type: string, format: uri}}}}
+    Report:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        targetType: {type: string}
+        targetId: {type: string, format: uuid}
+        reason: {type: string}
+        status: {type: string}
+        createdAt: {type: string, format: date-time}
+
+    # ---------- pages ----------
+    PageMeta:
+      type: object
+      properties:
+        nextCursor: {type: [string, 'null']}
+    CoachCardPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/CoachCard'}}}}]
+    ReviewPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Review'}}, summary: {type: object, properties: {avg: {type: number}, count: {type: integer}, tagCounts: {type: object, additionalProperties: {type: integer}}}}}}]
+    AssessmentPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Assessment'}}}}]
+    StudentSessionPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/StudentSession'}}}}]
+    CoachStudentPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/CoachStudent'}}}}]
+    PaymentPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Payment'}}}}]
+    PayoutPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Payout'}}}}]
+    RefundPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Refund'}}}}]
+    ChatThreadPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/ChatThread'}}}}]
+    ChatMessagePage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/ChatMessage'}}}}]
+    NotificationPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Notification'}}}}]
+    VerificationItemPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/VerificationItem'}}}}]
+
+    # ---------- PHASE 2 (CC-15): matches, live scoring, rating, tournaments, selector ----------
+    Locale: {type: string, enum: [en, hi]}
+    MatchKind: {type: string, enum: [FRIENDLY, TOURNAMENT]}
+    MatchCategory: {type: string, enum: [SINGLES, DOUBLES, MIXED_DOUBLES, TEAM], description: 'TEAM = volleyball (CC-31)'}
+    MatchStatus: {type: string, enum: [SCHEDULED, LIVE, SUBMITTED, CONFIRMED, DISPUTED, VOIDED]}
+    MatchFormat: {type: string, enum: [SINGLE_GAME, BEST_OF_3, BEST_OF_5]}
+    MatchResultReason: {type: string, enum: [COMPLETED, RETIREMENT, WALKOVER]}
+    RallyResult: {type: string, enum: [WINNER, UNFORCED_ERROR, FORCED_ERROR, SERVICE_FAULT]}
+    ShotType: {type: string, enum: [SMASH, CLEAR, DROP, NET, DRIVE, LIFT, SERVE]}
+    ZoneRow: {type: string, enum: [FRONT, MID, BACK]}
+    ZoneCol: {type: string, enum: [LEFT, CENTRE, RIGHT]}
+    Landing: {type: string, enum: [NET, OUT_LEFT, OUT_RIGHT, OUT_LONG, SHORT_SERVE], description: 'D-94 landing outside the 3x3 grid. Always an error: with result WINNER it is 400; with no result UNFORCED_ERROR is implied (SHORT_SERVE implies SERVICE_FAULT); cannot be combined with zoneRow/zoneCol'}
+    CommentaryKind: {type: string, enum: [RALLY, GAME_POINT, MATCH_POINT, DEUCE, STREAK, COMEBACK, GAME_END, MATCH_END]}
+    CommentaryTone: {type: string, enum: [NEUTRAL, FUN, KIND]}
+    SlotStatus: {type: string, enum: [INVITED, ACCEPTED, DECLINED]}
+    ParentApproval: {type: string, enum: [NOT_REQUIRED, PENDING, APPROVED, DECLINED]}
+    MatchSlot:
+      type: object
+      required: [sideNo, slotNo, status, parentApproval]
+      properties:
+        sideNo: {type: integer, enum: [1, 2]}
+        slotNo: {type: integer, minimum: 1, maximum: 14, description: 'roster position on the side; 1-2 in badminton, up to 14 in volleyball (CC-31)'}
+        role: {type: string, enum: [STARTER, BENCH, LIBERO], description: 'volleyball only (CC-31)'}
+        isGuest: {type: boolean, description: 'volleyball only: name-only guest, never rated (CC-31)'}
+        position: {type: [string, 'null'], enum: [SETTER, OUTSIDE_HITTER, MIDDLE_BLOCKER, OPPOSITE, DEFENSIVE_SPECIALIST, LIBERO, null], description: 'volleyball playing position, informational (CC-35, D-182)'}
+        playerId: {type: [string, 'null'], format: uuid, description: null until an invitee joins}
+        userId: {type: [string, 'null'], format: uuid, description: 'owner account of the player; only shown to the organiser, the scorer and participants (use it to exclude players from the scorer picker)'}
+        displayName: {type: string, description: 'BR-24: minors show initials unless public consent'}
+        initials: {type: string}
+        status: {$ref: '#/components/schemas/SlotStatus'}
+        parentApproval: {$ref: '#/components/schemas/ParentApproval'}
+        isMine: {type: boolean}
+        rating: {type: [integer, 'null'], description: current Player rating (rounded)}
+        invitePhoneMasked: {type: [string, 'null']}
+        inviteUrl: {type: [string, 'null'], description: only shown to the creator while INVITED}
+    MatchGameScore:
+      type: object
+      required: [gameNo, side1, side2]
+      properties:
+        gameNo: {type: integer}
+        side1: {type: integer}
+        side2: {type: integer}
+        winnerSide: {type: [integer, 'null'], enum: [1, 2, null]}
+    Match:
+      type: object
+      required: [id, kind, sportCode, category, status, format, pointsPerGame, deuce, funCommentary, slots, games, rated, ready]
+      properties:
+        id: {type: string, format: uuid}
+        kind: {$ref: '#/components/schemas/MatchKind'}
+        competitionId: {type: [string, 'null'], format: uuid}
+        competitionName: {type: [string, 'null']}
+        roundName: {type: [string, 'null'], description: 'e.g. QF, Final, Round 1'}
+        sessionName: {type: [string, 'null']}
+        venueName: {type: [string, 'null'], description: 'tournament venue, else the play session venue'}
+        cityName: {type: [string, 'null'], description: 'tournament city, else the organiser city'}
+        sessionId: {type: [string, 'null'], format: uuid}
+        queuePos: {type: [integer, 'null']}
+        pendingScorer: {oneOf: [{type: object, properties: {userId: {type: string, format: uuid}, displayName: {type: string}}}, {type: 'null'}], description: nominated scorer who has not accepted yet}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        category: {$ref: '#/components/schemas/MatchCategory'}
+        status: {$ref: '#/components/schemas/MatchStatus'}
+        format: {$ref: '#/components/schemas/MatchFormat'}
+        pointsPerGame: {type: integer, enum: [11, 15, 21, 25], description: '25 = volleyball indoor (CC-32)'}
+        deuce: {type: boolean}
+        funCommentary: {type: boolean, description: the toggle as set}
+        scoringMode: {type: string, enum: [QUICK, DETAILED], description: 'QUICK = score only, no commentary (D-93)'}
+        visibility: {type: string, enum: [PUBLIC, FOLLOWERS, PRIVATE]}
+        effectiveVisibility: {type: string, enum: [PUBLIC, FOLLOWERS, PRIVATE], description: 'what applies: a PRIVATE session caps its matches; a minor caps PUBLIC at FOLLOWERS until each minor parent opts in'}
+        commentaryTone: {$ref: '#/components/schemas/CommentaryTone'}
+        locale: {$ref: '#/components/schemas/Locale'}
+        court: {type: [string, 'null']}
+        scheduledAt: {type: [string, 'null'], format: date-time}
+        startedAt: {type: [string, 'null'], format: date-time}
+        endedAt: {type: [string, 'null'], format: date-time}
+        scorer: {type: object, properties: {mode: {type: string, enum: [SELF, USER]}, userId: {type: [string, 'null'], format: uuid}, displayName: {type: [string, 'null']}}}
+        slots: {type: array, items: {$ref: '#/components/schemas/MatchSlot'}}
+        games: {type: array, items: {$ref: '#/components/schemas/MatchGameScore'}}
+        gamesWon: {type: object, properties: {side1: {type: integer}, side2: {type: integer}}}
+        winnerSide: {type: [integer, 'null'], enum: [1, 2, null]}
+        resultReason: {$ref: '#/components/schemas/MatchResultReason'}
+        resultNote: {type: [string, 'null']}
+        rated: {type: boolean, description: true only after CONFIRMED and not a walkover or auto-confirm}
+        ready: {type: boolean, description: all slots accepted (and parent-approved)}
+        playerOfMatch: {oneOf: [{type: object, properties: {playerId: {type: string, format: uuid}, displayName: {type: string}}}, {type: 'null'}]}
+        deadlineAt: {type: [string, 'null'], format: date-time, description: 'SUBMITTED: 48 h auto-confirm / unrated deadline'}
+        disputeReason: {type: [string, 'null']}
+        ratingDeltas: {type: array, description: after CONFIRMED and rated, items: {type: object, properties: {playerId: {type: string, format: uuid}, before: {type: integer}, after: {type: integer}, delta: {type: integer}}}}
+        me: {type: object, properties: {playerIds: {type: array, items: {type: string, format: uuid}}, sideNo: {type: [integer, 'null']}, isCreator: {type: boolean}, isScorer: {type: boolean}, canScore: {type: boolean, description: 'LIVE only: may post rallies'}, canOptInPublic: {type: boolean, description: 'I am the parent of a minor player in a PUBLIC match that is capped: show the opt-in'}, canStart: {type: boolean, description: 'SCHEDULED, ready, and I may score (self-scored: any participant or the creator; user-scored: the assigned scorer only)'}, canSubmit: {type: boolean}, canConfirm: {type: boolean}, canNominateScorer: {type: boolean}, isPendingScorer: {type: boolean}, needsMyAction: {type: boolean}}}
+        createdAt: {type: string, format: date-time}
+        volleyball: {$ref: '#/components/schemas/VolleyballMatch'}
+    TeamMemberInput:
+      type: object
+      properties:
+        playerId: {type: string, format: uuid, description: 'a player you own or any adult player; give playerId or guestName'}
+        guestName: {type: string, maxLength: 60}
+        role: {type: string, enum: [STARTER, BENCH, LIBERO], default: STARTER}
+        jerseyNo: {type: integer, minimum: 0, maximum: 99}
+        position: {type: [string, 'null'], enum: [SETTER, OUTSIDE_HITTER, MIDDLE_BLOCKER, OPPOSITE, DEFENSIVE_SPECIALIST, LIBERO, null], description: 'playing position (CC-35); LIBERO position only for the libero role, a libero defaults to it'}
+    TeamCreate:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string, minLength: 2, maxLength: 40}
+        sportCode: {type: string, default: VOLLEYBALL}
+        members: {type: array, items: {$ref: '#/components/schemas/TeamMemberInput'}}
+    Team:
+      type: object
+      required: [id, name, sportCode, members, counts, isMine]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        sportCode: {type: string}
+        ownerUserId: {type: string, format: uuid}
+        isMine: {type: boolean}
+        createdAt: {type: string, format: date-time}
+        counts: {type: object, properties: {starters: {type: integer}, bench: {type: integer}, libero: {type: integer}}}
+        members: {type: array, items: {type: object, properties: {id: {type: string, format: uuid}, playerId: {type: [string, 'null'], format: uuid}, isGuest: {type: boolean}, displayName: {type: string}, initials: {type: string}, role: {type: string, enum: [STARTER, BENCH, LIBERO]}, jerseyNo: {type: [integer, 'null']}, position: {type: [string, 'null']}, order: {type: integer}, isMine: {type: boolean}}}}
+    VolleyballSettings:
+      type: object
+      properties:
+        teamSize: {type: integer, minimum: 1, maximum: 9, description: 'players per side, all on court (D-162)'}
+        mode: {type: string, enum: [ROTATION, FIXED], description: 'ROTATION only with teamSize 6; default ROTATION for 6, else FIXED'}
+        setsToWin: {type: integer, enum: [1, 2, 3], description: 'best of 1/3/5; default 2'}
+        pointsPerSet: {type: integer, enum: [15, 21, 25], description: 'default 25 (indoor only, D-176)'}
+        decidingSetPoints: {type: integer, minimum: 11, maximum: 25, description: 'default 15 (= pointsPerSet when setsToWin is 1)'}
+        liberoEnabled: {type: boolean, description: 'needs ROTATION; default false'}
+    VolleyballMatch:
+      description: 'Present on volleyball matches only (CC-31)'
+      allOf:
+        - $ref: '#/components/schemas/VolleyballSettings'
+        - type: object
+          properties:
+            teamNames: {type: object, properties: {side1: {type: [string, 'null']}, side2: {type: [string, 'null']}}}
+            awards: {type: array, description: 'SUBMITTED/CONFIRMED DETAILED matches (CC-38): MVP, BEST_SMASHER, BEST_BLOCKER, BEST_DEFENDER, BEST_LIBERO, BEST_SETTER in that order; players with accounts only, guests are not awarded', items: {$ref: '#/components/schemas/VolleyballAward'}}
+            awardsHint: {type: [string, 'null'], description: 'QUICK matches: "Score in Detailed mode to get awards" (D-165); null otherwise'}
+            teamIds: {type: object, description: 'saved team behind each side (CC-34)', properties: {side1: {type: [string, 'null'], format: uuid}, side2: {type: [string, 'null'], format: uuid}}}
+            lineups: {type: array, description: 'starting lineup per set and side (ROTATION mode); positions 1-6, slotNo identifies the roster entry', items: {type: object, properties: {setNo: {type: integer}, side: {type: integer, enum: [1, 2]}, positions: {type: array, items: {type: object, properties: {position: {type: integer, minimum: 1, maximum: 6}, slotNo: {type: integer}}}}}}}
+    VolleyballAward:
+      type: object
+      properties:
+        award: {type: string, enum: [MVP, BEST_SMASHER, BEST_BLOCKER, BEST_DEFENDER, BEST_LIBERO, BEST_SETTER]}
+        playerId: {type: string, format: uuid}
+        sideNo: {type: integer}
+        slotNo: {type: [integer, 'null']}
+        displayName: {type: string}
+        score: {type: number}
+        stats: {type: [object, 'null'], additionalProperties: true, description: 'rallies, kills, attackErrors, aces, serviceErrors, blocks, digs, assists, ballHandlingErrors, netFaults, receptionPerfect, receptionErrors'}
+    MatchPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Match'}}}}]
+    MatchSlotInput:
+      type: object
+      properties:
+        sideNo: {type: integer, enum: [1, 2]}
+        playerId: {type: string, format: uuid}
+        invitePhone: {type: string, pattern: '^[6-9][0-9]{9}$', description: 10 digit mobile of a person who may not be a user yet. Not allowed in a session match}
+        userId: {type: string, format: uuid, description: 'Session match only (CC-28): add this person (self player) to the match and invite them to the session in one call'}
+        inviteName: {type: string, maxLength: 60}
+        role: {type: string, enum: [STARTER, BENCH, LIBERO], default: STARTER, description: 'volleyball only (CC-31)'}
+        guestName: {type: string, maxLength: 60, description: 'volleyball only: a guest with no account, never rated; allowed in friendlies and sessions (CC-31)'}
+        slotNo: {type: integer, minimum: 1, maximum: 14, description: 'invites only: the slot to fill'}
+    MatchCreate:
+      type: object
+      required: [sportCode, category, players]
+      properties:
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        category: {$ref: '#/components/schemas/MatchCategory'}
+        format: {$ref: '#/components/schemas/MatchFormat'}
+        pointsPerGame: {type: integer, enum: [11, 15, 21]}
+        deuce: {type: boolean}
+        funCommentary: {type: boolean, description: default true for friendlies}
+        scoringMode: {type: string, enum: [QUICK, DETAILED], description: 'default QUICK when self-scored, else DETAILED'}
+        visibility: {type: string, enum: [PUBLIC, FOLLOWERS, PRIVATE], description: 'default FOLLOWERS (D-96)'}
+        locale: {$ref: '#/components/schemas/Locale'}
+        myPlayerId: {type: string, format: uuid, description: caller's player (own self player or a child); default self player}
+        players: {type: array, description: 'other slots; sideNo defaults fill side 1 then side 2', items: {$ref: '#/components/schemas/MatchSlotInput'}}
+        scorerMode: {type: string, enum: [SELF, USER], default: SELF}
+        scorerUserId: {type: string, format: uuid, description: required with scorerMode USER; must not own a player in the match}
+        court: {type: string, maxLength: 40}
+        scheduledAt: {type: string, format: date-time}
+        volleyball: {allOf: [{$ref: '#/components/schemas/VolleyballSettings'}], description: 'required when sportCode is VOLLEYBALL (teamSize); category is then TEAM and is ignored on input. Each side needs exactly teamSize STARTER entries, up to 4 BENCH and at most 1 LIBERO. The organiser takes mySideNo (default 1) as STARTER or BENCH (myRole) (CC-31)'}
+        teamNames: {type: object, properties: {side1: {type: string, maxLength: 40}, side2: {type: string, maxLength: 40}}}
+        sides: {type: array, description: 'volleyball (CC-34): per side either teamId (a saved team, yours or an opponent: its members fill the side, do not list players for it; the organiser is not added automatically) or ad-hoc players[] with saveAsTeam{name} to keep them as a new team', items: {type: object, required: [sideNo], properties: {sideNo: {type: integer, enum: [1, 2]}, teamId: {type: string, format: uuid}, saveAsTeam: {type: object, properties: {name: {type: string}}}}}}
+        mySideNo: {type: integer, enum: [1, 2]}
+        myRole: {type: string, enum: [STARTER, BENCH]}
+    MatchPatch:
+      type: object
+      properties:
+        format: {$ref: '#/components/schemas/MatchFormat'}
+        pointsPerGame: {type: integer, enum: [11, 15, 21]}
+        deuce: {type: boolean}
+        funCommentary: {type: boolean}
+        scoringMode: {type: string, enum: [QUICK, DETAILED], description: 'QUICK to DETAILED allowed while SCHEDULED or LIVE; never back'}
+        visibility: {type: string, enum: [PUBLIC, FOLLOWERS, PRIVATE], description: 'creator may change while SCHEDULED or LIVE'}
+        locale: {$ref: '#/components/schemas/Locale'}
+        scorerMode: {type: string, enum: [SELF, USER]}
+        scorerUserId: {type: string, format: uuid}
+        court: {type: [string, 'null']}
+        scheduledAt: {type: [string, 'null'], format: date-time}
+        volleyball: {allOf: [{$ref: '#/components/schemas/VolleyballSettings'}], description: 'volleyball matches, while SCHEDULED (teamSize cannot change) (CC-31)'}
+        teamNames: {type: object, properties: {side1: {type: string, maxLength: 40}, side2: {type: string, maxLength: 40}}}
+    MatchInviteCreate:
+      allOf: [{$ref: '#/components/schemas/MatchSlotInput'}, {type: object, required: [sideNo]}]
+    MatchInviteAccept:
+      type: object
+      properties:
+        playerId: {type: string, format: uuid, description: your player (or child) that takes the slot}
+        token: {type: string, description: invite token from the link; not needed if your phone matches the invite or the slot already holds your player}
+    MatchInvitePreview:
+      type: object
+      required: [matchId, sportCode, category, sideNo, status]
+      properties:
+        matchId: {type: string, format: uuid}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        category: {$ref: '#/components/schemas/MatchCategory'}
+        sideNo: {type: integer}
+        slotNo: {type: integer}
+        status: {$ref: '#/components/schemas/SlotStatus'}
+        invitedBy: {type: string, description: first name and initial}
+        format: {$ref: '#/components/schemas/MatchFormat'}
+        pointsPerGame: {type: integer}
+    RallyCreate:
+      type: object
+      x-volleyball: 'Volleyball (CC-36): pointWinnerSide required. QUICK: nothing else. DETAILED adds action ACE|SERVICE_ERROR|KILL|BLOCK|ATTACK_ERROR|BALL_HANDLING_ERROR|NET_OR_FAULT|RECEPTION_ERROR, actorSlotNo (ACE/SERVICE_ERROR default to the server; the actor side follows the action: winner for ACE/KILL/BLOCK, loser for errors), optional assistSlotNo/digSlotNo (KILL, winner side), receiverSlotNo and receptionQuality PERFECT|OK|POOR. Slots must be on court. PATCH is not supported for volleyball: undo and re-score.'
+      description: 'Send pointWinnerSide alone (bare point), or result with lastHitterPlayerId (SERVICE_FAULT defaults the hitter to the server). If both are sent they must agree'
+      properties:
+        pointWinnerSide: {type: integer, enum: [1, 2]}
+        lastHitterPlayerId: {type: string, format: uuid}
+        result: {$ref: '#/components/schemas/RallyResult'}
+        shotType: {$ref: '#/components/schemas/ShotType'}
+        zoneRow: {$ref: '#/components/schemas/ZoneRow'}
+        zoneCol: {$ref: '#/components/schemas/ZoneCol'}
+        landing: {$ref: '#/components/schemas/Landing'}
+    RallyPatch:
+      type: object
+      properties:
+        lastHitterPlayerId: {type: [string, 'null'], format: uuid}
+        result: {oneOf: [{$ref: '#/components/schemas/RallyResult'}, {type: 'null'}]}
+        shotType: {oneOf: [{$ref: '#/components/schemas/ShotType'}, {type: 'null'}]}
+        zoneRow: {oneOf: [{$ref: '#/components/schemas/ZoneRow'}, {type: 'null'}]}
+        zoneCol: {oneOf: [{$ref: '#/components/schemas/ZoneCol'}, {type: 'null'}]}
+        landing: {oneOf: [{$ref: '#/components/schemas/Landing'}, {type: 'null'}]}
+    Rally:
+      type: object
+      required: [id, seq, gameNo, pointWinnerSide]
+      properties:
+        id: {type: string, format: uuid}
+        seq: {type: integer}
+        gameNo: {type: integer}
+        serverPlayerId: {type: [string, 'null'], format: uuid}
+        lastHitterPlayerId: {type: [string, 'null'], format: uuid}
+        shotType: {oneOf: [{$ref: '#/components/schemas/ShotType'}, {type: 'null'}]}
+        zoneRow: {oneOf: [{$ref: '#/components/schemas/ZoneRow'}, {type: 'null'}]}
+        zoneCol: {oneOf: [{$ref: '#/components/schemas/ZoneCol'}, {type: 'null'}]}
+        landing: {oneOf: [{$ref: '#/components/schemas/Landing'}, {type: 'null'}]}
+        result: {oneOf: [{$ref: '#/components/schemas/RallyResult'}, {type: 'null'}]}
+        pointWinnerSide: {type: integer, enum: [1, 2]}
+        scoreAfter: {type: object, properties: {gameNo: {type: integer}, side1: {type: integer}, side2: {type: integer}, gamesSide1: {type: integer}, gamesSide2: {type: integer}}}
+    MatchLive:
+      type: object
+      required: [matchId, status, version, gameNo, score, gamesWon, games, matchOver]
+      properties:
+        matchId: {type: string, format: uuid}
+        status: {$ref: '#/components/schemas/MatchStatus'}
+        version: {type: integer, description: increments on every rally add / undo / edit}
+        gameNo: {type: integer}
+        score: {type: object, properties: {side1: {type: integer}, side2: {type: integer}}}
+        gamesWon: {type: object, properties: {side1: {type: integer}, side2: {type: integer}}}
+        games: {type: array, items: {$ref: '#/components/schemas/MatchGameScore'}}
+        serving: {oneOf: [{type: object, properties: {sideNo: {type: integer}, serverPlayerId: {type: [string, 'null'], format: uuid}, serverInitials: {type: string}, serveFromRight: {type: boolean}}}, {type: 'null'}]}
+        matchOver: {type: boolean}
+        winnerSide: {type: [integer, 'null'], enum: [1, 2, null]}
+        gamePointSide: {type: [integer, 'null'], enum: [1, 2, null]}
+        matchPointSide: {type: [integer, 'null'], enum: [1, 2, null]}
+        deuce: {type: boolean}
+        changeEnds: {type: [string, 'null'], enum: [GAME_END, MID_DECIDER, null], description: set when ends must change before the next rally}
+        lastRally: {oneOf: [{$ref: '#/components/schemas/Rally'}, {type: 'null'}], description: 'volleyball rallies add action, server, actor, assist, dig, receiver ({sideNo, slotNo}), receptionQuality, touches (CC-36)'}
+        warnings: {type: array, items: {type: string, enum: [TIMEOUT_LIMIT]}, description: 'volleyball QUICK: a 3rd timeout is allowed but warned (CC-37)'}
+        volleyball: {type: object, description: 'volleyball only (CC-36): games are sets, gamesWon is sets won, gamePointSide/matchPointSide are set point/match point. Block: mode, setNo, sets[], side1/side2 {rotation[{position,slotNo}] (ROTATION), onCourt[slotNo], bench[slotNo], liberoOnCourt, substitutions{used,limit}, timeouts{used,max,remaining} (current set)}, serving{sideNo,slotNo,name}, chain[{seq,type,sideNo,slotNo,name}] (the open rally), timeoutLog[], setPointSide, matchPointSide', additionalProperties: true}
+        rallyCount: {type: integer}
+        commentaryLatestSeq: {type: integer}
+        updatedAt: {type: string, format: date-time}
+    RallyAudit:
+      type: object
+      required: [id, action, at]
+      properties:
+        id: {type: string, format: uuid}
+        rallyId: {type: [string, 'null'], format: uuid, description: null for HANDOVER}
+        action: {type: string, enum: [ADD, UNDO, EDIT, HANDOVER], description: 'HANDOVER: before {scorerUserId} (from), after {scorerUserId (to), score}'}
+        actorId: {type: string, format: uuid}
+        actorName: {type: string}
+        at: {type: string, format: date-time}
+        before: {type: [object, 'null']}
+        after: {type: [object, 'null']}
+    RallyAuditPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/RallyAudit'}}}}]
+    CommentaryLine:
+      type: object
+      required: [seq, kind, tone, text]
+      properties:
+        seq: {type: integer}
+        kind: {$ref: '#/components/schemas/CommentaryKind'}
+        tone: {$ref: '#/components/schemas/CommentaryTone'}
+        text: {type: string, description: 'in the requested locale, falling back to en'}
+        locale: {$ref: '#/components/schemas/Locale'}
+        rallyId: {type: [string, 'null'], format: uuid}
+        createdAt: {type: string, format: date-time}
+    CommentaryFeed:
+      type: object
+      required: [items, latestSeq, retractedSeqs, locale]
+      properties:
+        items: {type: array, items: {$ref: '#/components/schemas/CommentaryLine'}}
+        latestSeq: {type: integer}
+        retractedSeqs: {type: array, items: {type: integer}, description: lines removed by undo; drop them from the feed}
+        locale: {$ref: '#/components/schemas/Locale'}
+    MatchSubmit:
+      type: object
+      properties:
+        resultReason: {$ref: '#/components/schemas/MatchResultReason'}
+        winnerSide: {type: integer, enum: [1, 2], description: required for RETIREMENT and WALKOVER}
+        note: {type: string, maxLength: 200}
+        playerOfMatchId: {type: string, format: uuid, description: default = suggested (winners minus errors)}
+    MatchDispute:
+      type: object
+      required: [reason]
+      properties: {reason: {type: string, minLength: 3, maxLength: 300}}
+    MatchResolve:
+      type: object
+      required: [action]
+      properties:
+        action: {type: string, enum: [CONFIRM, VOID]}
+        note: {type: string, maxLength: 300}
+    PlayerCard:
+      type: object
+      required: [playerId, displayName, initials]
+      properties:
+        playerId: {type: string, format: uuid}
+        displayName: {type: string}
+        initials: {type: string}
+        cityName: {type: [string, 'null']}
+        rating: {type: [integer, 'null']}
+        avatarUrl: {type: [string, 'null']}
+        userId: {type: [string, 'null'], format: uuid, description: owner account of an adult's own player profile (use as scorerUserId); null for children and people without an account}
+    PlayerForm:
+      type: object
+      required: [playerId, sportCode, results, winRate]
+      properties:
+        playerId: {type: string, format: uuid}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        results: {type: array, maxItems: 5, items: {type: string, enum: [W, L]}, description: newest first}
+        winRate: {type: number, description: 0 to 1 over those results}
+    PlayerCareer:
+      type: object
+      required: [playerId, sportCode, matches, wins, losses, ratedMatches, provisional]
+      properties:
+        playerId: {type: string, format: uuid}
+        userId: {type: [string, 'null'], format: uuid, description: 'the adult own-profile owner account (use with POST /users/{id}/follow); null for minors and managed players'}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        displayName: {type: string}
+        rating: {type: [integer, 'null'], description: null before the first rated match}
+        provisional: {type: boolean, description: fewer than 10 rated matches}
+        ratedMatches: {type: integer}
+        matches: {type: integer}
+        wins: {type: integer}
+        losses: {type: integer}
+        winRate: {type: number, description: 0 to 1}
+        gamesFor: {type: integer}
+        gamesAgainst: {type: integer}
+        pointsFor: {type: integer}
+        pointsAgainst: {type: integer}
+        perMatch: {type: object, properties: {smashes: {type: number}, unforcedErrors: {type: number}, serviceFaults: {type: number}}}
+        ranks: {type: object, description: 'each board ranks separately; null below 5 rated matches', properties: {city: {oneOf: [{$ref: '#/components/schemas/PlayerRank'}, {type: 'null'}]}, state: {oneOf: [{$ref: '#/components/schemas/PlayerRank'}, {type: 'null'}]}, india: {oneOf: [{$ref: '#/components/schemas/PlayerRank'}, {type: 'null'}]}}}
+        form: {$ref: '#/components/schemas/PlayerForm'}
+        awards: {type: object, additionalProperties: {type: integer}, description: 'VOLLEYBALL only (CC-39): count per award code over confirmed DETAILED matches (zeros included)'}
+        volleyball: {type: object, additionalProperties: true, description: 'VOLLEYBALL only (CC-39): detailedMatches, kills, aces, blocks, digs, assists, attackErrors totals'}
+    PlayerRank:
+      type: object
+      properties: {rank: {type: integer}, of: {type: integer}, label: {type: string}}
+    PlayerH2H:
+      type: object
+      required: [playerId, vsPlayerId, wins, losses]
+      properties:
+        playerId: {type: string, format: uuid}
+        vsPlayerId: {type: string, format: uuid}
+        wins: {type: integer, description: wins of playerId over vsPlayerId}
+        losses: {type: integer}
+        pointsFor: {type: integer}
+        pointsAgainst: {type: integer}
+        last: {type: array, items: {type: object, properties: {matchId: {type: string, format: uuid}, at: {type: string, format: date-time}, result: {type: string, enum: [W, L]}, score: {type: string, example: '21-18 19-21 21-15'}}}}
+    # ---- tournaments (P2-B) ----
+    CompetitionStatus: {type: string, enum: [DRAFT, ENTRIES_OPEN, ENTRIES_CLOSED, LIVE, COMPLETED, CANCELLED]}
+    FixtureType: {type: string, enum: [KNOCKOUT, ROUND_ROBIN, POOLS_KO], description: 'POOLS_KO = volleyball teams only (CC-40)'}
+    CompetitionCategory:
+      type: object
+      properties:
+        category: {$ref: '#/components/schemas/MatchCategory'}
+        fixtureType: {$ref: '#/components/schemas/FixtureType'}
+        format: {$ref: '#/components/schemas/MatchFormat'}
+        pointsPerGame: {type: integer, enum: [11, 15, 21, 25]}
+        volleyball: {type: object, description: 'TEAM category only (CC-40): {setsToWin 1|2|3 (default 2), pointsPerSet 15|21|25, decidingSetPoints, liberoEnabled}; teams are 6-a-side rotation', additionalProperties: true}
+        poolCount: {type: [integer, 'null'], description: 'POOLS_KO: number of pools (2-8)'}
+        advancePerPool: {type: [integer, 'null'], description: 'POOLS_KO: teams through per pool; poolCount x advancePerPool must be 2, 4, 8 or 16'}
+        deuce: {type: boolean}
+        maxEntries: {type: [integer, 'null']}
+        entriesCount: {type: integer}
+        fixtureGenerated: {type: boolean}
+    Competition:
+      type: object
+      required: [id, name, sportCode, status, categories]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        description: {type: [string, 'null']}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        status: {$ref: '#/components/schemas/CompetitionStatus'}
+        cityId: {type: [string, 'null'], format: uuid}
+        venueName: {type: [string, 'null']}
+        startsOn: {type: [string, 'null'], format: date}
+        endsOn: {type: [string, 'null'], format: date}
+        organiserName: {type: string}
+        funCommentary: {type: boolean, description: 'default false for tournaments; organiser may override'}
+        categories: {type: array, items: {$ref: '#/components/schemas/CompetitionCategory'}}
+        isOrganiser: {type: boolean}
+        scorerUserIds: {type: array, items: {type: string, format: uuid}}
+    CompetitionCreate:
+      type: object
+      required: [name, sportCode, categories]
+      properties:
+        name: {type: string, minLength: 3, maxLength: 80}
+        description: {type: string, maxLength: 500}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        cityId: {type: string, format: uuid}
+        venueName: {type: string, maxLength: 80}
+        startsOn: {type: string, format: date}
+        endsOn: {type: string, format: date}
+        funCommentary: {type: boolean}
+        categories: {type: array, minItems: 1, items: {$ref: '#/components/schemas/CompetitionCategory'}}
+    CompetitionPatch:
+      type: object
+      properties:
+        name: {type: string}
+        description: {type: string}
+        status: {$ref: '#/components/schemas/CompetitionStatus'}
+        startsOn: {type: string, format: date}
+        endsOn: {type: string, format: date}
+        funCommentary: {type: boolean}
+        scorerUserIds: {type: array, items: {type: string, format: uuid}}
+    CompetitionPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/Competition'}}}}]
+    CompetitionEntryCreate:
+      type: object
+      required: [category]
+      properties:
+        category: {$ref: '#/components/schemas/MatchCategory'}
+        teamId: {type: string, format: uuid, description: 'category TEAM (CC-40): a saved volleyball team you manage; 6 starters, no guests; roster is snapshotted'}
+        playerId: {type: string, format: uuid, description: 'badminton categories'}
+        partnerPlayerId: {type: string, format: uuid, description: doubles; the partner must accept}
+    CompetitionEntry:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        category: {$ref: '#/components/schemas/MatchCategory'}
+        status: {type: string, enum: [PENDING_PARTNER, PENDING_PARENT, CONFIRMED, WITHDRAWN]}
+        players: {type: array, items: {$ref: '#/components/schemas/PlayerCard'}}
+        seed: {type: [integer, 'null']}
+        teamId: {type: string, format: uuid, description: 'TEAM entries (CC-40)'}
+        teamName: {type: [string, 'null']}
+        poolNo: {type: [integer, 'null']}
+    FixtureGenerate:
+      type: object
+      required: [category]
+      properties:
+        category: {$ref: '#/components/schemas/MatchCategory'}
+        fixtureType: {$ref: '#/components/schemas/FixtureType'}
+    Fixture:
+      type: object
+      properties:
+        category: {$ref: '#/components/schemas/MatchCategory'}
+        fixtureType: {$ref: '#/components/schemas/FixtureType'}
+        rounds: {type: array, items: {type: object, properties: {roundNo: {type: integer}, name: {type: string}, stage: {type: string, enum: [POOL, ROUND_ROBIN, KNOCKOUT], description: 'TEAM only (CC-40)'}, matches: {type: array, items: {$ref: '#/components/schemas/Match'}}}}}
+        table: {type: array, description: 'round robin standings. TEAM (CC-40): points 3/2/1/0 plus teamId, losses, points, setsWon, setsLost, setRatio (null = no set lost), pointsFor, pointsAgainst, pointRatio; ranked by points, wins, set ratio, point ratio, head to head', items: {type: object, additionalProperties: true, properties: {entryId: {type: string, format: uuid}, label: {type: string}, played: {type: integer}, wins: {type: integer}, gameDiff: {type: integer}, pointDiff: {type: integer}, rank: {type: integer}}}}
+        pools: {type: array, description: 'POOLS_KO (CC-40): one table per pool; pool matches carry poolNo, knockout rounds follow the pool rounds and fill when every pool match is confirmed', items: {type: object, properties: {poolNo: {type: integer}, name: {type: string}, table: {type: array, items: {type: object, additionalProperties: true}}}}}
+    CompetitionAwards:
+      type: object
+      required: [competitionId, final, awards]
+      properties:
+        competitionId: {type: string, format: uuid}
+        category: {type: string, enum: [TEAM]}
+        final: {type: boolean, description: 'true once the tournament is COMPLETED; the MVP x1.1 boost goes to the champion team then'}
+        minMatchesRule: {type: string}
+        matchesCounted: {type: integer, description: DETAILED confirmed matches summed}
+        awards: {type: array, items: {type: object, additionalProperties: true, properties: {award: {type: string, enum: [MVP, BEST_SMASHER, BEST_BLOCKER, BEST_DEFENDER, BEST_LIBERO, BEST_SETTER]}, playerId: {type: string, format: uuid}, displayName: {type: string}, teamId: {type: [string, 'null'], format: uuid}, teamName: {type: [string, 'null']}, score: {type: number}, matches: {type: integer}, stats: {type: object, additionalProperties: true}}}}
+    # ---- selector (P2-C) ----
+    SelectorPlayer:
+      type: object
+      properties:
+        playerId: {type: string, format: uuid}
+        displayName: {type: string}
+        cityName: {type: [string, 'null']}
+        ageBand: {type: string}
+        gender: {type: string}
+        rating: {type: [integer, 'null']}
+        winRate: {type: number}
+        matches: {type: integer}
+        form: {type: array, items: {type: string, enum: [W, L]}}
+        contactStatus: {type: string, enum: [NONE, REQUESTED, ACCEPTED, DECLINED]}
+    SelectorPlayerPage:
+      allOf: [{$ref: '#/components/schemas/PageMeta'}, {type: object, properties: {items: {type: array, items: {$ref: '#/components/schemas/SelectorPlayer'}}}}]
+    ShortlistInput:
+      type: object
+      properties: {name: {type: string, minLength: 2, maxLength: 60}, note: {type: string, maxLength: 500}}
+    Shortlist:
+      type: object
+      properties: {id: {type: string, format: uuid}, name: {type: string}, note: {type: [string, 'null']}, playerCount: {type: integer}}
+    ShortlistPlayerInput:
+      type: object
+      required: [playerId]
+      properties: {playerId: {type: string, format: uuid}, note: {type: string, maxLength: 500}}
+    ShortlistPlayer:
+      type: object
+      properties: {player: {$ref: '#/components/schemas/SelectorPlayer'}, note: {type: [string, 'null']}, addedAt: {type: string, format: date-time}}
+    SelectorProfile:
+      type: object
+      properties: {userId: {type: string, format: uuid}, orgName: {type: string}, status: {type: string, enum: [PENDING, VERIFIED, REJECTED]}, createdAt: {type: string, format: date-time}}
+    ContactRequest:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        status: {type: string, enum: [PENDING, ACCEPTED, DECLINED]}
+        message: {type: [string, 'null']}
+        createdAt: {type: string, format: date-time}
+        decidedAt: {type: [string, 'null'], format: date-time}
+        player: {type: object, properties: {playerId: {type: string, format: uuid}, displayName: {type: string}, initials: {type: string}, isMinor: {type: boolean}}}
+        selector: {type: object, properties: {userId: {type: string, format: uuid}, orgName: {type: [string, 'null']}}}
+        contactPhone: {type: [string, 'null'], description: only to the selector and only when ACCEPTED}
+    UserCard:
+      type: object
+      required: [userId, displayName, initials]
+      properties: {userId: {type: string, format: uuid}, displayName: {type: string}, initials: {type: string}}
+    PlaySessionMember:
+      type: object
+      properties:
+        userId: {type: string, format: uuid}
+        displayName: {type: string}
+        role: {type: string, enum: [MEMBER, SCORER], description: SCORER = promoted follower, scorer only}
+        status: {$ref: '#/components/schemas/SlotStatus'}
+    PlaySession:
+      type: object
+      required: [id, name, sportCode, status, visibility]
+      properties:
+        id: {type: string, format: uuid}
+        creatorId: {type: string, format: uuid}
+        creatorName: {type: string}
+        name: {type: string}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        venue: {type: [string, 'null']}
+        startsAt: {type: [string, 'null'], format: date-time}
+        status: {type: string, enum: [OPEN, CLOSED]}
+        visibility: {type: string, enum: [PRIVATE, PUBLIC]}
+        members: {type: array, items: {$ref: '#/components/schemas/PlaySessionMember'}}
+        matches: {type: array, description: the queue ordered by queuePos, items: {$ref: '#/components/schemas/Match'}}
+        followers: {type: array, description: creator only, items: {type: object, properties: {userId: {type: string, format: uuid}, displayName: {type: string}}}}
+        followerCount: {type: integer}
+        isFollowing: {type: boolean}
+        me: {type: object, properties: {isCreator: {type: boolean}, memberStatus: {oneOf: [{$ref: '#/components/schemas/SlotStatus'}, {type: 'null'}]}, memberRole: {type: [string, 'null'], enum: [MEMBER, SCORER, null]}}}
+    PlaySessionCreate:
+      type: object
+      required: [name, sportCode]
+      properties:
+        name: {type: string, minLength: 2, maxLength: 80}
+        sportCode: {$ref: '#/components/schemas/SportCode'}
+        venue: {type: string, maxLength: 80}
+        startsAt: {type: string, format: date-time}
+        visibility: {type: string, enum: [PRIVATE, PUBLIC], default: PRIVATE}
+    PlaySessionPatch:
+      type: object
+      properties:
+        name: {type: string}
+        venue: {type: [string, 'null']}
+        startsAt: {type: [string, 'null'], format: date-time}
+        visibility: {type: string, enum: [PRIVATE, PUBLIC]}
+    PlaySessionMemberInvite:
+      type: object
+      required: [userId]
+      properties:
+        userId: {type: string, format: uuid}
+        role: {type: string, enum: [MEMBER, SCORER], default: MEMBER, description: SCORER needs the user to follow the session already}
+    Follow:
+      type: object
+      properties:
+        id: {type: string, format: uuid}
+        targetType: {type: string, enum: [SESSION, TOURNAMENT, USER]}
+        targetId: {type: string, format: uuid}
+        name: {type: string}
+        createdAt: {type: string, format: date-time}

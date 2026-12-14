@@ -124,6 +124,7 @@ export function applyRally(prev: VbState, winner: Side, c: VbConfig, roster: Ros
     s.setsWon[sw - 1]++;
     if (s.setsWon[sw - 1] >= c.setsToWin) { s.over = true; s.winner = sw; matchEnded = true; } else {
       const n = fresh(c, courts, s.setNo + 1, { setsWon: s.setsWon, sets: s.sets, rallyCount: s.rallyCount });
+      // nosemgrep: javascript.lang.security.insecure-object-assign.insecure-object-assign -- `n` is engine-built set state, never request data
       Object.assign(s, n);
     }
   }

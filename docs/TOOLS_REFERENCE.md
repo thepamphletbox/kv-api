@@ -1,0 +1,110 @@
+# Tools and official documentation
+
+The libraries and tools kv-api uses, with versions from `package.json` and links to their docs.
+
+## Runtime and language
+
+| Tool | Version | Docs |
+| --- | --- | --- |
+| Node.js | 26.13.1 (`.nvmrc`, `engines`, Docker `node:26.13.1-alpine`, CI) | https://nodejs.org/docs/latest-v26.x/api/ |
+| TypeScript | 5.9, `strict: true` | https://www.typescriptlang.org/docs/ |
+| ts-node, ts-node-dev | 10.9, 2.0 | https://typestrong.org/ts-node/ |
+
+## Framework
+
+| Tool | Version | Used for | Docs |
+| --- | --- | --- | --- |
+| NestJS core, common, platform-express | 11.2 | Modules, DI, guards, interceptors, filters | https://docs.nestjs.com/ |
+| @nestjs/config | 4.0 | Installed; config is read through `src/common/env.ts` | https://docs.nestjs.com/techniques/configuration |
+| RxJS | 7.8 | Interceptors (idempotency) | https://rxjs.dev/ |
+
+## Validation and contract
+
+| Tool | Version | Used for | Docs |
+| --- | --- | --- | --- |
+| Zod | 4 | Request validation in controllers (`parse`) | https://zod.dev/ |
+| Ajv, ajv-formats | 8.20, 3.0 | Contract tests against `openapi.yaml` (JSON Schema 2020-12) | https://ajv.js.org/ |
+| yaml | 2.9 | Reading the OpenAPI file | https://eemeli.org/yaml/ |
+
+## Database
+
+| Tool | Version | Used for | Docs |
+| --- | --- | --- | --- |
+| PostgreSQL + PostGIS | 16 + 3.4 | Main store | https://www.postgresql.org/docs/16/ |
+| Prisma (client and CLI) | 6.19 | ORM, `migrate deploy`, `db pull` | https://www.prisma.io/docs |
+| pg | 8.23 | Test setup (create and drop the test DB) | https://node-postgres.com/ |
+
+## Cache, queues and jobs
+
+| Tool | Version | Used for | Docs |
+| --- | --- | --- | --- |
+| Redis | 7 | OTPs, rate limits, webhook de-duplication, queues | https://redis.io/docs/ |
+| ioredis | 6.1 | Redis client | https://github.com/redis/ioredis |
+| BullMQ | 6.7 | Worker queues and IST cron schedulers | https://docs.bullmq.io/ |
+
+## Storage and providers (`src/adapters/`)
+
+| Tool | Version | Used for | Docs |
+| --- | --- | --- | --- |
+| @aws-sdk/client-s3, s3-request-presigner | 3.1183 | Presigned uploads and downloads (S3, MinIO locally) | https://docs.aws.amazon.com/AWSJavaScriptSDK/v3/latest/ |
+| MinIO | local | S3-compatible dev storage | https://min.io/docs/ |
+| Payment gateway | Razorpay planned, not confirmed (OQ-2) | Mock only | |
+| KYC provider | not chosen (OQ-3) | Mock only | |
+| Push, SMS, WhatsApp | not chosen | Mock only | |
+
+## Observability
+
+| Tool | Version | Used for | Docs |
+| --- | --- | --- | --- |
+| OpenTelemetry Node SDK, auto-instrumentations | 0.302, 0.84 | Traces, logs and metrics over OTLP | https://opentelemetry.io/docs/languages/js/ |
+| @prisma/instrumentation | 6.19 | Prisma query spans | https://www.prisma.io/docs/orm/prisma-client/observability-and-logging/opentelemetry-tracing |
+| Winston + @opentelemetry/winston-transport | 3.19, 0.35 | Structured logs, exported over OTLP | https://github.com/winstonjs/winston |
+| @opentelemetry/sdk-trace, exporter-trace-otlp-proto / -http | 3.1, 0.302 | Trace exporters built from `OTEL_*` variables, behind the redacting processor | https://opentelemetry.io/docs/languages/js/exporters/ |
+| grafana/otel-lgtm | latest (dev container) | Local Grafana, Tempo, Loki, Prometheus | https://github.com/grafana/docker-otel-lgtm |
+
+## Security and auth
+
+| Tool | Version | Used for | Docs |
+| --- | --- | --- | --- |
+| jsonwebtoken | 9.0 | HS256 access tokens | https://github.com/auth0/node-jsonwebtoken |
+| Node `crypto` | built in | OTP and refresh-token hashes, HMAC webhooks and signed links, UUIDv7 | https://nodejs.org/api/crypto.html |
+
+## Testing
+
+| Tool | Version | Used for | Docs |
+| --- | --- | --- | --- |
+| Jest + ts-jest | 29.7, 29.4 | Unit and integration tests, run in band | https://jestjs.io/docs/getting-started |
+| @nestjs/testing | 11.2 | Building the app in tests | https://docs.nestjs.com/fundamentals/testing |
+| Supertest | 7.3 | HTTP calls in tests | https://github.com/ladjs/supertest |
+| @opentelemetry/sdk-metrics, context-async-hooks; winston-transport | 3.1, 4.9 | In-memory exporters and log capture in telemetry and logger tests | https://opentelemetry.io/docs/languages/js/ |
+
+## Code quality
+
+| Tool | Version | Docs |
+| --- | --- | --- |
+| ESLint + typescript-eslint | 9.39, 8.74 | https://eslint.org/docs/latest/ |
+| Prettier | 3.10 | https://prettier.io/docs/ |
+
+## CI and local environment
+
+| Tool | Used for | Docs |
+| --- | --- | --- |
+| GitHub Actions (`.github/workflows/`) | PR checks, image publish to GHCR on `main`, security scans (see TDD §12) | https://docs.github.com/actions |
+| Gitleaks | Secret scanning | https://github.com/gitleaks/gitleaks |
+| Semgrep | Static analysis (SAST) | https://semgrep.dev/docs/ |
+| OWASP ZAP baseline | Passive dynamic scan (DAST) | https://www.zaproxy.org/docs/docker/baseline-scan/ |
+| Docker, Docker Compose | Image build; `api` and `worker` services | https://docs.docker.com/ |
+| Dev Containers (`.devcontainer/`) | Node 26 + Postgres/PostGIS + Redis + Grafana LGTM development environment | https://containers.dev/ |
+
+## npm scripts
+
+| Script | Does |
+| --- | --- |
+| `start:dev` | API with reload (`ts-node-dev`) |
+| `build`, `start`, `worker` | Compile, then run the API or the worker from `dist/` |
+| `lint`, `format` | ESLint; Prettier write |
+| `test`, `test:unit`, `test:e2e` | All tests; `src/` specs only; `test/` specs only |
+| `spec:sync` | Copies `../kv-kit/spec/api/openapi.yaml` into `spec/api/` |
+| `db:migrate`, `db:pull`, `prisma:generate` | Apply migrations; pull the schema; regenerate the client |
+| `seed:ref`, `seed:admin`, `seed:demo`, `seed:phase2`, `seed:volleyball` | Reference data, admin login, demo data sets |
+| `seed:clean-e2e` | Removes journey-test residue (`--dry` lists it) |

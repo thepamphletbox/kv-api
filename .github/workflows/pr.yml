@@ -1,0 +1,249 @@
+name: PR checks
+
+# Lint, build and test on every PR, plus a test build of the image.
+# What happens after merge to main is in ci.yml.
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, build, test
+    runs-on: ubuntu-latest
+
+    # Throwaway services and dummy values. Adapters stay in mock mode, so no
+    # provider is ever called. Never put real keys here.
+    # The test setup (test/support/env.ts) switches DATABASE_URL to its own
+    # khelveer_test database, creates it and runs the migrations.
+    env:
+      DATABASE_URL: postgresql://kv:ci@localhost:5432/khelveer
+      REDIS_URL: redis://localhost:6379
+      JWT_SECRET: ci-only-dummy-secret-never-used-for-real-tokens
+
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: kv
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: khelveer
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kv"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate the Prisma client
+        run: npx prisma generate
+
+      # Each step below tees its output to ci-logs/, so the "Report the
+      # failed step" step can surface the end of it as a PR annotation.
+      - run: mkdir -p ci-logs
+
+      - name: Lint
+        id: lint
+        run: |
+          set -o pipefail
+          npm run lint 2>&1 | tee ci-logs/lint.log
+
+      # tsc on the build config type-checks src/ only; this covers test/ and seed/ too
+      - name: Type-check
+        id: typecheck
+        run: |
+          set -o pipefail
+          npx tsc --noEmit -p tsconfig.json 2>&1 | tee ci-logs/typecheck.log
+
+      - name: Build
+        id: build
+        run: |
+          set -o pipefail
+          npm run build 2>&1 | tee ci-logs/build.log
+
+      # The github-actions reporter turns each failing test into an
+      # annotation on the PR, with its error message
+      - name: Test
+        id: test
+        run: |
+          set -o pipefail
+          npx jest --runInBand --reporters=default --reporters=github-actions 2>&1 | tee ci-logs/test.log
+
+      - name: Report the failed step
+        if: failure()
+        env:
+          OUTCOMES: >-
+            lint=${{ steps.lint.outcome }}
+            typecheck=${{ steps.typecheck.outcome }}
+            build=${{ steps.build.outcome }}
+            test=${{ steps.test.outcome }}
+        run: |
+          echo "::error title=CI step outcomes::$OUTCOMES"
+          for step in lint typecheck build test; do
+            log="ci-logs/$step.log"
+            if [[ "$OUTCOMES" == *"$step=failure"* && -f "$log" ]]; then
+              # Annotations are single-line: encode newlines as %0A
+              tail -n 60 "$log" | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}' > tail.txt
+              echo "::error title=Last 60 lines of $step::$(cat tail.txt)"
+            fi
+          done
+
+  # Build the image without pushing it, so a Dockerfile problem fails the PR
+  # instead of the publish after merge. Then run the migrations from the
+  # image and boot the API and the worker in production mode against
+  # throwaway services. On main, ci.yml's publish-image builds and pushes it.
+  image:
+    name: Build image
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: kv
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: khelveer_image
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kv"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image (not pushed)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          provenance: false
+          sbom: false
+          tags: kv-api:pr
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Production mode, so assertProductionConfig() runs as it will in
+      # production. Dummy secrets; live adapters are only called on use.
+      - name: Write the container environment
+        run: |
+          cat > image.env <<'EOF'
+          NODE_ENV=production
+          DATABASE_URL=postgresql://kv:ci@localhost:5432/khelveer_image
+          REDIS_URL=redis://localhost:6379
+          JWT_SECRET=ci-only-dummy-secret-never-used-for-real-tokens-0123456789
+          PAYMENT_WEBHOOK_SECRET=ci-only-dummy-webhook-secret
+          ADAPTER_MODE=live
+          CORS_ORIGINS=http://localhost:3100
+          EOF
+
+      # Run twice: the second pass must find nothing new to apply
+      - name: Migrations run from the image
+        run: |
+          for pass in 1 2; do
+            echo "::group::Pass $pass"
+            docker run --rm --network host --env-file image.env kv-api:pr npx prisma migrate deploy
+            echo "::endgroup::"
+          done
+
+      - name: API boots and reports healthy
+        run: |
+          docker run -d --name api --network host --env-file image.env kv-api:pr
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:3200/v1/healthz; then echo; break; fi
+            [ "$i" = 30 ] && { docker logs api; exit 1; }
+            sleep 2
+          done
+          curl -fsS http://localhost:3200/v1/healthz | grep -q '"status":"ok"'
+          curl -fsS -o /dev/null http://localhost:3200/v1/docs/openapi.yaml
+
+      # Personal data must never leave the server (docs/TDD.md section 10).
+      # Second API with console exporters: send requests carrying a phone
+      # number, an invite token, a link signature and a search term, then
+      # require spans in the output and none of the secrets. Stopping it also
+      # checks graceful shutdown: Node must get SIGTERM as PID 1 (the
+      # Dockerfile's exec) and exit by itself (143), not be killed (137).
+      - name: Telemetry is redacted and the API shuts down gracefully
+        run: |
+          docker run -d --name api-otel --network host --env-file image.env \
+            -e PORT=3201 -e OTEL_TRACES_EXPORTER=console -e OTEL_LOGS_EXPORTER=console \
+            -e OTEL_METRICS_EXPORTER=none kv-api:pr
+          for i in $(seq 1 30); do
+            curl -fsS http://localhost:3201/v1/healthz > /dev/null 2>&1 && break
+            [ "$i" = 30 ] && { docker logs api-otel; exit 1; }
+            sleep 2
+          done
+          curl -s -o /dev/null -X POST http://localhost:3201/v1/auth/otp -H 'content-type: application/json' -d '{"phone":"9876543210"}'
+          curl -s -o /dev/null http://localhost:3201/v1/parents/invites/SECRETTOKEN123
+          curl -s -o /dev/null 'http://localhost:3201/v1/files/invoices/x.pdf?exp=1&sig=SIGSECRET999'
+          curl -s -o /dev/null 'http://localhost:3201/v1/search/coaches?q=9876543210'
+          curl -s -o /dev/null http://localhost:3201/v1/sports
+          docker stop -t 20 api-otel > /dev/null
+          docker logs api-otel > telemetry.log 2>&1
+          code=$(docker inspect -f '{{.State.ExitCode}}' api-otel)
+          if [ "$code" = 137 ]; then
+            echo "::error::The API ignored SIGTERM and was killed (exit 137): no graceful shutdown or telemetry flush"
+            tail -20 telemetry.log
+            exit 1
+          fi
+          echo "API exited with $code after SIGTERM"
+          grep -q "traceId" telemetry.log || { echo "::error::No spans were exported"; tail -50 telemetry.log; exit 1; }
+          if grep -nE "9876543210|SECRETTOKEN123|SIGSECRET999" telemetry.log; then
+            echo "::error::A secret reached the exported telemetry (lines above)"
+            exit 1
+          fi
+          echo "Spans exported, no secrets found"
+
+      - name: Worker starts
+        run: |
+          docker run -d --name worker --network host --env-file image.env kv-api:pr node dist/src/worker.js
+          for _ in $(seq 1 30); do
+            docker logs worker 2>&1 | grep -q 'kv-worker started' && { docker logs worker; exit 0; }
+            [ "$(docker inspect -f '{{.State.Running}}' worker)" = true ] || break
+            sleep 2
+          done
+          docker logs worker
+          exit 1

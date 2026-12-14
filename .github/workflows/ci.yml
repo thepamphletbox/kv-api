@@ -1,27 +1,123 @@
-name: ci
-on: [push, pull_request]
+name: CI
+
+# On main only (PR checks are in pr.yml): run the checks again on the merged
+# code, then build the container image once and push it to GHCR, tagged
+# with the commit SHA. A deploy job comes when the production target is
+# chosen (docs/TDD.md section 12); it should deploy exactly this image.
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One run per commit on main at a time; a newer push waits rather than
+# cancelling a publish halfway
+concurrency:
+  group: ci-main
+  cancel-in-progress: false
+
 jobs:
-  test:
+  checks:
+    name: Lint, build, test
     runs-on: ubuntu-latest
+
+    env:
+      DATABASE_URL: postgresql://kv:ci@localhost:5432/khelveer
+      REDIS_URL: redis://localhost:6379
+      JWT_SECRET: ci-only-dummy-secret-never-used-for-real-tokens
+
     services:
       postgres:
         image: postgis/postgis:16-3.4
-        env: { POSTGRES_USER: kv, POSTGRES_PASSWORD: ci, POSTGRES_DB: khelveer }
-        ports: ["5544:5432"]
-        options: --health-cmd "pg_isready -U kv" --health-interval 5s --health-retries 10
+        env:
+          POSTGRES_USER: kv
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: khelveer
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kv"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
       redis:
         image: redis:7-alpine
-        ports: ["6390:6379"]
-    env:
-      DATABASE_URL: postgresql://kv:ci@localhost:5544/khelveer
-      REDIS_URL: redis://localhost:6390
-      OPENAPI_PATH: ${{ github.workspace }}/spec/api/openapi.yaml
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with: { node-version: 22, cache: npm }
-      - run: npm ci
-      - run: npx prisma generate
-      - run: npm run lint
-      - run: npm run build
-      - run: npm test
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate the Prisma client
+        run: npx prisma generate
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type-check
+        run: npx tsc --noEmit -p tsconfig.json
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npx jest --runInBand --reporters=default --reporters=github-actions
+
+  # Build the image once and push it to GHCR, tagged with the commit SHA
+  # (what a deploy uses) and latest.
+  publish-image:
+    name: Publish image
+    needs: checks
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          # One plain image manifest per release, no attestation index
+          provenance: false
+          sbom: false
+          build-args: |
+            APP_VERSION=${{ github.sha }}
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

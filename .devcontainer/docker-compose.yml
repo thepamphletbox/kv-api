@@ -1,0 +1,83 @@
+# kv-api dev container: the app container plus the services kv-api needs.
+# Same images as CI (.github/workflows/pr.yml) and kv-kit's local stack.
+# No host ports are published, so this never clashes with kv-kit's stack
+# (5544, 6390); devcontainer.json forwards what you need.
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    # The parent folder holds kv-api and kv-kit side by side, so the contract
+    # at ../kv-kit/spec/api/openapi.yaml resolves as it does on the host.
+    volumes:
+      - ../..:/workspaces:cached
+      # Linux node_modules live in a volume, so they never overwrite the
+      # host's macOS node_modules (native Prisma engines differ).
+      - node_modules:/workspaces/kv-api/node_modules
+
+    # Keep the container up; start the API yourself (npm run start:dev)
+    command: sleep infinity
+
+    # Development values only. They win over any .env file (dotenv never
+    # overrides a variable that is already set). Never put real keys here.
+    environment:
+      NODE_ENV: development
+      PORT: "3200"
+      DATABASE_URL: postgresql://kv:kv-dev@postgres:5432/khelveer
+      REDIS_URL: redis://redis:6379
+      REDIS_PREFIX: "kv:"
+      JWT_SECRET: dev-only-devcontainer-jwt-secret-0123456789
+      ADAPTER_MODE: mock
+      PUBLIC_BASE_URL: http://localhost:3200
+      LOG_FORMAT: pretty
+      # Traces, logs and metrics go to the lgtm service (Grafana on forwarded port 3000)
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      lgtm:
+        condition: service_started
+
+  postgres:
+    image: postgis/postgis:16-3.4
+    environment:
+      POSTGRES_DB: khelveer
+      POSTGRES_USER: kv
+      POSTGRES_PASSWORD: kv-dev
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kv -d khelveer"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Grafana with Tempo (traces), Loki (logs) and Prometheus (metrics) behind
+  # one OpenTelemetry collector: the local stand-in for Grafana Cloud.
+  # Grafana: http://localhost:3000 (anonymous admin, dev only).
+  lgtm:
+    image: grafana/otel-lgtm:latest
+    volumes:
+      - lgtm_data:/data
+
+volumes:
+  node_modules:
+  lgtm_data:
+  postgres_data:
+  redis_data:
