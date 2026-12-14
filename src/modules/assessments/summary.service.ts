@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { STORAGE, Storage } from '../../adapters/storage/storage';
+import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { PrismaService } from '../../common/prisma.service';

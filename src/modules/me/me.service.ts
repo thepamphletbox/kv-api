@@ -2,7 +2,7 @@ import { Hooks } from '../../common/hooks';
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
 import { AppConfig } from '../../common/app-config.service';
-import { STORAGE, Storage } from '../../adapters/storage/storage';
+import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { newId } from '../../common/ids';

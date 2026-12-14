@@ -44,7 +44,7 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | ioredis | 6.2 | Redis client | https://github.com/redis/ioredis |
 | BullMQ | 6.7 | Worker queues and IST cron schedulers | https://docs.bullmq.io/ |
 
-## Storage and providers (`src/adapters/`)
+## Storage and providers (`src/provider/`)
 
 | Tool | Version | Used for | Docs |
 | --- | --- | --- | --- |
@@ -52,7 +52,9 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | MinIO | local | S3-compatible dev storage | https://min.io/docs/ |
 | Payment gateway | Razorpay planned, not confirmed (OQ-2) | Mock only | |
 | KYC provider | not chosen (OQ-3) | Mock only | |
-| Push, SMS, WhatsApp | not chosen | Mock only | |
+| OTP and SMS | Gupshup Enterprise (live mode; ported from pb-api) | `src/provider/otp/live.ts`, `src/provider/sms/gupshup.ts` | https://enterprise.smsgupshup.com/ |
+| WhatsApp | Meta WhatsApp Cloud API, template messages (live mode; ported from pb-api) | `src/provider/whatsapp/meta.ts` | https://developers.facebook.com/docs/whatsapp/cloud-api |
+| Push | Expo push service (live mode; ported from pb-api; the mobile app uses expo-notifications) | `src/provider/push/expo.ts` | https://docs.expo.dev/push-notifications/sending-notifications/ |
 
 ## Observability
 

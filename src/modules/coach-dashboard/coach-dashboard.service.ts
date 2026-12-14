@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
-import { STORAGE, Storage } from '../../adapters/storage/storage';
+import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AppConfig } from '../../common/app-config.service';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';

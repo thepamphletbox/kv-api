@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { z } from 'zod';
-import { SMS_SENDER, SmsSender } from '../../adapters/sms/sms.sender';
+import { SMS_SENDER, SmsSender } from '../../provider/sms/sms.sender';
 import { AuthUser } from '../../common/auth';
 import { AppConfig } from '../../common/app-config.service';
 import { ageOn, Clock } from '../../common/clock';

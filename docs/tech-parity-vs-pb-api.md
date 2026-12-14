@@ -4,7 +4,7 @@ As of 2026-12-14. Compares `kv-api` (KhelVeer, commit 12a0640) with `pb-api` (Pa
 
 ## Summary
 
-kv-api is at parity with or ahead of pb-api on runtime, framework and tooling versions (NestJS 12, TypeScript 6, Jest 30, ESLint 10, pnpm 10), API design, auth, jobs, logging, tracing, CI, security scanning (gitleaks, Semgrep, ZAP), formatting, git hooks, tests with a coverage gate, the container image (production-only runtime stage, migrations as a separate step), and the dev environment. One gap remains before a production launch:
+kv-api is at parity with or ahead of pb-api on runtime, framework and tooling versions (NestJS 12, TypeScript 6, Jest 30, ESLint 10, pnpm 10), the Nest CLI build, API design, auth, jobs, messaging providers (Gupshup SMS/OTP, Meta WhatsApp, Expo push, S3), logging, tracing, CI, security scanning (gitleaks, Semgrep, ZAP), formatting, git hooks, tests with a coverage gate, the container image (production-only runtime stage, migrations as a separate step), and the dev environment. One gap remains before a production launch:
 
 1. **No deployment.** CI publishes an image to GHCR on `main`, but there is no deploy job, no infrastructure as code and no runbook. Waiting on the choice of production target.
 
@@ -15,8 +15,7 @@ kv-api is at parity with or ahead of pb-api on runtime, framework and tooling ve
 | CD | Image to GHCR on `main`; no deploy job | GHCR, then ECR, then EC2 deploy with manual `prod` approval and OIDC to AWS | Partial |
 | Infrastructure as code | Local compose only | `pb-terraform`, Caddy, production compose | Missing |
 | Deployment runbook | None | `docs/deployment-prod.md` | Missing |
-| Build | `tsc6` | Nest CLI with SWC | Behind |
-| Live providers | Payment gateway (OQ-2) and KYC (OQ-3) are mock only | Live Cashfree, Razorpay, Gupshup, SES, S3 | Behind |
+| Live payment providers | Payment gateway (OQ-2) is mock only; KYC (OQ-3) has no pb-api counterpart | Cashfree (orders, payouts, disputes, settlement report), Razorpay | Behind |
 | Database metrics | No connection-pool metrics | Pool metrics over OTLP | Behind |
 | Migration rollback | Forward-only (Prisma) | Down-migrations with rollback scripts | Behind |
 
@@ -26,7 +25,7 @@ Ordered by risk to a production launch.
 
 1. **Choose the production target and add a deploy job.** Add it after `publish-image` in `ci.yml`, with an approval gate and OIDC, as pb-api does. The job runs `./node_modules/.bin/prisma migrate deploy` from the new image, then replaces the API and worker containers. Add infrastructure to `pb-terraform` or a new kv-terraform, and write the deployment runbook.
 2. **Add Prisma connection-pool metrics**, with production dashboards and alerts.
-3. **Smaller items.** Build with the Nest CLI and SWC; add ESLint import rules and a TypeScript 7 native type-check as pb-api has. Live providers wait on OQ-2 and OQ-3. Prisma migrations stay forward-only by design: undo with a new migration.
+3. **Smaller items.** Add ESLint import rules and a TypeScript 7 native type-check as pb-api has. Live payments wait on OQ-2 (and need UPI AutoPay mandates and penny-drop, which pb-api's providers don't cover); KYC waits on OQ-3. Prisma migrations stay forward-only by design: undo with a new migration.
 
 ## Open questions
 

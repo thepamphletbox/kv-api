@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
-import { PAYMENT_GATEWAY, PaymentGateway } from '../../adapters/payments/payment-gateway';
-import { STORAGE, Storage } from '../../adapters/storage/storage';
+import { PAYMENT_GATEWAY, PaymentGateway } from '../../provider/payment/payment-gateway';
+import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AppConfig } from '../../common/app-config.service';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';

@@ -42,7 +42,7 @@ exported otherwise. Tokens, signatures and phone numbers are redacted before exp
 
 ## Layout
 `src/common` (clock, money, problem+json, auth guards, idempotency, pagination, logger), `src/telemetry` (OpenTelemetry, redaction,
-job metrics), `src/adapters` (interfaces + mocks), `src/modules/*` (one per OpenAPI tag), `src/domain` (pure business rules),
+job metrics), `src/provider` (interfaces + mocks), `src/modules/*` (one per OpenAPI tag), `src/domain` (pure business rules),
 `src/jobs`, `prisma/` (migrations; see [prisma/README.md](prisma/README.md)), `seed/` (loaders plus copies of kv-kit's
 `spec/seed/*.json` in `seed/data`; re-copy when the spec changes), `spec/` (copy of the API contract), `.devcontainer/`, `.github/workflows/`.
 

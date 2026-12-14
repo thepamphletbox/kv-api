@@ -7,7 +7,7 @@ import { newId } from '../../common/ids';
 import { AppError } from '../../common/problem';
 import { PrismaService } from '../../common/prisma.service';
 import { RedisService } from '../../common/redis.service';
-import { OTP_SENDER, OtpSender } from '../../adapters/otp/otp.sender';
+import { OTP_SENDER, OtpSender } from '../../provider/otp/otp.sender';
 import { ACCESS_TTL_SEC, REFRESH_TTL_DAYS, TokenService } from './token.service';
 
 const OTP_DEFAULTS = { ttlSeconds: 300, maxSendsPer15Min: 3, maxVerifyAttempts: 5 };

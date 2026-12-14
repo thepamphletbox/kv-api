@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { KYC_PROVIDER, KycProvider, KycResult } from '../../adapters/kyc/kyc.provider';
+import { KYC_PROVIDER, KycProvider, KycResult } from '../../provider/kyc/kyc.provider';
 import { Clock } from '../../common/clock';
 import { PrismaService } from '../../common/prisma.service';
 import { RedisService } from '../../common/redis.service';

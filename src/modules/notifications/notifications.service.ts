@@ -1,8 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
-import { PUSH_SENDER, PushSender } from '../../adapters/push/push.sender';
-import { SMS_SENDER, SmsSender } from '../../adapters/sms/sms.sender';
-import { WHATSAPP_SENDER, WhatsAppSender } from '../../adapters/whatsapp/whatsapp.sender';
+import { PUSH_SENDER, PushSender } from '../../provider/push/push.sender';
+import { SMS_SENDER, SmsSender } from '../../provider/sms/sms.sender';
+import { WHATSAPP_SENDER, WhatsAppSender } from '../../provider/whatsapp/whatsapp.sender';
 import { AppConfig } from '../../common/app-config.service';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';

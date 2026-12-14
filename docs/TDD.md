@@ -14,7 +14,7 @@ As of 2026-12-14. Describes kv-api as built. Requirements live in kv-kit: rules 
 | `src/domain/` | Pure business rules with unit tests |
 | `src/common/` | Auth, errors, idempotency, rate limit, clock, money, ids, pagination, config, logger |
 | `src/telemetry/` | OpenTelemetry start-up, URL redaction, job spans and metrics |
-| `src/adapters/` | Vendor interfaces with mock and live implementations |
+| `src/provider/` | Vendor interfaces with mock and live implementations |
 | `src/jobs/` | Queue helpers and the scheduled-job registry |
 | `prisma/` | Schema and SQL migrations |
 | `spec/api/openapi.yaml` | Copy of the kv-kit contract for CI and the image (`pnpm spec:sync`) |
@@ -129,6 +129,21 @@ The planned schedule is in [AGENTS-BE.md §6](../../kv-kit/spec/AGENTS-BE.md). T
 
 See `docs/payments.md`. In short: orders through `PAYMENT_GATEWAY`, the signed webhook confirms capture, commission is taken at capture (BR-37), refunds and weekly payouts go back through the gateway, and invoice and statement PDFs are served by signed links.
 
+## 8a. External providers
+
+`src/provider/provider.module.ts` picks the implementation by `ADAPTER_MODE`. Live adapters use Node's `fetch` with a timeout.
+
+| Port | Mock (default) | Live | On failure |
+| --- | --- | --- | --- |
+| `OTP_SENDER` | Code `123456`, kept in memory | Gupshup SMS with the DLT OTP template | `503` to the caller |
+| `SMS_SENDER` | Outbox in memory | Gupshup SMS | Logged; never thrown |
+| `WHATSAPP_SENDER` | Outbox in memory | Meta Cloud API template message (`templateName`, text as `{{1}}`), opted-in users only | Logged; skipped until configured |
+| `PUSH_SENDER` | Outbox in memory | Expo push, batches of 100, deep link in `data` | Logged with counts (incl. `DeviceNotRegistered`); never thrown |
+| `STORAGE` | Local presigner | S3 | |
+| `PAYMENT_GATEWAY`, `KYC_PROVIDER` | Mock | Mock (OQ-2, OQ-3 open) | |
+
+Not done yet: removing device tokens Expo reports as `DeviceNotRegistered`, Gupshup delivery reports, and WhatsApp template approval (each `templateName` must exist in WhatsApp Manager).
+
 ## 9. Error handling
 
 - One format: RFC 9457 problem+json, `type: https://api.khelveer.in/problems/<code>`.
@@ -173,7 +188,14 @@ The API reports as `kv-api` and the worker as `kv-worker`; `service.version` is 
 | `ADAPTER_MODE` | `mock` | Production must be `live` |
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` | MinIO dev values | |
 | `PAYMENT_WEBHOOK_SECRET` | `mock-payment-secret` | Production must set it |
-| `PAYMENT_KEY_ID`, `PAYMENT_KEY_SECRET`, `SMS_API_KEY`, `FCM_KEY`, `KYC_API_KEY` | empty | Live providers |
+| `GUPSHUP_USERNAME`, `GUPSHUP_PASSWORD` | empty | OTP and SMS in live mode; required in production |
+| `GUPSHUP_BASE_URL`, `GUPSHUP_API_VERSION`, `GUPSHUP_TIMEOUT` | Gupshup Enterprise, `1.1`, 30000 ms | |
+| `OTP_SMS_TEMPLATE` | built-in text | Must match the DLT-registered OTP template; `{code}` is replaced |
+| `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` | empty | WhatsApp sending is skipped until both are set |
+| `WHATSAPP_TEMPLATE_LANGUAGE`, `WHATSAPP_GRAPH_API_VERSION`, `WHATSAPP_TIMEOUT` | `en`, `v23.0`, 10000 ms | |
+| `EXPO_ACCESS_TOKEN`, `EXPO_PUSH_URL`, `EXPO_PUSH_TIMEOUT` | empty, Expo endpoint, 10000 ms | Token only with Enhanced push security |
+| `PUSH_NOTIFICATIONS_ENABLED` | `true` | `false` skips push (the inbox still records it) |
+| `PAYMENT_KEY_ID`, `PAYMENT_KEY_SECRET`, `KYC_API_KEY` | empty | Reserved: payment gateway (OQ-2) and KYC (OQ-3) are mock only |
 | `CORS_ORIGINS` | empty | Comma-separated; required in production |
 | `RATE_LIMIT_DISABLED`, `OTP_RATE_LIMIT_DISABLED` | `false` | Mock mode only |
 | `AUTH_IP_LIMIT_MULTIPLIER` | `1` | Raises per-IP OTP limits for CI behind one NAT |
@@ -227,6 +249,6 @@ Deployment is not set up. A deploy job belongs in `ci.yml` after `publish-image`
 
 ## 13. Not built yet
 
-- Live payment gateway (OQ-2) and KYC provider (OQ-3); live push, SMS and WhatsApp senders. See [OPEN_QUESTIONS.md](../../kv-kit/coordination/OPEN_QUESTIONS.md).
+- Live payment gateway (OQ-2) and KYC provider (OQ-3). See [OPEN_QUESTIONS.md](../../kv-kit/coordination/OPEN_QUESTIONS.md).
 - Deploy job, infrastructure as code and a deployment runbook.
 - Prisma connection-pool metrics; production dashboards and alerts.

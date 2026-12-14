@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
-import { PAYMENT_GATEWAY, PaymentGateway, GatewayEvent } from '../../adapters/payments/payment-gateway';
+import { PAYMENT_GATEWAY, PaymentGateway, GatewayEvent } from '../../provider/payment/payment-gateway';
 import { AppConfig } from '../../common/app-config.service';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';

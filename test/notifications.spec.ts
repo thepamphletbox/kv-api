@@ -1,7 +1,7 @@
 import { TEMPLATES } from '../src/modules/notifications/templates';
 import { batchBody, createTestApp, login, makeChild, makeParent, makeVenueCoach, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
-import { MockPushSender, MockSmsSender, MockWhatsAppSender } from '../src/adapters/mock-senders';
+import { MockPushSender, MockSmsSender, MockWhatsAppSender } from '../src/provider/mock-senders';
 import { NOTIFICATIONS_QUEUE, NotificationsService } from '../src/modules/notifications/notifications.service';
 
 describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §10, BE-28)', () => {

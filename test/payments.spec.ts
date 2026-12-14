@@ -2,7 +2,7 @@ import request from 'supertest';
 import { batchBody, createTestApp, login, makeVenueCoach, TestCtx, verifyCoach } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
 import { EnrolmentsService } from '../src/modules/enrolments/enrolments.service';
-import { MockPaymentGateway } from '../src/adapters/payments/mock';
+import { MockPaymentGateway } from '../src/provider/payment/mock';
 
 describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, BR-37)', () => {
   let ctx: TestCtx;

@@ -28,6 +28,9 @@ export function assertProductionConfig() {
     problems.push('PAYMENT_WEBHOOK_SECRET must be set');
   if (env.adapterMode === 'mock') problems.push('ADAPTER_MODE must be live');
   if (!process.env.CORS_ORIGINS) problems.push('CORS_ORIGINS must list the web origins');
+  // OTP is the only login: without the SMS provider nobody can sign in
+  if (!process.env.GUPSHUP_USERNAME || !process.env.GUPSHUP_PASSWORD)
+    problems.push('GUPSHUP_USERNAME and GUPSHUP_PASSWORD must be set (OTP SMS)');
   if (problems.length) throw new Error(`Unsafe production configuration: ${problems.join('; ')}`);
 }
 

@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { PAYMENT_GATEWAY, PaymentGateway } from '../../adapters/payments/payment-gateway';
+import { PAYMENT_GATEWAY, PaymentGateway } from '../../provider/payment/payment-gateway';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { PrismaService } from '../../common/prisma.service';

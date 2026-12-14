@@ -208,7 +208,8 @@ jobs:
           [ "$cmd" = '["node","dist/main.js"]' ] || { echo "::error::Image must start the API directly, without migrations"; exit 1; }
 
       # Production mode, so assertProductionConfig() runs as it will in
-      # production. Dummy secrets; live adapters are only called on use.
+      # production. Dummy secrets; live adapters are only called on use, and
+      # Gupshup points at a closed local port so no SMS request leaves CI.
       - name: Write the container environment
         run: |
           cat > image.env <<'EOF'
@@ -219,6 +220,9 @@ jobs:
           PAYMENT_WEBHOOK_SECRET=ci-only-dummy-webhook-secret
           ADAPTER_MODE=live
           CORS_ORIGINS=http://localhost:3100
+          GUPSHUP_USERNAME=ci-dummy
+          GUPSHUP_PASSWORD=ci-dummy
+          GUPSHUP_BASE_URL=http://127.0.0.1:9
           EOF
 
       # Run twice: the second pass must find nothing new to apply

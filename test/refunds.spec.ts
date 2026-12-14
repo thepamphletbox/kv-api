@@ -9,8 +9,8 @@ import {
   verifyCoach,
 } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
-import { PAYMENT_GATEWAY } from '../src/adapters/payments/payment-gateway';
-import { MockPaymentGateway } from '../src/adapters/payments/mock';
+import { PAYMENT_GATEWAY } from '../src/provider/payment/payment-gateway';
+import { MockPaymentGateway } from '../src/provider/payment/mock';
 import { closureRefund } from '../src/domain/refund';
 import { addDays, istToUtc } from '../src/domain/time';
 import { RefundsService } from '../src/modules/payments/refunds.service';

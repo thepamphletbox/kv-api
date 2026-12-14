@@ -236,7 +236,7 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
     const u = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${s.phone}` } });
     expect(u.kyc_ref).toBeTruthy();
     const payload = JSON.stringify({ eventId: `evt-${Date.now()}-${Math.random()}`, ref: u.kyc_ref, status: 'PASSED' });
-    const { MockKycProvider } = await import('../src/adapters/kyc/mock');
+    const { MockKycProvider } = await import('../src/provider/kyc/mock');
     const sig = new MockKycProvider().sign(payload);
     expectProblem(
       await ctx

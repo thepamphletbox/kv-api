@@ -4,7 +4,7 @@ As of 2026-12-14. How kv-api implements money movement: orders, the webhook, com
 
 The rules themselves are in kv-kit: BR-35 (renewals), BR-37 (commission), BR-38 (refunds) and BR-39 (payouts) in [PRD.md §7](../../kv-kit/spec/docs/PRD.md), the payment state machine in PRD §6, the endpoints in [openapi.yaml](../../kv-kit/spec/api/openapi.yaml), and worked examples in [business-rule-test-cases.json](../../kv-kit/spec/seed/business-rule-test-cases.json). Settings come from [config.json](../../kv-kit/spec/seed/config.json).
 
-**The gateway provider is not confirmed ([OQ-2](../../kv-kit/coordination/OPEN_QUESTIONS.md): Razorpay planned).** Only `MockPaymentGateway` exists. Payment rows record `gateway: 'razorpay'` and the client gets a `rzp_test_…` key id, but no live adapter is written. Going live means writing a `PaymentGateway` implementation (`src/adapters/payments/payment-gateway.ts`) and wiring it in `AdaptersModule` for `ADAPTER_MODE=live`.
+**The gateway provider is not confirmed ([OQ-2](../../kv-kit/coordination/OPEN_QUESTIONS.md): Razorpay planned).** Only `MockPaymentGateway` exists. Payment rows record `gateway: 'razorpay'` and the client gets a `rzp_test_…` key id, but no live adapter is written. Going live means writing a `PaymentGateway` implementation (`src/provider/payment/payment-gateway.ts`) and wiring it in `ProviderModule` for `ADAPTER_MODE=live`.
 
 ## Core rules
 

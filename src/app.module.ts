@@ -1,6 +1,6 @@
 import { Global, Module } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
-import { AdaptersModule } from './adapters/adapters.module';
+import { ProviderModule } from './provider/provider.module';
 import { AppConfig } from './common/app-config.service';
 import { AuthGuard, RolesGuard } from './common/auth';
 import { RateLimitGuard } from './common/rate-limit';
@@ -51,7 +51,7 @@ class CoreModule {}
 @Module({
   imports: [
     CoreModule,
-    AdaptersModule,
+    ProviderModule,
     NotificationsModule,
     WebhooksModule,
     AuthModule,

@@ -1,7 +1,7 @@
 import { batchBody, createTestApp, login, makeAdmin, makeVenueCoach, TestCtx, verifyCoach } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
 import { newId } from '../src/common/ids';
-import { PAYMENT_GATEWAY } from '../src/adapters/payments/payment-gateway';
+import { PAYMENT_GATEWAY } from '../src/provider/payment/payment-gateway';
 import { PayoutsService } from '../src/modules/payments/payouts.service';
 
 describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlement webhook, statements', () => {

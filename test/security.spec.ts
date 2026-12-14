@@ -48,13 +48,19 @@ describe('security review (OWASP ASVS L2 items) and rate-limit audit', () => {
       delete process.env.JWT_SECRET;
       delete process.env.PAYMENT_WEBHOOK_SECRET;
       delete process.env.CORS_ORIGINS;
+      delete process.env.GUPSHUP_USERNAME;
+      delete process.env.GUPSHUP_PASSWORD;
       process.env.ADAPTER_MODE = 'mock';
-      expect(() => assertProductionConfig()).toThrow(/JWT_SECRET.*PAYMENT_WEBHOOK_SECRET.*ADAPTER_MODE.*CORS_ORIGINS/);
+      expect(() => assertProductionConfig()).toThrow(
+        /JWT_SECRET.*PAYMENT_WEBHOOK_SECRET.*ADAPTER_MODE.*CORS_ORIGINS.*GUPSHUP/,
+      );
       Object.assign(process.env, {
         JWT_SECRET: 'x'.repeat(48),
         PAYMENT_WEBHOOK_SECRET: 'whsec_real',
         ADAPTER_MODE: 'live',
         CORS_ORIGINS: 'https://app.example.in',
+        GUPSHUP_USERNAME: 'kv-sms',
+        GUPSHUP_PASSWORD: 'not-a-real-password',
       });
       expect(() => assertProductionConfig()).not.toThrow();
     } finally {

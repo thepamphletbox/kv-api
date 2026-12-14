@@ -1,7 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { z } from 'zod';
-import { STORAGE, Storage } from '../../adapters/storage/storage';
+import { STORAGE, Storage } from '../../provider/storage/storage';
 import { Clock } from '../../common/clock';
 import { decodeCursor, encodeCursor } from '../../common/pagination';
 import { PrismaService } from '../../common/prisma.service';
