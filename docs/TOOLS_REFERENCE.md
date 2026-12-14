@@ -9,7 +9,7 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | Node.js | 26.13.1 (`.nvmrc`, `engines`, Docker `node:26.13.1-alpine`, CI) | https://nodejs.org/docs/latest-v26.x/api/ |
 | TypeScript | 6.0 (`npm:@typescript/typescript6`, as in pb-api), `strict: true`, `types: [node, jest]` | https://www.typescriptlang.org/docs/ |
 | pnpm | 10.34.9 (`packageManager`; `.npmrc` as pb-api: copy imports, 7-day minimum release age; only Prisma may run install scripts) | https://pnpm.io/ |
-| ts-node, ts-node-dev | 10.9, 2.0 | https://typestrong.org/ts-node/ |
+| ts-node | 10.9 (seeds) | https://typestrong.org/ts-node/ |
 
 ## Framework
 
@@ -17,6 +17,7 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | --- | --- | --- | --- |
 | NestJS core, common, platform-express | 12.6 (ESM-only) | Modules, DI, guards, interceptors, filters | https://docs.nestjs.com/ |
 | @nestjs/config | 12.1 | Installed; config is read through `src/common/env.ts` | https://docs.nestjs.com/techniques/configuration |
+| Nest CLI (+ schematics) | 12.0 | `nest build` / `nest start` with the default `tsc` builder (`nest-cli.json`, as pb-api) | https://docs.nestjs.com/cli/overview |
 | RxJS | 7.8 | Interceptors (idempotency) | https://rxjs.dev/ |
 
 ## Validation and contract
@@ -107,10 +108,10 @@ Names follow pb-api where the job is the same.
 
 | Script | Does |
 | --- | --- |
-| `build` | Compile to `dist/` (`tsc`) |
-| `start`, `start:prod` | Run the API from `dist/` |
-| `start:dev`, `start:debug` | API with reload (`ts-node-dev`); `start:debug` adds the inspector |
-| `worker`, `worker:dev` | Run the worker from `dist/`; with reload from source |
+| `build` | `nest build`: compiles `src/` to `dist/` (`dist/main.js`, `dist/worker.js`); seeds are not compiled |
+| `start`, `start:prod` | `nest start` (build, then run); run the built API from `dist/` |
+| `start:dev`, `start:debug` | `nest start --watch`; `start:debug` adds the inspector |
+| `worker`, `worker:dev` | Run the built worker from `dist/`; `nest start --watch --entryFile worker` |
 | `lint`, `lint:fix` | ESLint check (CI); ESLint with `--fix` |
 | `typecheck` | `tsc --noEmit` over src, test and seed (CI and pre-push) |
 | `format`, `format:check` | Prettier write; Prettier check (CI and pre-push) |

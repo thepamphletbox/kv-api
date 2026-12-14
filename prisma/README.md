@@ -67,7 +67,7 @@ There is no `migration:revert`: Prisma migrations are forward-only (see Rules).
 
 - Locally: by hand, before `start:dev`.
 - Tests: `test/support/global-setup.ts` creates `khelveer_test` if missing and runs `migrate deploy`, then seeds reference data.
-- Docker: the image's start command runs `prisma migrate deploy` before the API starts.
+- Docker: never on container start. Run the image's migration command once per release, before starting the new API and worker: `docker run --rm <image> ./node_modules/.bin/prisma migrate deploy`. Locally, `docker compose up` runs the `migrate` service first.
 
 ## Troubleshooting
 

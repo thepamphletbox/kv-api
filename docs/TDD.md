@@ -6,7 +6,7 @@ As of 2026-12-14. Describes kv-api as built. Requirements live in kv-kit: rules 
 
 | Path | Holds |
 | --- | --- |
-| `src/main.ts` | HTTP API entry point (port 3200); imports `telemetry/start-api` first |
+| `src/main.ts` | HTTP API entry point (port 3200), built to `dist/main.js` by `nest build`; imports `telemetry/start-api` first |
 | `src/worker.ts` | Worker process: BullMQ consumers and scheduled jobs; imports `telemetry/start-worker` first |
 | `src/setup.ts` | Shared bootstrap: prefix, security headers, CORS, request log, production config guard |
 | `src/app.module.ts` | Module wiring and global guards, filter and interceptor |
@@ -27,8 +27,8 @@ As of 2026-12-14. Describes kv-api as built. Requirements live in kv-kit: rules 
 
 Two processes run from one image and one codebase:
 
-- **API** (`node dist/src/main.js`): NestJS 12 on Express, Node 26.13.1, TypeScript 6, global prefix `/v1`.
-- **Worker** (`node dist/src/worker.js`): a Nest application context with three BullMQ workers: `system` (ping), `scheduled` (cron jobs) and `notifications` (delayed delivery).
+- **API** (`node dist/main.js`): NestJS 12 on Express, Node 26.13.1, TypeScript 6, global prefix `/v1`.
+- **Worker** (`node dist/worker.js`): a Nest application context with three BullMQ workers: `system` (ping), `scheduled` (cron jobs) and `notifications` (delayed delivery).
 
 Both use PostgreSQL 16 (Prisma 6) and Redis. Redis holds OTPs, rate-limit counters and BullMQ queues, all under `REDIS_PREFIX` (default `kv:`). Files go to S3-compatible storage (MinIO locally) through presigned URLs. Both send traces, logs and metrics over OTLP when an endpoint is set (§10).
 
@@ -213,7 +213,17 @@ First run, on `main` at 12a0640 (2026-12-14): `ci.yml` (checks and image publish
 
 The image carries a copy of the contract at `spec/api/openapi.yaml` for CI and `/v1/docs`. Refresh it with `pnpm spec:sync` whenever `kv-kit/spec/api/openapi.yaml` changes.
 
-Deployment is not set up. The image runs as the unprivileged `node` user and runs `prisma migrate deploy` before `exec`-ing the API, so Node is PID 1 and receives `SIGTERM` for a graceful shutdown; the worker runs `node dist/src/worker.js` from the same image. A deploy job belongs in `ci.yml` after `publish-image` once the production target is chosen.
+**Image** (three stages, as pb-api): `prod-deps` installs production dependencies only and generates the Prisma client; `build` compiles; the runtime stage holds only production `node_modules`, `dist`, `prisma/` and `spec/`, with no pnpm or dev tools, and runs as the unprivileged `node` user. One image, three commands:
+
+| Use | Command |
+| --- | --- |
+| API (default) | `node dist/main.js` (Node is PID 1 and receives `SIGTERM`) |
+| Worker | `node dist/worker.js` |
+| Migrations | `./node_modules/.bin/prisma migrate deploy` |
+
+**Migrations never run on container start.** They run once per release, as their own step, before the new containers start: the `migrate` service in `docker-compose.yml` (api and worker wait for it to succeed), the image job in `pr.yml`, and the deploy step in production. The PR image job checks that the runtime image holds no dev dependencies or pnpm and that its start command is `node dist/main.js`.
+
+Deployment is not set up. A deploy job belongs in `ci.yml` after `publish-image` once the production target is chosen: run the migration command from the new image, then replace the API and worker containers.
 
 ## 13. Not built yet
 

@@ -75,7 +75,7 @@ jobs:
         run: pnpm build
 
       - name: Start kv-api in the background
-        run: nohup pnpm start > kv-api.log 2>&1 &
+        run: nohup pnpm start:prod > kv-api.log 2>&1 &
 
       - name: Wait for /v1/healthz to respond
         run: |

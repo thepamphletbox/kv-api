@@ -190,6 +190,23 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # The runtime stage must carry production dependencies only (no Jest,
+      # ESLint, TypeScript or pnpm), and start the API directly: migrations
+      # are a separate step, never part of the container start.
+      - name: Image is production-only and does not migrate on start
+        run: |
+          docker run --rm --entrypoint sh kv-api:pr -c '
+            set -e
+            for dev in jest eslint typescript ts-node; do
+              if [ -e "node_modules/$dev" ]; then echo "dev dependency in image: $dev"; exit 1; fi
+            done
+            if command -v pnpm >/dev/null; then echo "pnpm in runtime image"; exit 1; fi
+            test -x node_modules/.bin/prisma || { echo "prisma CLI missing (needed for migrations)"; exit 1; }
+            echo "production dependencies only"'
+          cmd=$(docker inspect -f '{{json .Config.Cmd}}' kv-api:pr)
+          echo "CMD: $cmd"
+          [ "$cmd" = '["node","dist/main.js"]' ] || { echo "::error::Image must start the API directly, without migrations"; exit 1; }
+
       # Production mode, so assertProductionConfig() runs as it will in
       # production. Dummy secrets; live adapters are only called on use.
       - name: Write the container environment
@@ -263,7 +280,7 @@ jobs:
 
       - name: Worker starts
         run: |
-          docker run -d --name worker --network host --env-file image.env kv-api:pr node dist/src/worker.js
+          docker run -d --name worker --network host --env-file image.env kv-api:pr node dist/worker.js
           for _ in $(seq 1 30); do
             docker logs worker 2>&1 | grep -q 'kv-worker started' && { docker logs worker; exit 0; }
             [ "$(docker inspect -f '{{.State.Running}}' worker)" = true ] || break
