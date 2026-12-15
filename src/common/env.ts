@@ -25,7 +25,8 @@ export const env = {
     return process.env.JWT_SECRET ?? 'dev-only-insecure-secret-change-me-0123456789';
   },
   get adapterMode(): 'mock' | 'live' {
-    return process.env.ADAPTER_MODE === 'live' ? 'live' : 'mock';
+    // Live providers unless explicitly mocked (tests force mock: test/support/env.ts)
+    return process.env.ADAPTER_MODE === 'mock' ? 'mock' : 'live';
   },
   get s3() {
     return {

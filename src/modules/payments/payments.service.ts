@@ -1,7 +1,15 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
-import { PAYMENT_GATEWAY, PaymentGateway, GatewayEvent } from '../../provider/payment/payment-gateway';
+import {
+  GatewayCustomer,
+  GatewayEvent,
+  GatewayOrder,
+  PAYMENT_GATEWAY,
+  PaymentGateway,
+  WebhookHeaders,
+} from '../../provider/payment/payment-gateway';
+import { MockPaymentGateway } from '../../provider/payment/mock';
 import { AppConfig } from '../../common/app-config.service';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
@@ -75,6 +83,10 @@ export class PaymentsService {
       purpose = e.status === 'RENEWAL_DUE' ? 'RENEWAL' : 'ENROLMENT';
       coachId = e.batches.coach_id;
       if (b.enableAutopay) {
+        if (!this.gateway.supportsMandates)
+          throw new AppError('VALIDATION_FAILED', 'UPI AutoPay is not available yet', 422, [
+            { field: 'enableAutopay', message: 'not available yet' },
+          ]);
         if (e.plan !== 'MONTHLY')
           throw new AppError('VALIDATION_FAILED', 'UPI AutoPay is available on monthly plans only', 422, [
             { field: 'enableAutopay', message: 'monthly plans only' },
@@ -107,13 +119,13 @@ export class PaymentsService {
     if (open) {
       if (open.autopay_requested !== !!autopayMax)
         await this.prisma.payments.update({ where: { id: open.id }, data: { autopay_requested: !!autopayMax } });
-      return this.orderDto(open.id, user, autopayMax);
+      return this.orderDto(open.id, user, autopayMax, undefined);
     }
     if (purpose !== 'RENEWAL' && (await this.prisma.payments.count({ where: { ...target, status: 'CAPTURED' } })))
       throw new AppError('CONFLICT', 'Already paid', 409);
 
     const id = newId();
-    const order = await this.gateway.createOrder(amount, id);
+    const order = await this.gateway.createOrder(amount, id, await this.customer(user.id));
     await this.prisma.payments.create({
       data: {
         id,
@@ -123,7 +135,7 @@ export class PaymentsService {
         coach_id: coachId,
         amount_paise: amount,
         status: 'CREATED',
-        gateway: 'razorpay',
+        gateway: this.gateway.name,
         gateway_order_id: order.orderId,
         idempotency_key: `${user.id}:${idemKey}`,
         autopay_requested: !!autopayMax,
@@ -131,10 +143,26 @@ export class PaymentsService {
         updated_at: now,
       },
     });
-    return this.orderDto(id, user, autopayMax, order.keyId);
+    return this.orderDto(id, user, autopayMax, order);
   }
 
-  private async orderDto(id: string, user: AuthUser, autopayMax: number | null, keyId?: string) {
+  /** Who pays, for the gateway's checkout (Cashfree needs id and phone). */
+  private async customer(userId: string): Promise<GatewayCustomer> {
+    const u = await this.prisma.users.findUniqueOrThrow({
+      where: { id: userId },
+      include: { players: { where: { is_self: true }, take: 1 } },
+    });
+    const self = u.players[0];
+    return {
+      id: u.id,
+      phoneE164: u.phone_e164,
+      email: u.email,
+      name: self ? `${self.first_name} ${self.last_name}` : null,
+    };
+  }
+
+  /** `order` is the gateway's answer when we just created it; a resumed order asks the gateway again (same receipt). */
+  private async orderDto(id: string, user: AuthUser, autopayMax: number | null, order: GatewayOrder | undefined) {
     const p = await this.prisma.payments.findUniqueOrThrow({ where: { id } });
     const u = await this.prisma.users.findUniqueOrThrow({
       where: { id: user.id },
@@ -145,7 +173,10 @@ export class PaymentsService {
       paymentId: p.id,
       gateway: p.gateway,
       gatewayOrderId: p.gateway_order_id,
-      gatewayKeyId: keyId ?? (await this.gateway.createOrder(p.amount_paise, p.id)).keyId,
+      ...(await (async () => {
+        const o = order ?? (await this.gateway.createOrder(p.amount_paise, p.id, await this.customer(user.id)));
+        return { gatewayKeyId: o.keyId ?? null, gatewaySessionId: o.sessionId ?? null };
+      })()),
       amountPaise: p.amount_paise,
       currency: 'INR',
       mandate: autopayMax ? { maxAmountPaise: autopayMax, frequency: 'MONTHLY' } : null,
@@ -154,8 +185,9 @@ export class PaymentsService {
   }
 
   // ---------- webhook (the only source of payment truth) ----------
-  async handleWebhook(raw: Buffer, signature: string | undefined) {
-    const ev = this.gateway.verifyWebhook(raw, signature);
+  async handleWebhook(raw: Buffer, headers: WebhookHeaders) {
+    const ev = this.gateway.verifyWebhook(raw, headers);
+    if (!ev) return { received: true }; // an event type we don't act on (refund, dispute, settlement)
     const first = await this.redis.client.set(`wh:pay:${ev.eventId}`, '1', 'EX', 7 * 86400, 'NX');
     if (first !== 'OK') return { received: true, duplicate: true };
     try {
@@ -311,7 +343,8 @@ export class PaymentsService {
         },
       }),
     );
-    return this.handleWebhook(body, this.gateway.signWebhook(body));
+    if (!(this.gateway instanceof MockPaymentGateway)) throw new AppError('NOT_FOUND', 'Not found', 404);
+    return this.handleWebhook(body, { 'x-signature': this.gateway.signWebhook(body) });
   }
 
   // ---------- invoices ----------

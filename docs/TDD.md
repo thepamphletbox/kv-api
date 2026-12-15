@@ -133,14 +133,19 @@ See `docs/payments.md`. In short: orders through `PAYMENT_GATEWAY`, the signed w
 
 `src/provider/provider.module.ts` picks the implementation by `ADAPTER_MODE`. Live adapters use Node's `fetch` with a timeout.
 
-| Port | Mock (default) | Live | On failure |
+| Port | Mock (tests, seeds, local dev) | Live (default) | On failure |
 | --- | --- | --- | --- |
 | `OTP_SENDER` | Code `123456`, kept in memory | Gupshup SMS with the DLT OTP template | `503` to the caller |
 | `SMS_SENDER` | Outbox in memory | Gupshup SMS | Logged; never thrown |
 | `WHATSAPP_SENDER` | Outbox in memory | Meta Cloud API template message (`templateName`, text as `{{1}}`), opted-in users only | Logged; skipped until configured |
 | `PUSH_SENDER` | Outbox in memory | Expo push, batches of 100, deep link in `data` | Logged with counts (incl. `DeviceNotRegistered`); never thrown |
 | `STORAGE` | Local presigner | S3 | |
-| `PAYMENT_GATEWAY`, `KYC_PROVIDER` | Mock | Mock (OQ-2, OQ-3 open) | |
+| `PAYMENT_GATEWAY` | HMAC-signed mock with `/_dev` routes | Cashfree: orders (checkout session), payment webhook, refunds, bank (BAV Sync V2) and UPI penny-drop, beneficiaries, payouts and payout webhook (`src/provider/payment/cashfree/`) | 503 to the caller; an ambiguous payout stays in flight until its webhook |
+| `KYC_PROVIDER` | Mock | Mock (OQ-3 open) | |
+
+`ADAPTER_MODE` defaults to `live`. Tests force `mock` (`test/support/env.ts`), seeds default to `mock`, and local dev without provider keys sets `ADAPTER_MODE=mock`.
+
+UPI AutoPay is mock-only: with Cashfree, `enableAutopay` returns 422 until the in-app mandate authorisation (Cashfree Subscriptions, `subscription_session_id`) exists in kv-app and kv-api.
 
 Not done yet: removing device tokens Expo reports as `DeviceNotRegistered`, Gupshup delivery reports, and WhatsApp template approval (each `templateName` must exist in WhatsApp Manager).
 
@@ -185,9 +190,16 @@ The API reports as `kv-api` and the worker as `kv-worker`; `service.version` is 
 | `REDIS_URL` | `redis://localhost:6379` | |
 | `REDIS_PREFIX` | `kv:` | Tests use `kvtest:` |
 | `JWT_SECRET` | dev value | Production: 32+ chars, not the dev value |
-| `ADAPTER_MODE` | `mock` | Production must be `live` |
+| `ADAPTER_MODE` | `live` | `mock` for tests (forced), seeds (default) and local dev without provider keys; production refuses `mock` |
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` | MinIO dev values | |
-| `PAYMENT_WEBHOOK_SECRET` | `mock-payment-secret` | Production must set it |
+| `PAYMENT_WEBHOOK_SECRET` | `mock-payment-secret` | Mock gateway only |
+| `CASHFREE_ENV` | `sandbox` | `production` (or `live`) switches every Cashfree base URL |
+| `CASHFREE_APP_ID`, `CASHFREE_SECRET_KEY` | empty | Payments (orders, refunds, webhook); required in production |
+| `CASHFREE_PAYOUT_CLIENT_ID`, `CASHFREE_PAYOUT_CLIENT_SECRET` | empty | Payouts and beneficiaries; required in production |
+| `CASHFREE_VERIFICATION_CLIENT_ID`, `CASHFREE_VERIFICATION_CLIENT_SECRET` | empty | Bank and UPI penny-drop; required in production |
+| `CASHFREE_WEBHOOK_SECRET`, `CASHFREE_PAYOUT_WEBHOOK_SECRET` | the matching secret key | Webhook signature secrets |
+| `CASHFREE_API_VERSION`, `CASHFREE_PAYOUT_API_VERSION`, `CASHFREE_TIMEOUT` | `2026-01-01`, `2024-01-01`, 30000 ms | |
+| `CASHFREE_RETURN_URL`, `CASHFREE_NOTIFY_URL` | empty | Checkout return URL (`{order_id}` allowed); webhook URL override |
 | `GUPSHUP_USERNAME`, `GUPSHUP_PASSWORD` | empty | OTP and SMS in live mode; required in production |
 | `GUPSHUP_BASE_URL`, `GUPSHUP_API_VERSION`, `GUPSHUP_TIMEOUT` | Gupshup Enterprise, `1.1`, 30000 ms | |
 | `OTP_SMS_TEMPLATE` | built-in text | Must match the DLT-registered OTP template; `{code}` is replaced |
@@ -195,7 +207,7 @@ The API reports as `kv-api` and the worker as `kv-worker`; `service.version` is 
 | `WHATSAPP_TEMPLATE_LANGUAGE`, `WHATSAPP_GRAPH_API_VERSION`, `WHATSAPP_TIMEOUT` | `en`, `v23.0`, 10000 ms | |
 | `EXPO_ACCESS_TOKEN`, `EXPO_PUSH_URL`, `EXPO_PUSH_TIMEOUT` | empty, Expo endpoint, 10000 ms | Token only with Enhanced push security |
 | `PUSH_NOTIFICATIONS_ENABLED` | `true` | `false` skips push (the inbox still records it) |
-| `PAYMENT_KEY_ID`, `PAYMENT_KEY_SECRET`, `KYC_API_KEY` | empty | Reserved: payment gateway (OQ-2) and KYC (OQ-3) are mock only |
+| `KYC_API_KEY` | empty | Reserved: KYC (OQ-3) is mock only |
 | `CORS_ORIGINS` | empty | Comma-separated; required in production |
 | `RATE_LIMIT_DISABLED`, `OTP_RATE_LIMIT_DISABLED` | `false` | Mock mode only |
 | `AUTH_IP_LIMIT_MULTIPLIER` | `1` | Raises per-IP OTP limits for CI behind one NAT |

@@ -2,6 +2,9 @@ import 'reflect-metadata';
 import { PrismaClient } from '@prisma/client';
 import { ADMIN_PHONE, seedAdmin } from './lib/admin';
 
+// Demo data never talks to real providers (SMS, WhatsApp, push, payments) unless asked to
+process.env.ADAPTER_MODE ??= 'mock';
+
 async function main() {
   const prisma = new PrismaClient();
   try {

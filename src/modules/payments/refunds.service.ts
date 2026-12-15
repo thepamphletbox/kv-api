@@ -167,7 +167,12 @@ export class RefundsService implements OnModuleInit {
     const r = await this.prisma.refunds.findUniqueOrThrow({ where: { id: refundId }, include: { payments: true } });
     const amount = r.approved_paise ?? r.computed_paise;
     try {
-      const g = await this.gateway.refund(r.payments.gateway_payment_id ?? r.payments.id, amount, r.id);
+      const g = await this.gateway.refund({
+        orderId: r.payments.gateway_order_id ?? r.payments.id,
+        gatewayPaymentId: r.payments.gateway_payment_id ?? r.payments.id,
+        amountPaise: amount,
+        refundId: r.id,
+      });
       await this.prisma.refunds.update({ where: { id: r.id }, data: { gateway_refund_id: g.refundId } });
     } catch {
       await this.prisma.refunds.update({

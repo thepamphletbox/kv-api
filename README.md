@@ -1,7 +1,8 @@
 # kv-api: KhelVeer Phase 1 backend
 
 NestJS 12 + TypeScript 6 (strict) on Node 26.13.1, PostgreSQL 16 (Prisma 6), Redis (BullMQ, rate limits, OTP), S3-compatible storage,
-OpenTelemetry (traces, logs, metrics over OTLP). External services are mock adapters when `ADAPTER_MODE=mock` (default): OTP is always `123456`.
+OpenTelemetry (traces, logs, metrics over OTLP). External services are live by default (Gupshup, Meta WhatsApp, Expo, S3, Cashfree); set `ADAPTER_MODE=mock` for local work
+without provider keys (OTP is always `123456`, payments complete through `/v1/_dev/payments/{id}/succeed`). Tests always use the mocks.
 Requirements live in [kv-kit](../kv-kit/spec/README.md), beside this repo.
 
 ## Run locally

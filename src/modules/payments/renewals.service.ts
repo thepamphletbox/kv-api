@@ -124,7 +124,7 @@ export class RenewalsService {
         coach_id: e.batches.coach_id,
         amount_paise: amount,
         status: 'CREATED',
-        gateway: 'razorpay',
+        gateway: this.gateway.name,
         gateway_order_id: r.orderId,
         idempotency_key: `autopay:${enrolmentId}:${cycleEnd}`,
         created_at: now,

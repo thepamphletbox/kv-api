@@ -77,7 +77,7 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
     const o = await order(a, { enrolmentId: e.id }, k).expect(201);
     expectContract(o, '/payments/orders', 'post');
     expect(o.body).toMatchObject({
-      gateway: 'razorpay',
+      gateway: 'mock',
       amountPaise: 250000,
       currency: 'INR',
       mandate: null,

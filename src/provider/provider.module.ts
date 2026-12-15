@@ -5,6 +5,7 @@ import { MockOtpSender } from './otp/mock';
 import { OTP_SENDER } from './otp/otp.sender';
 import { KYC_PROVIDER } from './kyc/kyc.provider';
 import { MockKycProvider } from './kyc/mock';
+import { CashfreeGateway } from './payment/cashfree/cashfree.gateway';
 import { MockPaymentGateway } from './payment/mock';
 import { PAYMENT_GATEWAY } from './payment/payment-gateway';
 import { MockPushSender, MockSmsSender, MockWhatsAppSender } from './mock-senders';
@@ -22,10 +23,10 @@ const live = () => env.adapterMode === 'live';
 
 /**
  * Provider Module: every third-party integration, as pb-api's src/provider.
- * Selection by ADAPTER_MODE: mock (default) uses deterministic mocks; `live` uses real providers.
- * Live (ported from pb-api): OTP and SMS via Gupshup, WhatsApp via the Meta Cloud API, push via
- * Expo, storage via S3. The payment gateway (OQ-2) and KYC provider (OQ-3) are not chosen yet,
- * so they stay on mocks in both modes.
+ * Selection by ADAPTER_MODE: `live` (default) uses real providers; `mock` uses deterministic mocks,
+ * which the tests force (test/support/env.ts) and local dev may choose.
+ * Live: OTP and SMS via Gupshup, WhatsApp via the Meta Cloud API, push via Expo, storage via S3
+ * (ported from pb-api), payments via Cashfree. KYC (OQ-3) has no live provider yet: mock in both modes.
  */
 @Global()
 @Module({
@@ -55,7 +56,12 @@ const live = () => env.adapterMode === 'live';
       inject: [MockPushSender],
     },
     { provide: KYC_PROVIDER, useClass: MockKycProvider },
-    { provide: PAYMENT_GATEWAY, useClass: MockPaymentGateway },
+    MockPaymentGateway,
+    {
+      provide: PAYMENT_GATEWAY,
+      useFactory: (m: MockPaymentGateway) => (live() ? new CashfreeGateway() : m),
+      inject: [MockPaymentGateway],
+    },
     { provide: STORAGE, useFactory: () => (live() ? new S3Storage() : new MockStorage()) },
   ],
   exports: [

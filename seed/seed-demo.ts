@@ -4,6 +4,9 @@ import { DEMO_LOGINS, seedDemo } from './lib/demo';
 import { Clock } from '../src/common/clock';
 import { LeaderboardsService } from '../src/modules/scores/leaderboards.service';
 
+// Demo data never talks to real providers (SMS, WhatsApp, push, payments) unless asked to
+process.env.ADAPTER_MODE ??= 'mock';
+
 async function main() {
   const prisma = new PrismaClient();
   try {

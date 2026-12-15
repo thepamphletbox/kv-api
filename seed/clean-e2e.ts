@@ -5,6 +5,9 @@ import { PrismaService } from '../src/common/prisma.service';
 import { ensureAwaitingConfirm } from './lib/phase2';
 import { SettleService } from '../src/modules/matches/settle.service';
 
+// Demo data never talks to real providers (SMS, WhatsApp, push, payments) unless asked to
+process.env.ADAPTER_MODE ??= 'mock';
+
 /**
  * Removes end-to-end journey data from the dev DB: matches, sessions, tournaments (with their team entries), saved teams and follows that belong to the journey
  * test users, i.e. accounts with a 97xxxxxxxx phone (the FE fresh() users). Nothing else is touched: demo logins, seed data and

@@ -1,22 +1,36 @@
-/** Small fetch wrapper for the live provider adapters: timeout, status check, body as text. */
+/** Small fetch wrapper for the live providers: timeout, status, body as text and (when JSON) parsed. */
 export interface HttpResult {
   status: number;
   text: string;
+  /** Parsed JSON body, or undefined when the body is not JSON */
+  json?: any;
 }
 
-export async function post(
+export async function request(
+  method: 'GET' | 'POST',
   url: string,
   body: unknown,
   headers: Record<string, string>,
   timeoutMs: number,
 ): Promise<HttpResult> {
   const res = await fetch(url, {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...headers },
-    body: JSON.stringify(body),
+    body: body === undefined ? undefined : JSON.stringify(body),
     signal: AbortSignal.timeout(timeoutMs),
   });
-  return { status: res.status, text: await res.text() };
+  const text = await res.text();
+  let json: any;
+  try {
+    json = text ? JSON.parse(text) : undefined;
+  } catch {
+    json = undefined;
+  }
+  return { status: res.status, text, json };
+}
+
+export function post(url: string, body: unknown, headers: Record<string, string>, timeoutMs: number) {
+  return request('POST', url, body, headers, timeoutMs);
 }
 
 /** Digits only, no "+": what Gupshup and the WhatsApp Cloud API expect. */

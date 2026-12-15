@@ -1,6 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
-import { PAYMENT_GATEWAY, PaymentGateway } from '../../provider/payment/payment-gateway';
+import { PAYMENT_GATEWAY, PaymentGateway, WebhookHeaders } from '../../provider/payment/payment-gateway';
+import { MockPaymentGateway } from '../../provider/payment/mock';
+import { contextLogger } from '../../common/logger';
 import { AppConfig } from '../../common/app-config.service';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
@@ -243,30 +245,15 @@ export class PayoutsService {
   }
 
   // ---------- settlement webhook ----------
-  async handleWebhook(raw: Buffer, signature: string | undefined) {
-    const { timingSafeEqual } = await import('crypto');
-    const good = Buffer.from(this.gateway.signWebhook(raw), 'hex');
-    const given = Buffer.from(signature ?? '', 'hex');
-    if (given.length !== good.length || !timingSafeEqual(given, good))
-      throw new AppError('UNAUTHORIZED', 'Invalid webhook signature', 401);
-    let b: any;
-    try {
-      b = JSON.parse(raw.toString('utf8'));
-    } catch {
-      throw new AppError('VALIDATION_FAILED', 'Malformed JSON', 400);
-    }
-    if (
-      typeof b?.id !== 'string' ||
-      !['payout.processed', 'payout.failed'].includes(b?.event) ||
-      typeof b?.payload?.payoutId !== 'string'
-    )
-      throw new AppError('VALIDATION_FAILED', 'Unsupported event', 400);
-    if ((await this.redis.client.set(`wh:payout:${b.id}`, '1', 'EX', 7 * 86400, 'NX')) !== 'OK')
+  async handleWebhook(raw: Buffer, headers: WebhookHeaders) {
+    const ev = this.gateway.verifyPayoutWebhook(raw, headers);
+    if (!ev) return { ok: true }; // an event type we don't act on
+    if ((await this.redis.client.set(`wh:payout:${ev.eventId}`, '1', 'EX', 7 * 86400, 'NX')) !== 'OK')
       return { ok: true, duplicate: true };
     try {
-      await this.settle(b.payload.payoutId, b.event === 'payout.processed', b.payload.reason);
+      await this.settle(ev.payoutId, ev.ok, ev.reason);
     } catch (e) {
-      await this.redis.client.del(`wh:payout:${b.id}`);
+      await this.redis.client.del(`wh:payout:${ev.eventId}`);
       throw e;
     }
     return { ok: true };
@@ -274,7 +261,12 @@ export class PayoutsService {
 
   private async settle(gatewayPayoutId: string, ok: boolean, reason?: string) {
     const p = await this.prisma.payouts.findFirst({ where: { gateway_payout_id: gatewayPayoutId } });
-    if (!p || p.status === 'PAID') return;
+    if (!p) return;
+    if (p.status === 'PAID') {
+      // A transfer reversed after it was paid needs a person: the money came back to our account
+      if (!ok) contextLogger('Payouts').error('payout reversed after it was paid', { payoutId: p.id, reason });
+      return;
+    }
     const now = this.clock.now();
     await this.prisma.payouts.update({
       where: { id: p.id },
@@ -323,7 +315,8 @@ export class PayoutsService {
         payload: { payoutId: p.gateway_payout_id, reason: ok ? undefined : 'Beneficiary bank declined (mock)' },
       }),
     );
-    return this.handleWebhook(body, this.gateway.signWebhook(body));
+    if (!(this.gateway instanceof MockPaymentGateway)) throw new AppError('NOT_FOUND', 'Not found', 404);
+    return this.handleWebhook(body, { 'x-signature': this.gateway.signWebhook(body) });
   }
 
   // ---------- statement PDF ----------

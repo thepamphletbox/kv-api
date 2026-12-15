@@ -274,7 +274,7 @@ export class CoachService {
   async putPayoutAccount(user: AuthUser, body: unknown) {
     const target = parse(payoutSchema, body);
     const coach = await this.coachOf(user.id);
-    const acct = await this.gateway.createFundAccount(coach.id, target);
+    const acct = await this.gateway.createFundAccount(coach.id, target, coach.display_name);
     await this.prisma.coaches.update({
       where: { id: coach.id },
       data: {

@@ -3,6 +3,9 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from '../src/app.module';
 import { PHASE2_LOGINS, ensureAwaitingConfirm, seedPersonaDemo, seedPhase2, seedSessionDemo } from './lib/phase2';
 
+// Demo data never talks to real providers (SMS, WhatsApp, push, payments) unless asked to
+process.env.ADAPTER_MODE ??= 'mock';
+
 /** Phase 2 demo data. Run `seed:demo` first. Idempotent: skips when already seeded. */
 async function main() {
   const app = await NestFactory.createApplicationContext(AppModule, { logger: ['error'] });

@@ -208,8 +208,9 @@ jobs:
           [ "$cmd" = '["node","dist/main.js"]' ] || { echo "::error::Image must start the API directly, without migrations"; exit 1; }
 
       # Production mode, so assertProductionConfig() runs as it will in
-      # production. Dummy secrets; live adapters are only called on use, and
+      # production. Dummy secrets; live providers are only called on use, and
       # Gupshup points at a closed local port so no SMS request leaves CI.
+      # Cashfree stays in sandbox with dummy keys; the checks below never pay.
       - name: Write the container environment
         run: |
           cat > image.env <<'EOF'
@@ -217,12 +218,18 @@ jobs:
           DATABASE_URL=postgresql://kv:ci@localhost:5432/khelveer_image
           REDIS_URL=redis://localhost:6379
           JWT_SECRET=ci-only-dummy-secret-never-used-for-real-tokens-0123456789
-          PAYMENT_WEBHOOK_SECRET=ci-only-dummy-webhook-secret
           ADAPTER_MODE=live
           CORS_ORIGINS=http://localhost:3100
           GUPSHUP_USERNAME=ci-dummy
           GUPSHUP_PASSWORD=ci-dummy
           GUPSHUP_BASE_URL=http://127.0.0.1:9
+          CASHFREE_ENV=sandbox
+          CASHFREE_APP_ID=ci-dummy
+          CASHFREE_SECRET_KEY=ci-dummy
+          CASHFREE_PAYOUT_CLIENT_ID=ci-dummy
+          CASHFREE_PAYOUT_CLIENT_SECRET=ci-dummy
+          CASHFREE_VERIFICATION_CLIENT_ID=ci-dummy
+          CASHFREE_VERIFICATION_CLIENT_SECRET=ci-dummy
           EOF
 
       # Run twice: the second pass must find nothing new to apply

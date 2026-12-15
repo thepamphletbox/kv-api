@@ -3,6 +3,9 @@ import { NestFactory } from '@nestjs/core';
 import { AppModule } from '../src/app.module';
 import { seedVolleyball } from './lib/volleyball';
 
+// Demo data never talks to real providers (SMS, WhatsApp, push, payments) unless asked to
+process.env.ADAPTER_MODE ??= 'mock';
+
 /** Volleyball demo data (D-187). Run `seed:demo` (and `seed:phase2` for the scorer) first. Idempotent: skips when already seeded. */
 async function main() {
   const app = await NestFactory.createApplicationContext(AppModule, { logger: ['error'] });

@@ -35,9 +35,9 @@ export class PayoutsController {
   @Public()
   @Post('webhooks/payouts')
   @HttpCode(200)
-  webhook(@Req() req: any, @Headers('x-signature') sig?: string) {
+  webhook(@Req() req: any) {
     if (!req.rawBody) throw new AppError('VALIDATION_FAILED', 'Missing body', 400);
-    return this.payouts.handleWebhook(req.rawBody, sig);
+    return this.payouts.handleWebhook(req.rawBody, req.headers);
   }
 
   /** Signed, short-lived statement link (see statement-link.ts). */

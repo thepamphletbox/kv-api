@@ -1,5 +1,6 @@
 import { INestApplication } from '@nestjs/common';
 import { env } from './common/env';
+import { CASHFREE_REQUIRED_ENV } from './provider/payment/cashfree/cashfree.config';
 import { requestLogger } from './common/request-id';
 
 /** Baseline response headers for a JSON API (OWASP secure-headers set). The Swagger UI path keeps a relaxed CSP. */
@@ -24,8 +25,8 @@ export function assertProductionConfig() {
   const problems: string[] = [];
   if (env.jwtSecret.length < 32 || env.jwtSecret.includes('dev-only'))
     problems.push('JWT_SECRET must be a long random secret');
-  if ((process.env.PAYMENT_WEBHOOK_SECRET ?? 'mock-payment-secret') === 'mock-payment-secret')
-    problems.push('PAYMENT_WEBHOOK_SECRET must be set');
+  const cashfreeMissing = CASHFREE_REQUIRED_ENV.filter((k) => !process.env[k]);
+  if (cashfreeMissing.length) problems.push(`Cashfree settings missing: ${cashfreeMissing.join(', ')}`);
   if (env.adapterMode === 'mock') problems.push('ADAPTER_MODE must be live');
   if (!process.env.CORS_ORIGINS) problems.push('CORS_ORIGINS must list the web origins');
   // OTP is the only login: without the SMS provider nobody can sign in

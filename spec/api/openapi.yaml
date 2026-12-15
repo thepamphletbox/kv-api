@@ -2320,9 +2320,10 @@ components:
       type: object
       properties:
         paymentId: {type: string, format: uuid}
-        gateway: {type: string, example: razorpay}
+        gateway: {type: string, example: cashfree}
         gatewayOrderId: {type: string}
-        gatewayKeyId: {type: string}
+        gatewayKeyId: {type: [string, 'null'], description: 'Public key for a key-based checkout; null with Cashfree'}
+        gatewaySessionId: {type: [string, 'null'], description: 'Cashfree payment_session_id: open Cashfree checkout with it (CC-44)'}
         amountPaise: {$ref: '#/components/schemas/Money'}
         currency: {type: string, const: INR}
         mandate: {type: [object, 'null'], properties: {maxAmountPaise: {type: integer}, frequency: {type: string, const: MONTHLY}}}

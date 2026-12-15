@@ -10,6 +10,7 @@ import {
 } from './support/app';
 import { expectProblem } from './support/contract';
 import { assertProductionConfig } from '../src/setup';
+import { CASHFREE_REQUIRED_ENV } from '../src/provider/payment/cashfree/cashfree.config';
 
 describe('security review (OWASP ASVS L2 items) and rate-limit audit', () => {
   let ctx: TestCtx;
@@ -46,17 +47,17 @@ describe('security review (OWASP ASVS L2 items) and rate-limit audit', () => {
     try {
       process.env.NODE_ENV = 'production';
       delete process.env.JWT_SECRET;
-      delete process.env.PAYMENT_WEBHOOK_SECRET;
+      for (const k of CASHFREE_REQUIRED_ENV) delete process.env[k];
       delete process.env.CORS_ORIGINS;
       delete process.env.GUPSHUP_USERNAME;
       delete process.env.GUPSHUP_PASSWORD;
       process.env.ADAPTER_MODE = 'mock';
       expect(() => assertProductionConfig()).toThrow(
-        /JWT_SECRET.*PAYMENT_WEBHOOK_SECRET.*ADAPTER_MODE.*CORS_ORIGINS.*GUPSHUP/,
+        /JWT_SECRET.*Cashfree settings missing: CASHFREE_APP_ID.*ADAPTER_MODE.*CORS_ORIGINS.*GUPSHUP/,
       );
       Object.assign(process.env, {
         JWT_SECRET: 'x'.repeat(48),
-        PAYMENT_WEBHOOK_SECRET: 'whsec_real',
+        ...Object.fromEntries(CASHFREE_REQUIRED_ENV.map((k) => [k, 'cf-not-real'])),
         ADAPTER_MODE: 'live',
         CORS_ORIGINS: 'https://app.example.in',
         GUPSHUP_USERNAME: 'kv-sms',
