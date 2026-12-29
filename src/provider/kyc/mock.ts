@@ -13,7 +13,7 @@ export class MockKycProvider implements KycProvider {
     const ref = `mockkyc_${userId.slice(0, 8)}_${randomBytes(6).toString('hex')}`;
     return {
       ref,
-      redirectUrl: `https://kyc.mock.khelveer.local/start/${ref}`,
+      redirectUrl: `https://kyc.mock.whistleup.local/start/${ref}`,
       sdkToken: `mocktoken_${randomBytes(8).toString('hex')}`,
     };
   }

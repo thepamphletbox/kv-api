@@ -9,7 +9,7 @@
  * Configured by the standard OpenTelemetry environment variables:
  * - OTEL_EXPORTER_OTLP_ENDPOINT   e.g. http://lgtm:4318 or the Grafana Cloud OTLP gateway
  * - OTEL_EXPORTER_OTLP_HEADERS    e.g. Authorization=Basic <base64(instanceId:token)>
- * - OTEL_SERVICE_NAME             default kv-api / kv-worker
+ * - OTEL_SERVICE_NAME             default kv-api / whistleup-worker
  * - OTEL_RESOURCE_ATTRIBUTES      extra resource attributes
  * - OTEL_TRACES_SAMPLER(_ARG)     e.g. parentbased_traceidratio / 0.2
  * - OTEL_TRACES_EXPORTER, OTEL_LOGS_EXPORTER, OTEL_METRICS_EXPORTER

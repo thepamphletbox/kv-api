@@ -136,7 +136,7 @@ export class VolleyballService {
     private readonly view: MatchViewService,
     private readonly notifications: NotificationsService,
     private readonly teams: TeamsService,
-  ) { }
+  ) {}
 
   private isMinor(p: { dob: Date }) {
     return ageOn(dateStr(p.dob), this.clock.now()) < 18;

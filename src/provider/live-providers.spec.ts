@@ -24,7 +24,7 @@ afterEach(() => {
 
 describe('Gupshup (SMS and OTP)', () => {
   beforeEach(() => {
-    process.env.GUPSHUP_USERNAME = 'kv';
+    process.env.GUPSHUP_USERNAME = 'whistleup';
     process.env.GUPSHUP_PASSWORD = 'pw';
     process.env.GUPSHUP_BASE_URL = 'https://gupshup.test/GatewayAPI';
   });
@@ -33,7 +33,12 @@ describe('Gupshup (SMS and OTP)', () => {
     const { calls } = mockFetch([{ status: 200, body: 'success | 919876543210 | 4711' }]);
     expect(await new GupshupClient().send('+919876543210', 'hello')).toBe('4711');
     expect(calls[0].url).toBe('https://gupshup.test/GatewayAPI/rest');
-    expect(calls[0].body).toMatchObject({ method: 'SendMessage', send_to: 919876543210, userid: 'kv', msg: 'hello' });
+    expect(calls[0].body).toMatchObject({
+      method: 'SendMessage',
+      send_to: 919876543210,
+      userid: 'whistleup',
+      msg: 'hello',
+    });
   });
 
   it('OTP uses the DLT template and fails with 503 when Gupshup refuses', async () => {
@@ -51,7 +56,7 @@ describe('Gupshup (SMS and OTP)', () => {
   it('transactional SMS never throws into the caller', async () => {
     mockFetch([{ status: 500, body: 'oops' }]);
     await expect(
-      new GupshupSmsSender().send({ phoneE164: '+919876543210', templateId: 'KV_GENERIC', text: 'x' }),
+      new GupshupSmsSender().send({ phoneE164: '+919876543210', templateId: 'WHISTLEUP_GENERIC', text: 'x' }),
     ).resolves.toBeUndefined();
     delete process.env.GUPSHUP_PASSWORD;
     expect(GupshupClient.configured()).toBe(false);
@@ -62,7 +67,7 @@ describe('Meta WhatsApp', () => {
   it('skips sending when not configured', async () => {
     delete process.env.WHATSAPP_ACCESS_TOKEN;
     const { spy } = mockFetch([]);
-    await new MetaWhatsAppSender().send({ phoneE164: '+919876543210', templateName: 'kv_generic', text: 'Hi' });
+    await new MetaWhatsAppSender().send({ phoneE164: '+919876543210', templateName: 'whistleup_generic', text: 'Hi' });
     expect(spy).not.toHaveBeenCalled();
   });
 
@@ -74,14 +79,14 @@ describe('Meta WhatsApp', () => {
       { status: 400, body: '{"error":{"code":132001,"message":"Template name does not exist"}}' },
     ]);
     const wa = new MetaWhatsAppSender();
-    await wa.send({ phoneE164: '+919876543210', templateName: 'kv_generic', text: 'Session\nat  6 pm' });
+    await wa.send({ phoneE164: '+919876543210', templateName: 'whistleup_generic', text: 'Session\nat  6 pm' });
     expect(calls[0].url).toBe('https://graph.facebook.com/v23.0/123/messages');
     expect(calls[0].headers.Authorization).toBe('Bearer tok');
     expect(calls[0].body).toMatchObject({
       to: '919876543210',
       type: 'template',
       template: {
-        name: 'kv_generic',
+        name: 'whistleup_generic',
         components: [{ type: 'body', parameters: [{ type: 'text', text: 'Session at 6 pm' }] }],
       },
     });
@@ -100,12 +105,12 @@ describe('Expo push', () => {
     await new ExpoPushSender().send(tokens, {
       title: 'Session today',
       body: '6 pm',
-      deepLink: 'khelveer://sessions/1',
+      deepLink: 'whistleup://sessions/1',
     });
     expect(calls.map((c) => c.body.length)).toEqual([100, 50]);
     expect(calls[0].body[0]).toMatchObject({
       title: 'Session today',
-      data: { deepLink: 'khelveer://sessions/1' },
+      data: { deepLink: 'whistleup://sessions/1' },
       channelId: 'default',
     });
   });

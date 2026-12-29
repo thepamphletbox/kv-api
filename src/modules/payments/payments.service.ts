@@ -180,7 +180,7 @@ export class PaymentsService {
       amountPaise: p.amount_paise,
       currency: 'INR',
       mandate: autopayMax ? { maxAmountPaise: autopayMax, frequency: 'MONTHLY' } : null,
-      prefill: { name: self ? `${self.first_name} ${self.last_name}` : 'Whistle-Up user', contact: u.phone_e164 },
+      prefill: { name: self ? `${self.first_name} ${self.last_name}` : 'WhistleUp user', contact: u.phone_e164 },
     };
   }
 
@@ -307,7 +307,7 @@ export class PaymentsService {
       event: 'AUTOPAY_ACTIVATED',
       title: 'UPI AutoPay is on',
       body: 'Your monthly fee will be debited automatically. You can cancel anytime from Payments.',
-      deepLink: `khelveer://enrolments/${enrolmentId}`,
+      deepLink: `whistleup://enrolments/${enrolmentId}`,
     });
   }
 
@@ -324,7 +324,7 @@ export class PaymentsService {
   }
 
   private link(p: { enrolment_id: string | null; booking_id: string | null; id: string }) {
-    return p.enrolment_id ? `khelveer://enrolments/${p.enrolment_id}` : `khelveer://bookings/${p.booking_id}`;
+    return p.enrolment_id ? `whistleup://enrolments/${p.enrolment_id}` : `whistleup://bookings/${p.booking_id}`;
   }
 
   /** Dev/mock only: finish an order by sending ourselves the same signed webhook a gateway would. */
@@ -353,9 +353,9 @@ export class PaymentsService {
       const d = istDateOf(now);
       const y = Number(d.slice(0, 4));
       const start = d.slice(5) >= '04-01' ? y : y - 1;
-      return `${start}-${String(start + 1).slice(2)}`;
+      return `${String(start).slice(2)}-${String(start + 1).slice(2)}`; // 26-27: keeps the number within 16 characters
     })();
-    const prefix = `KV/${fy}/`;
+    const prefix = `WU/${fy}/`;
     for (let attempt = 0; attempt < 6; attempt++) {
       const last = await this.prisma.invoices.findFirst({
         where: { number: { startsWith: prefix } },
@@ -420,7 +420,7 @@ export class PaymentsService {
     const rs = (n: number) =>
       `Rs ${(n / 100).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
     return simplePdf([
-      { text: 'Whistle-Up', size: 20, bold: true },
+      { text: 'WhistleUp', size: 20, bold: true },
       { text: 'Tax invoice / receipt', size: 12, gap: 4 },
       { text: `Invoice no: ${inv.number}`, gap: 18, bold: true },
       { text: `Date: ${istDateOf(inv.issued_at)}` },
@@ -457,7 +457,7 @@ export class PaymentsService {
       const sport = b ? await this.prisma.sports.findUnique({ where: { code: b.sport_code } }) : null;
       return `${sport?.name ?? 'Session'} ${p.purpose === 'TRIAL' ? 'trial' : '1-on-1 session'}`;
     }
-    return 'Whistle-Up payment';
+    return 'WhistleUp payment';
   }
 
   private async dto(p: any) {

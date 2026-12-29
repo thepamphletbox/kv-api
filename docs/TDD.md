@@ -1,4 +1,4 @@
-# KhelVeer: technical design (kv-api)
+# WhistleUp: technical design (kv-api)
 
 As of 2026-12-14. Describes kv-api as built. Requirements live in kv-kit: rules (BR-), stories (US-) and roles in [PRD.md](../../kv-kit/spec/docs/PRD.md), the contract in [openapi.yaml](../../kv-kit/spec/api/openapi.yaml), decisions (D-) in [DECISIONS.md](../../kv-kit/coordination/DECISIONS.md), contract changes (CC-) in [CONTRACT-CHANGES.md](../../kv-kit/coordination/CONTRACT-CHANGES.md). This document cites those ids and does not restate them.
 
@@ -30,7 +30,7 @@ Two processes run from one image and one codebase:
 - **API** (`node dist/main.js`): NestJS 12 on Express, Node 26.13.1, TypeScript 6, global prefix `/v1`.
 - **Worker** (`node dist/worker.js`): a Nest application context with three BullMQ workers: `system` (ping), `scheduled` (cron jobs) and `notifications` (delayed delivery).
 
-Both use PostgreSQL 16 (Prisma 6) and Redis. Redis holds OTPs, rate-limit counters and BullMQ queues, all under `REDIS_PREFIX` (default `kv:`). Files go to S3-compatible storage (MinIO locally) through presigned URLs. Both send traces, logs and metrics over OTLP when an endpoint is set (§10).
+Both use PostgreSQL 16 (Prisma 6) and Redis. Redis holds OTPs, rate-limit counters and BullMQ queues, all under `REDIS_PREFIX` (default `whistleup:`). Files go to S3-compatible storage (MinIO locally) through presigned URLs. Both send traces, logs and metrics over OTLP when an endpoint is set (§10).
 
 ## 2. Request pipeline
 
@@ -151,7 +151,7 @@ Not done yet: removing device tokens Expo reports as `DeviceNotRegistered`, Gups
 
 ## 9. Error handling
 
-- One format: RFC 9457 problem+json, `type: https://api.khelveer.in/problems/<code>`.
+- One format: RFC 9457 problem+json, `type: https://api.whistleup.in/problems/<code>`.
 - `code` is one of the `ErrorCode` values in `src/common/problem.ts`, mirrored in the spec.
 - Validation errors carry `errors: [{ field, message }]`.
 - 500s always say "Unexpected error"; the stack goes to the log.
@@ -165,11 +165,11 @@ OpenTelemetry for traces, logs and metrics, exported over OTLP, the same approac
 | Logs | Winston: JSON lines on stdout in production, readable lines in development; every line carries `trace_id` and `span_id` inside a request or job; the same records go out over OTLP | `src/common/logger.ts` |
 | Access log | One line per request: request id, method, path, status, duration. Health checks at debug | `src/common/request-id.ts` |
 | Traces | Auto-instrumented HTTP, Express, NestJS, ioredis and Prisma; one span per BullMQ job | `src/telemetry/instrumentation.ts`, `src/telemetry/jobs.ts` |
-| Metrics | `http.server.request.duration` (by route and status), Node.js runtime, `kv.job.duration` (by queue, job, outcome), `kv.queue.jobs` (by queue and state) | same |
+| Metrics | `http.server.request.duration` (by route and status), Node.js runtime, `whistleup.job.duration` (by queue, job, outcome), `whistleup.queue.jobs` (by queue and state) | same |
 | Errors | 5xx responses record the exception on the request span; failed jobs mark their span and log the stack | `src/common/problem.ts`, `src/telemetry/jobs.ts` |
 | Health | `GET /v1/healthz`: Postgres and Redis, `ok` or `degraded` (not traced) | `src/modules/health` |
 
-The API reports as `kv-api` and the worker as `kv-worker`; `service.version` is `APP_VERSION` (the commit SHA in published images).
+The API reports as `kv-api` and the worker as `whistleup-worker`; `service.version` is `APP_VERSION` (the commit SHA in published images).
 
 **Personal data stays on the server:**
 - No request bodies or query strings in logs. Invite tokens in paths (`/parents/invites/:token`, `/match-invites/:token`) are replaced with `[REDACTED]`.
@@ -188,7 +188,7 @@ The API reports as `kv-api` and the worker as `kv-worker`; `service.version` is 
 | `PUBLIC_BASE_URL` | `http://localhost:PORT` | Base for signed file links |
 | `DATABASE_URL` | none | Postgres connection string |
 | `REDIS_URL` | `redis://localhost:6379` | |
-| `REDIS_PREFIX` | `kv:` | Tests use `kvtest:` |
+| `REDIS_PREFIX` | `whistleup:` | Tests use `whistleuptest:` |
 | `JWT_SECRET` | dev value | Production: 32+ chars, not the dev value |
 | `ADAPTER_MODE` | `live` | `mock` for tests (forced), seeds (default) and local dev without provider keys; production refuses `mock` |
 | `S3_ENDPOINT`, `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY`, `S3_SECRET_KEY` | MinIO dev values | |
@@ -216,7 +216,7 @@ The API reports as `kv-api` and the worker as `kv-worker`; `service.version` is 
 | `LOG_FORMAT` | `json` in production, else `pretty` | |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | empty (telemetry off) | OTLP/HTTP base URL, e.g. the Grafana Cloud gateway |
 | `OTEL_EXPORTER_OTLP_HEADERS` | empty | e.g. `Authorization=Basic <base64(instanceId:token)>` |
-| `OTEL_SERVICE_NAME` | `kv-api` / `kv-worker` | |
+| `OTEL_SERVICE_NAME` | `kv-api` / `whistleup-worker` | |
 | `OTEL_TRACES_SAMPLER`, `OTEL_TRACES_SAMPLER_ARG` | always on | e.g. `parentbased_traceidratio`, `0.2` |
 | `OTEL_TRACES_EXPORTER`, `OTEL_LOGS_EXPORTER`, `OTEL_METRICS_EXPORTER` | `otlp` | `otlp`, `console` or `none` per signal |
 | `OTEL_SDK_DISABLED` | `false` | `true` turns telemetry off |

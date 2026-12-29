@@ -290,14 +290,14 @@ export class PayoutsService {
                 event: 'PAYOUT_SENT',
                 title: 'Payout sent',
                 body: `${rs(p.net_paise)} is on its way to your account.`,
-                deepLink: 'khelveer://coach/earnings',
+                deepLink: 'whistleup://coach/earnings',
               }
             : {
                 userId,
                 event: 'PAYOUT_FAILED',
                 title: 'Payout failed',
                 body: `We could not send ${rs(p.net_paise)}${reason ? ` (${reason})` : ''}. We will retry after checking your payout account.`,
-                deepLink: 'khelveer://coach/earnings',
+                deepLink: 'whistleup://coach/earnings',
               },
         )
         .catch(() => undefined);
@@ -332,7 +332,7 @@ export class PayoutsService {
       WHERE i.payout_id = ${id}::uuid ORDER BY at LIMIT 28`;
     const d = (x: Date) => x.toISOString().slice(0, 10);
     return simplePdf([
-      { text: 'Whistle-Up', size: 20, bold: true },
+      { text: 'WhistleUp', size: 20, bold: true },
       { text: 'Payout statement', size: 12, gap: 4 },
       { text: `Payee: ${name}`, gap: 16, bold: true },
       { text: `Period: ${d(p.period_start)} to ${d(p.period_end)}   Scheduled: ${d(p.scheduled_for)}` },

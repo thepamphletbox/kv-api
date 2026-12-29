@@ -60,7 +60,7 @@ describe('security review (OWASP ASVS L2 items) and rate-limit audit', () => {
         ...Object.fromEntries(CASHFREE_REQUIRED_ENV.map((k) => [k, 'cf-not-real'])),
         ADAPTER_MODE: 'live',
         CORS_ORIGINS: 'https://app.example.in',
-        GUPSHUP_USERNAME: 'kv-sms',
+        GUPSHUP_USERNAME: 'whistleup-sms',
         GUPSHUP_PASSWORD: 'not-a-real-password',
       });
       expect(() => assertProductionConfig()).not.toThrow();

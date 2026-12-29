@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
-      DATABASE_URL: postgresql://kv:ci@localhost:5432/khelveer
+      DATABASE_URL: postgresql://whistleup:ci@localhost:5432/whistleup
       REDIS_URL: redis://localhost:6379
       JWT_SECRET: ci-only-dummy-secret-never-used-for-real-tokens
       ADAPTER_MODE: mock
@@ -29,13 +29,13 @@ jobs:
       postgres:
         image: postgis/postgis:16-3.4
         env:
-          POSTGRES_USER: kv
+          POSTGRES_USER: whistleup
           POSTGRES_PASSWORD: ci
-          POSTGRES_DB: khelveer
+          POSTGRES_DB: whistleup
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U kv"
+          --health-cmd "pg_isready -U whistleup"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10

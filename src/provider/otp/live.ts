@@ -6,7 +6,7 @@ import { OtpSender } from './otp.sender';
 
 /** Must match the DLT-registered OTP template; `{code}` is replaced. Override with OTP_SMS_TEMPLATE. */
 export const DEFAULT_OTP_TEMPLATE =
-  '{code} is your Whistle-Up verification code. It expires in 5 minutes. Do not share it.';
+  '{code} is your WhistleUp verification code. It expires in 5 minutes. Do not share it.';
 
 /** Live OTP over Gupshup SMS. A failed send is a 503 for the caller: without the code they cannot log in. */
 @Injectable()

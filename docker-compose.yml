@@ -10,11 +10,11 @@ x-image: &image
   environment:
     NODE_ENV: development
     ADAPTER_MODE: mock
-    DATABASE_URL: postgresql://${PG_USER:-kv}:${PG_PASSWORD}@host.docker.internal:${PG_PORT:-5544}/${PG_DB:-khelveer}
+    DATABASE_URL: postgresql://${PG_USER:-whistleup}:${PG_PASSWORD}@host.docker.internal:${PG_PORT:-5544}/${PG_DB:-whistleup}
     REDIS_URL: redis://:${REDIS_PASSWORD}@host.docker.internal:${REDIS_PORT:-6390}
     JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-please-change-0123456789}
     S3_ENDPOINT: http://host.docker.internal:${MINIO_PORT:-9100}
-    S3_BUCKET: khelveer-dev
+    S3_BUCKET: whistleup-dev
 
 services:
   migrate:

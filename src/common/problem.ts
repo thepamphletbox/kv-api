@@ -159,7 +159,7 @@ export class ProblemFilter implements ExceptionFilter {
     }
 
     const body = {
-      type: `https://api.khelveer.in/problems/${code.toLowerCase().replace(/_/g, '-')}`,
+      type: `https://api.whistleup.in/problems/${code.toLowerCase().replace(/_/g, '-')}`,
       title: TITLES[status] ?? 'Error',
       status,
       detail,

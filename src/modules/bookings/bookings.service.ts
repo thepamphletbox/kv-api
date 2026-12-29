@@ -278,13 +278,13 @@ export class BookingsService {
       userId: bk.booked_by_user_id,
       event,
       vars: { ...vars, what: `${vars.what} ${bk.type === 'TRIAL' ? 'trial' : '1-on-1'}` },
-      deepLink: `khelveer://bookings/${bk.id}`,
+      deepLink: `whistleup://bookings/${bk.id}`,
     });
     await this.notifications.notify({
       userId: bk.coaches.user_id,
       event: 'TRIAL_BOOKED_COACH',
       vars: { ...vars, what: `${vars.what} ${bk.type === 'TRIAL' ? 'trial' : '1-on-1'}` },
-      deepLink: `khelveer://bookings/${bk.id}`,
+      deepLink: `whistleup://bookings/${bk.id}`,
     });
   }
 
@@ -371,7 +371,7 @@ export class BookingsService {
         event: 'BOOKING_CANCELLED_BY_COACH',
         title: 'Booking cancelled by your coach',
         body: b.reason ?? 'Your coach cancelled this booking.',
-        deepLink: `khelveer://bookings/${id}`,
+        deepLink: `whistleup://bookings/${id}`,
         sameDay,
       });
     } else {
@@ -380,7 +380,7 @@ export class BookingsService {
         event: 'BOOKING_CANCELLED',
         title: 'Booking cancelled',
         body: `${bk.players.first_name} ${bk.players.last_name.charAt(0)} cancelled a booking on ${istDateOf(startsAt)}.`,
-        deepLink: `khelveer://bookings/${id}`,
+        deepLink: `whistleup://bookings/${id}`,
       });
     }
     if (refundEligible) await Hooks.emit('booking.cancelled', id); // paid booking: refund goes out (BE-26)

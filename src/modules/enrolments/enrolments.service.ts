@@ -258,14 +258,14 @@ export class EnrolmentsService {
       event: 'ENROLMENT_CONFIRMED',
       title: 'Enrolment confirmed',
       body: `${name} is enrolled in ${e.batches.title}.`,
-      deepLink: `khelveer://enrolments/${e.id}`,
+      deepLink: `whistleup://enrolments/${e.id}`,
     });
     await this.notifications.notify({
       userId: e.batches.coaches.user_id,
       event: 'ENROLMENT_CONFIRMED',
       title: 'New student',
       body: `${name} joined ${e.batches.title}.`,
-      deepLink: `khelveer://batches/${e.batch_id}`,
+      deepLink: `whistleup://batches/${e.batch_id}`,
     });
   }
 
@@ -319,7 +319,7 @@ export class EnrolmentsService {
         event: 'WAITLIST_OFFER',
         title: 'A seat opened up',
         body: `${e.players.first_name} can join ${e.batches.title}. Pay within ${hours} hours to keep the seat.`,
-        deepLink: `khelveer://enrolments/${e.id}`,
+        deepLink: `whistleup://enrolments/${e.id}`,
         expiresAt: e.offer_expires_at ?? undefined,
       });
     }
@@ -361,7 +361,7 @@ export class EnrolmentsService {
           event: 'SEAT_OPENED',
           title: 'A seat opened up',
           body: `${batch.title} has a seat available now.`,
-          deepLink: `khelveer://batches/${batchId}`,
+          deepLink: `whistleup://batches/${batchId}`,
         });
     }
   }

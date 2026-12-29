@@ -183,13 +183,13 @@ export class NotificationsService {
       if (u && d.channels.includes('SMS'))
         await this.sms.send({
           phoneE164: u.phone_e164,
-          templateId: d.smsTemplateId ?? 'KV_GENERIC',
+          templateId: d.smsTemplateId ?? 'WHISTLEUP_GENERIC',
           text: `${d.title}: ${d.body}`.slice(0, 300),
         });
       if (u && d.channels.includes('WHATSAPP'))
         await this.whatsapp.send({
           phoneE164: u.phone_e164,
-          templateName: d.smsTemplateId ?? 'kv_generic',
+          templateName: d.smsTemplateId ?? 'whistleup_generic',
           text: `${d.title}: ${d.body}`,
         });
     }
@@ -278,7 +278,7 @@ export class NotificationsService {
           userId: owner,
           event: 'SESSION_REMINDER',
           vars: { what: s.batches?.title ?? '1-on-1 session', time: label, venue: s.venues.name },
-          deepLink: `khelveer://sessions/${s.id}`,
+          deepLink: `whistleup://sessions/${s.id}`,
           dedupeKey: `reminder:${s.id}:${owner}`,
           expiresAt: s.starts_at,
         });

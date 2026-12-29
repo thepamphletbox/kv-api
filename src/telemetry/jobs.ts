@@ -8,17 +8,17 @@ import { contextLogger } from '../common/logger';
  *
  * - A CONSUMER span per job (`job <queue>/<name>`), so the Prisma and Redis
  *   spans a job makes sit under one trace.
- * - kv.job.duration (s): histogram by queue, job name and outcome (ok/error).
- * - kv.queue.jobs: jobs per queue and state (waiting, active, delayed, failed).
+ * - whistleup.job.duration (s): histogram by queue, job name and outcome (ok/error).
+ * - whistleup.queue.jobs: jobs per queue and state (waiting, active, delayed, failed).
  *
  * Job data is never recorded: it can hold user ids and notification text.
  */
 
-const tracer = trace.getTracer('kv-worker.jobs');
-const meter = metrics.getMeter('kv-worker.jobs');
+const tracer = trace.getTracer('whistleup-worker.jobs');
+const meter = metrics.getMeter('whistleup-worker.jobs');
 const log = contextLogger('Jobs');
 
-const duration = meter.createHistogram('kv.job.duration', {
+const duration = meter.createHistogram('whistleup.job.duration', {
   description: 'Time to run a BullMQ job',
   unit: 's',
   advice: { explicitBucketBoundaries: [0.01, 0.05, 0.1, 0.5, 1, 5, 10, 30, 60, 300] },
@@ -38,8 +38,8 @@ export function instrumentProcessor(queue: string, processor: Processor): Proces
           'messaging.destination.name': queue,
           'messaging.operation.type': 'process',
           'messaging.message.id': String(job.id ?? ''),
-          'kv.job.name': job.name,
-          'kv.job.attempt': job.attemptsMade + 1,
+          'whistleup.job.name': job.name,
+          'whistleup.job.attempt': job.attemptsMade + 1,
         },
       },
       async (span) => {
@@ -60,7 +60,7 @@ export function instrumentProcessor(queue: string, processor: Processor): Proces
           });
           throw error;
         } finally {
-          duration.record((performance.now() - start) / 1000, { queue, 'kv.job.name': job.name, outcome });
+          duration.record((performance.now() - start) / 1000, { queue, 'whistleup.job.name': job.name, outcome });
           span.end();
         }
       },
@@ -71,7 +71,7 @@ const STATES = ['waiting', 'active', 'delayed', 'failed'] as const;
 
 /** Report the job count per queue and state whenever metrics are collected. */
 export function observeQueues(queues: Queue[]): void {
-  const gauge = meter.createObservableGauge('kv.queue.jobs', {
+  const gauge = meter.createObservableGauge('whistleup.queue.jobs', {
     description: 'Jobs in a BullMQ queue, by state',
     unit: '{job}',
     valueType: ValueType.INT,

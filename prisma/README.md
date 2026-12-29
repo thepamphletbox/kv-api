@@ -40,7 +40,7 @@ kv-api uses PostgreSQL 16 with PostGIS, through Prisma 6. The SQL files in `pris
 3. Keep it additive where you can: new nullable columns or columns with defaults, new tables, new indexes. Put any backfill in the same file.
 4. Apply it: `pnpm migration:run`.
 5. Update `schema.prisma` to match (by hand or `pnpm db:pull`, then re-add the `@ignore` fields), then `pnpm prisma:generate`.
-6. Run `pnpm test`. The test setup migrates `khelveer_test` itself.
+6. Run `pnpm test`. The test setup migrates `whistleup_test` itself.
 
 ## Rules
 
@@ -66,7 +66,7 @@ There is no `migration:revert`: Prisma migrations are forward-only (see Rules).
 ## When migrations run
 
 - Locally: by hand, before `start:dev`.
-- Tests: `test/support/global-setup.ts` creates `khelveer_test` if missing and runs `migrate deploy`, then seeds reference data.
+- Tests: `test/support/global-setup.ts` creates `whistleup_test` if missing and runs `migrate deploy`, then seeds reference data.
 - Docker: never on container start. Run the image's migration command once per release, before starting the new API and worker: `docker run --rm <image> ./node_modules/.bin/prisma migrate deploy`. Locally, `docker compose up` runs the `migrate` service first.
 
 ## Troubleshooting

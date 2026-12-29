@@ -199,7 +199,7 @@ export class AssessmentsService {
         event: 'ASSESSMENT_NEW',
         title: `${player.first_name} has a new assessment`,
         body: `${coach.display_name} updated the progress score.`,
-        deepLink: `khelveer://players/${player.id}/sports/${b.sportCode}`,
+        deepLink: `whistleup://players/${player.id}/sports/${b.sportCode}`,
       })
       .catch(() => undefined);
     return this.dto(

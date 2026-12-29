@@ -206,7 +206,7 @@ export class MatchViewService {
         rating: c && c.rated_matches > 0 ? Math.round(c.rating) : null,
         invitePhoneMasked: s.invite_phone ? maskPhone(s.invite_phone) : null,
         inviteUrl:
-          creator && s.status === 'INVITED' && s.invite_token ? `https://whistleup.app/m/${s.invite_token}` : null,
+          creator && s.status === 'INVITED' && s.invite_token ? `https://whistleup.in/m/${s.invite_token}` : null,
         ...(isVb ? { role: s.role, isGuest: s.is_guest, position: s.playing_position ?? null } : {}),
       };
     });

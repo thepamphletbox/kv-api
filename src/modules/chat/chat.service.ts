@@ -303,7 +303,7 @@ export class ChatService {
           event: 'MESSAGE_NEW',
           title: `New message from ${sender}`,
           body: m.body ? (m.body.length > 80 ? `${m.body.slice(0, 77)}...` : m.body) : 'Sent an image',
-          deepLink: `khelveer://chat/${t.id}`,
+          deepLink: `whistleup://chat/${t.id}`,
         })
         .catch(() => undefined);
     }

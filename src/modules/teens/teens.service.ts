@@ -54,7 +54,7 @@ export class TeensService {
     return (await this.cfg.get<number>('PARENT_INVITE_TTL_HOURS', 48)) * 3_600_000;
   }
   private link(path: string, token: string) {
-    return `https://app.khelveer.in/${path}/${token}`;
+    return `https://app.whistleup.in/${path}/${token}`;
   }
 
   // ---------- age check (after OTP) ----------
@@ -171,8 +171,8 @@ export class TeensService {
     await this.sms
       .send({
         phoneE164: phone,
-        templateId: 'KV_PARENT_INVITE',
-        text: `${name} wants to join KhelVeer and needs your approval. Open ${this.link('parent/approve', token)} (valid 48 hours).`,
+        templateId: 'WHISTLEUP_PARENT_INVITE',
+        text: `${name} wants to join WhistleUp and needs your approval. Open ${this.link('parent/approve', token)} (valid 48 hours).`,
       })
       .catch(() => undefined);
     return { status: 'PENDING', parentPhoneMasked: maskPhone(phone), expiresAt: expiresAt.toISOString() };
@@ -276,7 +276,7 @@ export class TeensService {
         userId: teen.id,
         event: 'PARENT_APPROVED',
         title: 'Your parent approved',
-        body: 'You can start using KhelVeer.',
+        body: 'You can start using WhistleUp.',
       })
       .catch(() => undefined);
     return { teenUserId: teen.id, playerId: player.id, status: 'ACTIVE' };
@@ -398,8 +398,8 @@ export class TeensService {
     await this.sms
       .send({
         phoneE164: phone,
-        templateId: 'KV_GIVE_LOGIN',
-        text: `${parentUser.name ?? 'Your parent'} set up a KhelVeer login for you. Open ${this.link('teen/claim', token)} and verify this number (valid 48 hours).`,
+        templateId: 'WHISTLEUP_GIVE_LOGIN',
+        text: `${parentUser.name ?? 'Your parent'} set up a WhistleUp login for you. Open ${this.link('teen/claim', token)} and verify this number (valid 48 hours).`,
       })
       .catch(() => undefined);
     return { status: 'PENDING', phoneMasked: maskPhone(phone), expiresAt: expiresAt.toISOString() };
@@ -539,7 +539,7 @@ export class TeensService {
           event: 'CHILD_TURNED_13',
           title: `${k.first_name} is 13 today`,
           body: `You can give ${k.first_name} their own login from their profile.`,
-          deepLink: `khelveer://players/${k.id}`,
+          deepLink: `whistleup://players/${k.id}`,
           dedupeKey: `T13:${k.id}:${y}`,
         })
         .catch(() => undefined);

@@ -255,7 +255,7 @@ export class ReviewsService {
           event: 'REVIEW_PROMPT',
           title: `How is ${r.player}'s coaching going?`,
           body: `Rate ${r.coach} after ${MIN_ATTENDED} sessions in ${r.batch}.`,
-          deepLink: `khelveer://review/${r.id}`,
+          deepLink: `whistleup://review/${r.id}`,
         })
         .catch(() => undefined);
       n++;

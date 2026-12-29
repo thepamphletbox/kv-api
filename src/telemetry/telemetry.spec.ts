@@ -58,7 +58,7 @@ describe('telemetry is off by default', () => {
     for (const k of Object.keys(process.env)) if (k.startsWith('OTEL_')) delete process.env[k];
     const { telemetryEnabled, startTelemetry } = await import('./instrumentation');
     expect(telemetryEnabled()).toBe(false);
-    expect(startTelemetry('kv-test')).toBeUndefined();
+    expect(startTelemetry('whistleup-test')).toBeUndefined();
     process.env.OTEL_TRACES_EXPORTER = 'console';
     expect(telemetryEnabled()).toBe(true);
     process.env.OTEL_SDK_DISABLED = 'true';
@@ -106,9 +106,11 @@ describe('job instrumentation', () => {
       .getMetrics()
       .flatMap((m) => m.scopeMetrics)
       .flatMap((s) => s.metrics)
-      .filter((m) => m.descriptor.name === 'kv.job.duration')
+      .filter((m) => m.descriptor.name === 'whistleup.job.duration')
       .flatMap((m) => m.dataPoints as { attributes: Record<string, unknown> }[]);
-    expect(points.some((p) => p.attributes.outcome === 'ok' && p.attributes['kv.job.name'] === 'renewals')).toBe(true);
+    expect(points.some((p) => p.attributes.outcome === 'ok' && p.attributes['whistleup.job.name'] === 'renewals')).toBe(
+      true,
+    );
   });
 
   it('reports jobs per queue and state, and skips a queue Redis cannot answer for', async () => {
@@ -125,7 +127,7 @@ describe('job instrumentation', () => {
       .getMetrics()
       .flatMap((m) => m.scopeMetrics)
       .flatMap((s) => s.metrics)
-      .filter((m) => m.descriptor.name === 'kv.queue.jobs')
+      .filter((m) => m.descriptor.name === 'whistleup.queue.jobs')
       .flatMap((m) => m.dataPoints as { attributes: Record<string, unknown>; value: unknown }[]);
     expect(points.find((p) => p.attributes.queue === 'scheduled' && p.attributes.state === 'waiting')?.value).toBe(3);
     expect(points.some((p) => p.attributes.queue === 'notifications')).toBe(false);

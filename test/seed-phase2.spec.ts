@@ -9,7 +9,7 @@ import { ensureAwaitingConfirm, seedPhase2, seedSessionDemo } from '../seed/lib/
 
 /** Whole Phase 2 demo seed against its own throw-away database (after seed:demo). */
 describe('seed:phase2 (P2-D)', () => {
-  const DB = 'khelveer_phase2_test';
+  const DB = 'whistleup_phase2_test';
   const url = (() => {
     const u = new URL(adminDatabaseUrl());
     u.pathname = `/${DB}`;

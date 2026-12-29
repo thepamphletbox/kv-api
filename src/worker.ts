@@ -38,7 +38,7 @@ async function main() {
   for (const j of SCHEDULED_JOBS) await q.upsertJobScheduler(j.name, { pattern: j.cron, tz: TZ }, { name: j.name });
   const queues = app.get(QueueService);
   observeQueues([SYSTEM_QUEUE, SCHEDULED_QUEUE, NOTIFICATIONS_QUEUE].map((n) => queues.queue(n)));
-  contextLogger('Worker').info(`kv-worker started (${SCHEDULED_JOBS.length} scheduled jobs)`);
+  contextLogger('Worker').info(`whistleup-worker started (${SCHEDULED_JOBS.length} scheduled jobs)`);
   const stop = async () => {
     await Promise.all([worker.close(), scheduled.close(), notifier.close()]);
     await app.close();
