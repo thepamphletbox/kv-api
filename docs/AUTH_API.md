@@ -101,7 +101,7 @@ After OTP, `POST /v1/me/age-check` records the age. Under 13 gets `422 AGE_UNDER
 Errors are `application/problem+json`:
 
 ```json
-{ "type": "https://api.khelveer.in/problems/otp-invalid", "title": "Bad Request", "status": 400, "detail": "Incorrect OTP", "code": "OTP_INVALID", "requestId": "…" }
+{ "type": "https://api.whistleup.in/problems/otp-invalid", "title": "Bad Request", "status": 400, "detail": "Incorrect OTP", "code": "OTP_INVALID", "requestId": "…" }
 ```
 
 ## Local testing

@@ -1,7 +1,7 @@
 {
   "name": "kv-api",
   "version": "0.1.0",
-  "description": "KhelVeer Phase 1 API",
+  "description": "WhistleUp Phase 1 API",
   "private": true,
   "license": "UNLICENSED",
   "scripts": {

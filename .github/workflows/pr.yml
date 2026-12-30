@@ -21,9 +21,9 @@ jobs:
     # Throwaway services and dummy values. Adapters stay in mock mode, so no
     # provider is ever called. Never put real keys here.
     # The test setup (test/support/env.ts) switches DATABASE_URL to its own
-    # khelveer_test database, creates it and runs the migrations.
+    # whistleup_test database, creates it and runs the migrations.
     env:
-      DATABASE_URL: postgresql://kv:ci@localhost:5432/khelveer
+      DATABASE_URL: postgresql://whistleup:ci@localhost:5432/whistleup
       REDIS_URL: redis://localhost:6379
       JWT_SECRET: ci-only-dummy-secret-never-used-for-real-tokens
 
@@ -31,13 +31,13 @@ jobs:
       postgres:
         image: postgis/postgis:16-3.4
         env:
-          POSTGRES_USER: kv
+          POSTGRES_USER: whistleup
           POSTGRES_PASSWORD: ci
-          POSTGRES_DB: khelveer
+          POSTGRES_DB: whistleup
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U kv"
+          --health-cmd "pg_isready -U whistleup"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -152,13 +152,13 @@ jobs:
       postgres:
         image: postgis/postgis:16-3.4
         env:
-          POSTGRES_USER: kv
+          POSTGRES_USER: whistleup
           POSTGRES_PASSWORD: ci
-          POSTGRES_DB: khelveer_image
+          POSTGRES_DB: whistleup_image
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U kv"
+          --health-cmd "pg_isready -U whistleup"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -215,7 +215,7 @@ jobs:
         run: |
           cat > image.env <<'EOF'
           NODE_ENV=production
-          DATABASE_URL=postgresql://kv:ci@localhost:5432/khelveer_image
+          DATABASE_URL=postgresql://whistleup:ci@localhost:5432/whistleup_image
           REDIS_URL=redis://localhost:6379
           JWT_SECRET=ci-only-dummy-secret-never-used-for-real-tokens-0123456789
           ADAPTER_MODE=live
@@ -293,7 +293,7 @@ jobs:
         run: |
           docker run -d --name worker --network host --env-file image.env kv-api:pr node dist/worker.js
           for _ in $(seq 1 30); do
-            docker logs worker 2>&1 | grep -q 'kv-worker started' && { docker logs worker; exit 0; }
+            docker logs worker 2>&1 | grep -q 'whistleup-worker started' && { docker logs worker; exit 0; }
             [ "$(docker inspect -f '{{.State.Running}}' worker)" = true ] || break
             sleep 2
           done

@@ -24,17 +24,17 @@ services:
     # overrides a variable that is already set). Never put real keys here.
     environment:
       NODE_ENV: development
-      PORT: "3200"
-      DATABASE_URL: postgresql://kv:kv-dev@postgres:5432/khelveer
+      PORT: '3200'
+      DATABASE_URL: postgresql://whistleup:whistleup-dev@postgres:5432/whistleup
       REDIS_URL: redis://redis:6379
-      REDIS_PREFIX: "kv:"
+      REDIS_PREFIX: 'whistleup:'
       JWT_SECRET: dev-only-devcontainer-jwt-secret-0123456789
       ADAPTER_MODE: mock
       PUBLIC_BASE_URL: http://localhost:3200
       LOG_FORMAT: pretty
       # Traces, logs and metrics go to the lgtm service (Grafana on forwarded port 3000)
       OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4318
-      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      OTEL_METRIC_EXPORT_INTERVAL: '10000'
 
     depends_on:
       postgres:
@@ -47,13 +47,13 @@ services:
   postgres:
     image: postgis/postgis:16-3.4
     environment:
-      POSTGRES_DB: khelveer
-      POSTGRES_USER: kv
-      POSTGRES_PASSWORD: kv-dev
+      POSTGRES_DB: whistleup
+      POSTGRES_USER: whistleup
+      POSTGRES_PASSWORD: whistleup-dev
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U kv -d khelveer"]
+      test: ['CMD-SHELL', 'pg_isready -U whistleup -d whistleup']
       interval: 5s
       timeout: 5s
       retries: 20
@@ -63,7 +63,7 @@ services:
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ['CMD', 'redis-cli', 'ping']
       interval: 5s
       timeout: 5s
       retries: 10

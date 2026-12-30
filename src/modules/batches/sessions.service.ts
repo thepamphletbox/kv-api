@@ -151,7 +151,7 @@ export class SessionsService {
         event: 'SESSION_CANCELLED',
         title: 'Session cancelled',
         body: `${p.sessions.batches?.title ?? '1-on-1 session'} on ${istDateOf(p.sessions.starts_at)} was cancelled: ${reason}`,
-        deepLink: `khelveer://sessions/${p.session_id}`,
+        deepLink: `whistleup://sessions/${p.session_id}`,
         sameDay: istDateOf(p.sessions.starts_at) === istDateOf(this.clock.now()),
       });
     }

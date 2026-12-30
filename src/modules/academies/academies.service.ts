@@ -183,7 +183,7 @@ export class AcademiesService {
           event: 'ACADEMY_INVITE',
           title: `${a.name} invited you`,
           body: 'Join the academy to share venues and batches.',
-          deepLink: 'khelveer://coach/academy-invites',
+          deepLink: 'whistleup://coach/academy-invites',
         })
         .catch(() => undefined);
     return { id: inv.id, status: inv.status, phone: e164 };
@@ -227,7 +227,7 @@ export class AcademiesService {
           event: 'ACADEMY_COACH_JOINED',
           title: 'A coach joined your academy',
           body: `${coach.display_name} accepted your invite.`,
-          deepLink: 'khelveer://academy',
+          deepLink: 'whistleup://academy',
         })
         .catch(() => undefined);
     } else {

@@ -1,6 +1,6 @@
-# KhelVeer (Whistle-Up): conventions for AI-assisted development (kv-api)
+# WhistleUp: conventions for AI-assisted development (kv-api)
 
-This is the **kv-api** repo: the NestJS backend for KhelVeer, shown to users as Whistle-Up. Its clients live in `kv-app`. Requirements and project records live in **kv-kit** (`../kv-kit`), beside this repo. kv-api's own docs describe how the code works and link to kv-kit for what the product must do.
+This is the **kv-api** repo: the NestJS backend for WhistleUp. Its clients live in `kv-app`. Requirements and project records live in **kv-kit** (`../kv-kit`), beside this repo. kv-api's own docs describe how the code works and link to kv-kit for what the product must do.
 
 Read `docs/TDD.md` before structural changes. This file lists the rules that must never be broken without saying so.
 
@@ -63,7 +63,7 @@ kv-kit's `spec/` is read-only from here, except `openapi.yaml` for contract chan
 
 - Commit subjects start with the ticket id from `../kv-kit/spec/BACKLOG.md` or the Phase 2 specs (`BE-42:`, `VB-BE-30/31:`, `U-BE-04:`) and say what changed. Cite rules and decisions by id (`BR-39`, `D-203`, `CC-42`) rather than restating them.
 - Domain rules must reproduce `../kv-kit/spec/seed/business-rule-test-cases.json` exactly (AGENTS-BE §5).
-- `pnpm test` runs unit and integration tests against a real Postgres and Redis (`khelveer_test`, Redis prefix `kvtest:`). Tests skip type checks, so also run `pnpm typecheck`. Run `pnpm lint` and `pnpm build` before pushing; the PR workflow runs these, `pnpm format:check` and the tests with the coverage threshold (`jest.config.js`), plus gitleaks, Semgrep (fails on any finding) and ZAP.
+- `pnpm test` runs unit and integration tests against a real Postgres and Redis (`whistleup_test`, Redis prefix `whistleuptest:`). Tests skip type checks, so also run `pnpm typecheck`. Run `pnpm lint` and `pnpm build` before pushing; the PR workflow runs these, `pnpm format:check` and the tests with the coverage threshold (`jest.config.js`), plus gitleaks, Semgrep (fails on any finding) and ZAP.
 - Hooks: pre-commit formats and lints staged files and scans them with gitleaks; pre-push runs lint, format check and type-check. Don't bypass them with `--no-verify`.
 - Coverage must not drop below the threshold. Add tests with new code; never lower the threshold to make a change pass.
 - When the contract changes in kv-kit, run `pnpm spec:sync` and commit `spec/api/openapi.yaml`: CI and the image use that copy.

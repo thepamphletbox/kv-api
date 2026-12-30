@@ -843,7 +843,7 @@ export async function seedDemo(prisma: PrismaClient, log: (m: string) => void = 
         invoices.push({
           id: id(`inv:${pid}`),
           payment_id: pid,
-          number: `KV/${fy}/${String(seq).padStart(6, '0')}`,
+          number: `WU/${fy.slice(-5)}/${String(seq).padStart(6, '0')}`,
           coach_gstin: null,
           amount_paise: amount,
           issued_at: capturedAt,

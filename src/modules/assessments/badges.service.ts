@@ -78,7 +78,7 @@ export class BadgesService {
             event: 'BADGE_EARNED',
             title: 'New progress badge earned',
             body: label,
-            deepLink: `khelveer://players/${playerId}/sports/${sportCode}`,
+            deepLink: `whistleup://players/${playerId}/sports/${sportCode}`,
           })
           .catch(() => undefined);
       }

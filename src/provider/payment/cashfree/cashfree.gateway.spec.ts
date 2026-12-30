@@ -166,7 +166,7 @@ describe('payout accounts (penny-drop)', () => {
     );
     expect(acct.verified).toBe(true);
     expect(acct.masked).toBe('XXXX1191');
-    expect(acct.ref).toMatch(/^banktransfer:kv_[0-9a-f]{30}$/);
+    expect(acct.ref).toMatch(/^banktransfer:whistleup_[0-9a-f]{30}$/);
     expect(calls[0]).toMatchObject({
       url: 'https://sandbox.cashfree.com/verification/bank-account/sync',
       body: { bank_account: '026291800001191', ifsc: 'YESB0000262', name: 'Ravi Kumar' },
@@ -197,7 +197,7 @@ describe('payout accounts (penny-drop)', () => {
     ]);
     const acct = await gw.createFundAccount('c', { method: 'UPI', upiId: 'ravi@okaxis' }, 'Ravi K.');
     expect(acct).toMatchObject({ verified: true, masked: 'r•••@okaxis' });
-    expect(acct.ref).toMatch(/^upi:kv_/);
+    expect(acct.ref).toMatch(/^upi:whistleup_/);
     expect(calls[0]).toMatchObject({
       url: 'https://sandbox.cashfree.com/verification/upi/penny-drop',
       headers: { 'x-api-version': '2024-12-01' },
@@ -211,7 +211,7 @@ describe('payout accounts (penny-drop)', () => {
 });
 
 describe('payouts', () => {
-  const ref = 'upi:kv_abc';
+  const ref = 'upi:whistleup_abc';
   it('sends a transfer with our dash-free id, and keeps ambiguous outcomes in flight', async () => {
     const calls = mockFetch([{ status: 200, body: { status: 'RECEIVED' } }, { status: 409 }, { status: 502 }]);
     expect(await gw.payout(ref, 1050050, 'po-1-2')).toEqual({ payoutId: 'po12' });
@@ -221,7 +221,7 @@ describe('payouts', () => {
         transfer_id: 'po12',
         transfer_amount: 10500.5,
         transfer_mode: 'upi',
-        beneficiary_details: { beneficiary_id: 'kv_abc' },
+        beneficiary_details: { beneficiary_id: 'whistleup_abc' },
       },
     });
     expect(await gw.payout(ref, 100, 'po-1-2')).toEqual({ payoutId: 'po12' });

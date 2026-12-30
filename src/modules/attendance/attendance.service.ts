@@ -234,7 +234,7 @@ export class AttendanceService {
         event: 'ATTENDANCE_MARKED',
         title: c.status === 'PRESENT' ? `${p.first_name} was marked present` : `${p.first_name} was marked absent`,
         body: `${what} on ${istDateOf(s.starts_at)}.`,
-        deepLink: `khelveer://sessions/${s.id}`,
+        deepLink: `whistleup://sessions/${s.id}`,
       });
     }
   }
@@ -283,7 +283,7 @@ export class AttendanceService {
     const b = parse(checkinSchema, body);
     const parts = b.token.split('.');
     if (parts.length !== 3 || !/^[0-9a-f-]{36}$/.test(parts[0]) || !/^\d+$/.test(parts[1]))
-      throw new AppError('VALIDATION_FAILED', 'Not a KhelVeer QR code', 400, [
+      throw new AppError('VALIDATION_FAILED', 'Not a WhistleUp QR code', 400, [
         { field: 'token', message: 'malformed' },
       ]);
     const [sessionId, bucketStr, given] = parts;
@@ -291,7 +291,7 @@ export class AttendanceService {
     const good = Buffer.from(this.sig(sessionId, bucket));
     const got = Buffer.from(given);
     if (good.length !== got.length || !timingSafeEqual(good, got))
-      throw new AppError('VALIDATION_FAILED', 'Not a KhelVeer QR code', 400, [
+      throw new AppError('VALIDATION_FAILED', 'Not a WhistleUp QR code', 400, [
         { field: 'token', message: 'invalid signature' },
       ]);
     const now = this.clock.now();

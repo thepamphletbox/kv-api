@@ -69,7 +69,7 @@ export class RenewalsService {
         res.due += r.count;
       }
       const amount = priceFor(e.batches, e.plan as Plan).totalPaise;
-      const link = `khelveer://enrolments/${e.id}`;
+      const link = `whistleup://enrolments/${e.id}`;
       const name = e.players.first_name;
       if (e.autopay_mandate_id) {
         if (daysLeft === 2 && (await this.once(`ap:${e.id}:${end}`))) {
@@ -160,7 +160,7 @@ export class RenewalsService {
       event: 'ENROLMENT_LAPSED',
       title: 'Enrolment lapsed',
       body: 'We did not receive your renewal, so the seat was released. You can enrol again anytime.',
-      deepLink: `khelveer://enrolments/${enrolmentId}`,
+      deepLink: `whistleup://enrolments/${enrolmentId}`,
     });
     await this.enrolments.promote(batchId);
     return true;

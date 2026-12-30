@@ -6,7 +6,7 @@ import { DEMO_LOGINS, seedDemo } from '../seed/lib/demo';
 
 /** Runs the whole demo seed against its own throw-away database so the shared test DB stays clean. */
 describe('seed:demo (PRD section 16, BE-29)', () => {
-  const DB = 'khelveer_demo_test';
+  const DB = 'whistleup_demo_test';
   const url = (() => {
     const u = new URL(adminDatabaseUrl());
     u.pathname = `/${DB}`;

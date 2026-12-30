@@ -1,15 +1,15 @@
 openapi: 3.1.0
 info:
-  title: KhelVeer API
+  title: WhistleUp API
   version: 1.0.0-phase1
   description: |
-    Phase 1 REST contract for the KhelVeer mobile app and admin console.
+    Phase 1 REST contract for the WhistleUp mobile app and admin console.
     Conventions (see PRD §13): camelCase JSON, UUID ids, ISO-8601 UTC timestamps, money in integer paise (`*Paise`),
     cursor pagination (`cursor`, `limit` → `items`, `nextCursor`), RFC 9457 problem errors with stable `code`,
     `Idempotency-Key` required on money/booking/attendance/assessment POSTs.
     Business rule references (BR-xx) point to docs/PRD.md.
 servers:
-  - url: https://api.khelveer.in/v1
+  - url: https://api.whistleup.in/v1
     description: Production (placeholder)
   - url: http://localhost:3000/v1
     description: Local
@@ -2528,7 +2528,7 @@ components:
         event: {type: string}
         title: {type: string}
         body: {type: string}
-        deepLink: {type: [string, 'null'], example: 'khelveer://sessions/123'}
+        deepLink: {type: [string, 'null'], example: 'whistleup://sessions/123'}
         readAt: {type: [string, 'null'], format: date-time}
         createdAt: {type: string, format: date-time}
     Academy:

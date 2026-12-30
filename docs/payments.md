@@ -49,7 +49,7 @@ If the money arrives after the seat was taken, the payment is kept, a full refun
 
 ## Invoices
 
-- One invoice per captured payment, numbered `KV/<FY>/<000001>` per Indian financial year (April to March, IST).
+- One invoice per captured payment, numbered `WU/<FY>/<000001>` (for example `WU/26-27/000001`) per Indian financial year (April to March, IST).
 - The number is the next in sequence; a unique clash retries up to 6 times.
 - `GET /v1/invoices/{id}/pdf` redirects (`302`) to a short-lived HMAC-signed `/v1/files/invoices/…` link served by this API.
 
@@ -103,4 +103,4 @@ Mock behaviour: a UPI id or account name containing `invalid` fails penny-drop; 
 
 ## Monitoring
 
-The money jobs run in the worker as traced jobs: `job scheduled/refunds` (every minute), `job scheduled/renewals` (09:00 IST) and `job scheduled/payouts` (Fri 06:00 IST). Each has a span and a `kv.job.duration` point with `outcome` ok or error (docs/TDD.md §10). Webhook calls appear as HTTP spans on `/v1/webhooks/payments` and `/v1/webhooks/payouts`. Signed file links have their `sig` redacted on spans and in logs.
+The money jobs run in the worker as traced jobs: `job scheduled/refunds` (every minute), `job scheduled/renewals` (09:00 IST) and `job scheduled/payouts` (Fri 06:00 IST). Each has a span and a `whistleup.job.duration` point with `outcome` ok or error (docs/TDD.md §10). Webhook calls appear as HTTP spans on `/v1/webhooks/payments` and `/v1/webhooks/payouts`. Signed file links have their `sig` redacted on spans and in logs.

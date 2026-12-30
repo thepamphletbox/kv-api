@@ -183,7 +183,7 @@ export class AdminService {
     await this.notifications.notify({
       userId: cs.coaches.user_id,
       ...msg,
-      deepLink: `khelveer://coach/verification/${sportCode}`,
+      deepLink: `whistleup://coach/verification/${sportCode}`,
     });
     return this.coach.sportDto(coachId, sportCode);
   }

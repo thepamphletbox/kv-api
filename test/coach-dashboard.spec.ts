@@ -84,8 +84,14 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
     const { coach, batch } = await setup({ capacity: 10 });
     const s = await student();
     const p = await pay(s, batch.id, s.playerId);
+    // The clock is frozen at the first session, which can fall in the next month: date everything from it
+    const first = await ctx.prisma.sessions.findFirstOrThrow({
+      where: { batch_id: batch.id },
+      orderBy: { starts_at: 'asc' },
+    });
+    await ctx.prisma.payments.update({ where: { id: p.paymentId }, data: { captured_at: first.starts_at } });
     // last month: one payment of 100000 (same coach) so this month is +150%
-    const prev = new Date();
+    const prev = new Date(first.starts_at);
     prev.setUTCMonth(prev.getUTCMonth() - 1, 15);
     await ctx.prisma.payments.create({
       data: {
@@ -103,7 +109,7 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
     });
     // a chat enquiry and a scheduled payout
     await ctx.http().post('/v1/chat/threads').set(s.auth).send({ coachId: coach.coachId }).expect(201);
-    const sched = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
+    const sched = new Date(first.starts_at.getTime() + 5 * 86_400_000).toISOString().slice(0, 10);
     await ctx.prisma.payouts.create({
       data: {
         id: '0190a000-0000-7000-8001-' + String(Date.now()).slice(-12).padStart(12, '0'),
@@ -117,10 +123,6 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
         net_paise: 321000,
         scheduled_for: new Date(`${sched}T00:00:00Z`),
       },
-    });
-    const first = await ctx.prisma.sessions.findFirstOrThrow({
-      where: { batch_id: batch.id },
-      orderBy: { starts_at: 'asc' },
     });
     ctx.clock.freeze(new Date(first.starts_at.getTime() + 10 * 60_000));
     try {

@@ -29,8 +29,13 @@ describe('security review (OWASP ASVS L2 items) and rate-limit audit', () => {
     expect(r.headers['x-frame-options']).toBe('DENY');
     expect(r.headers['referrer-policy']).toBe('no-referrer');
     expect(r.headers['content-security-policy']).toContain("default-src 'none'");
+    expect(r.headers['content-security-policy']).toContain("form-action 'none'");
     expect(r.headers['cache-control']).toBe('no-store');
     expect(r.headers['x-powered-by']).toBeUndefined();
+    // outside /v1 too: same headers and problem+json, not Express's HTML 404
+    const root = await ctx.http().get('/robots.txt');
+    expectProblem(root, 404, 'NOT_FOUND');
+    expect(root.headers['content-security-policy']).toBe(r.headers['content-security-policy']);
     const e = await ctx.http().get('/v1/me').set('Authorization', 'Bearer not.a.jwt');
     expectProblem(e, 401, 'UNAUTHORIZED');
     expect(JSON.stringify(e.body)).not.toMatch(/at .*\.ts|node_modules|stack/i);
@@ -60,7 +65,7 @@ describe('security review (OWASP ASVS L2 items) and rate-limit audit', () => {
         ...Object.fromEntries(CASHFREE_REQUIRED_ENV.map((k) => [k, 'cf-not-real'])),
         ADAPTER_MODE: 'live',
         CORS_ORIGINS: 'https://app.example.in',
-        GUPSHUP_USERNAME: 'kv-sms',
+        GUPSHUP_USERNAME: 'whistleup-sms',
         GUPSHUP_PASSWORD: 'not-a-real-password',
       });
       expect(() => assertProductionConfig()).not.toThrow();

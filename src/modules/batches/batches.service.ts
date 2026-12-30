@@ -118,7 +118,7 @@ export class BatchesService {
     if (minAge < 18 && !coach.police_verified) {
       throw new AppError(
         'POLICE_VERIFICATION_REQUIRED',
-        'Batches open to players under 18 need a police verification certificate approved by KhelVeer',
+        'Batches open to players under 18 need a police verification certificate approved by WhistleUp',
         422,
         [{ field: 'minAge', message: 'police verification required for under-18 batches' }],
       );

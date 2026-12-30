@@ -114,7 +114,7 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
 
     // invoice: numbered per financial year, GST wording, signed redirect, PDF bytes
     const inv = await ctx.prisma.invoices.findUniqueOrThrow({ where: { payment_id: o.body.paymentId } });
-    expect(inv.number).toMatch(/^KV\/\d{4}-\d{2}\/\d{6}$/);
+    expect(inv.number).toMatch(/^WU\/\d{2}-\d{2}\/\d{6}$/);
     const red = await ctx.http().get(`/v1/invoices/${after.invoiceId}/pdf`).set(a.auth).expect(302);
     expectContract(red, '/invoices/{invoiceId}/pdf', 'get');
     const pdf = await request(ctx.app.getHttpServer())

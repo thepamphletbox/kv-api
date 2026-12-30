@@ -49,7 +49,9 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
     });
     expect(r.sent.sort()).toEqual(['INBOX', 'PUSH', 'SMS']);
     expect(push.outbox.some((o) => o.tokens.includes(u.token) && o.msg.title === 'You are verified')).toBe(true);
-    expect(sms.outbox.some((o) => o.phoneE164 === `+91${u.phone}` && o.templateId === 'KV_COACH_VERIFIED')).toBe(true);
+    expect(sms.outbox.some((o) => o.phoneE164 === `+91${u.phone}` && o.templateId === 'WHISTLEUP_COACH_VERIFIED')).toBe(
+      true,
+    );
     const wa0 = wa.outbox.length;
     await svc.notify({ userId: u.userId, event: 'RENEWAL_DUE', title: 'Renewal due', body: 'x' });
     expect(wa.outbox.length).toBe(wa0); // not opted in

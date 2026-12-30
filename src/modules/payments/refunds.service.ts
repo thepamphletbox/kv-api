@@ -150,7 +150,7 @@ export class RefundsService implements OnModuleInit {
         event: 'REFUND_REQUESTED',
         title: 'Refund request',
         body: `A student asked for a refund for ${e.batches.title}. Decide within ${COACH_WINDOW_HOURS} hours.`,
-        deepLink: `khelveer://refunds/${id}`,
+        deepLink: `whistleup://refunds/${id}`,
       });
     }
     return this.dto(id);
@@ -197,7 +197,7 @@ export class RefundsService implements OnModuleInit {
       event: 'REFUND_PROCESSED',
       title: 'Refund on its way',
       body: `${inr(amount)} is being refunded to your original payment method.`,
-      deepLink: r.payments.enrolment_id ? `khelveer://enrolments/${r.payments.enrolment_id}` : undefined,
+      deepLink: r.payments.enrolment_id ? `whistleup://enrolments/${r.payments.enrolment_id}` : undefined,
     });
     // a refunded enrolment ends now and frees its seat (AUTO refunds for lost seats and batch-closure refunds keep the enrolment as is)
     if (r.payments.enrolment_id && !['AUTO:', 'BATCH_CLOSED'].some((x) => (r.reason ?? '').startsWith(x)))
@@ -241,7 +241,7 @@ export class RefundsService implements OnModuleInit {
           event: 'REFUND_DECISION',
           title: 'Refund declined',
           body: d.note ? `Your refund request was declined: ${d.note}` : 'Your refund request was declined.',
-          deepLink: r.payments.enrolment_id ? `khelveer://enrolments/${r.payments.enrolment_id}` : undefined,
+          deepLink: r.payments.enrolment_id ? `whistleup://enrolments/${r.payments.enrolment_id}` : undefined,
         });
     } else {
       const already = await this.prisma.refunds.aggregate({

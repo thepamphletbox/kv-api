@@ -153,7 +153,7 @@ describe('Phase 2 friendly matches: setup, scoring, undo, commentary, confirm, r
       ],
     }).expect(201);
     const link = d.body.slots.find((s: any) => s.invitePhoneMasked);
-    expect(link.inviteUrl).toMatch(/^https:\/\/whistleup\.app\/m\//);
+    expect(link.inviteUrl).toMatch(/^https:\/\/whistleup\.in\/m\//);
     expect(link.invitePhoneMasked).not.toContain(phone);
     const token = link.inviteUrl.split('/m/')[1];
     const newbie = await login(ctx, phone);

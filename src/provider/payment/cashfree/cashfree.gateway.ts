@@ -195,7 +195,7 @@ export class CashfreeGateway implements PaymentGateway {
       res = await this.pg('POST', path, {
         refund_amount: rupees(r.amountPaise),
         refund_id: refundId,
-        refund_note: 'Whistle-Up refund',
+        refund_note: 'WhistleUp refund',
       });
       // Already created (a retry): read it back instead of refunding twice
       if (res.status === 409) res = await this.pg('GET', `${path}/${refundId}`);
@@ -213,7 +213,7 @@ export class CashfreeGateway implements PaymentGateway {
   // ---------- payout accounts (penny-drop) ----------
   async createFundAccount(coachId: string, t: PayoutTarget, holderName: string): Promise<FundAccount> {
     const key = t.method === 'UPI' ? t.upiId.toLowerCase() : `${t.accountNumber}:${t.ifsc.toUpperCase()}`;
-    const beneficiaryId = `kv_${createHash('sha256').update(`${coachId}:${key}`).digest('hex').slice(0, 30)}`;
+    const beneficiaryId = `whistleup_${createHash('sha256').update(`${coachId}:${key}`).digest('hex').slice(0, 30)}`;
     const mode = t.method === 'UPI' ? 'upi' : 'banktransfer';
     const name = t.method === 'BANK' ? t.accountName : holderName;
     const verified =
@@ -286,7 +286,7 @@ export class CashfreeGateway implements PaymentGateway {
     try {
       r = await this.payoutApi('POST', '/beneficiary', {
         beneficiary_id: beneficiaryId,
-        beneficiary_name: cleanName(name, true) || 'Whistle Up Coach',
+        beneficiary_name: cleanName(name, true) || 'WhistleUp Coach',
         beneficiary_instrument_details:
           t.method === 'UPI'
             ? { vpa: t.upiId }
@@ -312,7 +312,7 @@ export class CashfreeGateway implements PaymentGateway {
         transfer_currency: 'INR',
         transfer_mode: mode,
         beneficiary_details: { beneficiary_id: beneficiaryId },
-        transfer_remarks: 'Whistle-Up payout',
+        transfer_remarks: 'WhistleUp payout',
       });
     } catch (e) {
       // No answer: the transfer may exist. Keep it in flight; the webhook settles it. Never resend.

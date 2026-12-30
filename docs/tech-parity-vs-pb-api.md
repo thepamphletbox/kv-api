@@ -1,6 +1,6 @@
 # kv-api vs pb-api: technology parity report
 
-As of 2026-12-14. Compares `kv-api` (KhelVeer, commit 12a0640) with `pb-api` (PamphletBox, commit 9890659), from each repo's source, manifests, Dockerfiles and CI workflows. Only open gaps are listed.
+As of 2026-12-14. Compares `kv-api` (WhistleUp, commit 12a0640) with `pb-api` (PamphletBox, commit 9890659), from each repo's source, manifests, Dockerfiles and CI workflows. Only open gaps are listed.
 
 ## Summary
 
@@ -15,7 +15,7 @@ kv-api is at parity with or ahead of pb-api on runtime, framework and tooling ve
 | CD | Image to GHCR on `main`; no deploy job | GHCR, then ECR, then EC2 deploy with manual `prod` approval and OIDC to AWS | Partial |
 | Infrastructure as code | Local compose only | `pb-terraform`, Caddy, production compose | Missing |
 | Deployment runbook | None | `docs/deployment-prod.md` | Missing |
-| UPI AutoPay and KYC | Cashfree is live for orders, refunds, penny-drop and payouts; UPI AutoPay needs the in-app mandate authorisation; KYC (OQ-3) is mock | No AutoPay; no KYC provider | kv ahead on scope, AutoPay pending |
+| UPI AutoPay and KYC | Cashfree is live for orders, refunds, penny-drop and payouts; UPI AutoPay needs the in-app mandate authorisation; KYC (OQ-3) is mock | No AutoPay; no KYC provider | kv-api ahead on scope, AutoPay pending |
 | Database metrics | No connection-pool metrics | Pool metrics over OTLP | Behind |
 | Migration rollback | Forward-only (Prisma) | Down-migrations with rollback scripts | Behind |
 
@@ -23,7 +23,7 @@ kv-api is at parity with or ahead of pb-api on runtime, framework and tooling ve
 
 Ordered by risk to a production launch.
 
-1. **Choose the production target and add a deploy job.** Add it after `publish-image` in `ci.yml`, with an approval gate and OIDC, as pb-api does. The job runs `./node_modules/.bin/prisma migrate deploy` from the new image, then replaces the API and worker containers. Add infrastructure to `pb-terraform` or a new kv-terraform, and write the deployment runbook.
+1. **Choose the production target and add a deploy job.** Add it after `publish-image` in `ci.yml`, with an approval gate and OIDC, as pb-api does. The job runs `./node_modules/.bin/prisma migrate deploy` from the new image, then replaces the API and worker containers. Add infrastructure to `pb-terraform` or a new whistleup-terraform, and write the deployment runbook.
 2. **Add Prisma connection-pool metrics**, with production dashboards and alerts.
 3. **Smaller items.** Add ESLint import rules and a TypeScript 7 native type-check as pb-api has. UPI AutoPay on Cashfree Subscriptions needs kv-app's mandate authorisation screen; KYC waits on OQ-3. Prisma migrations stay forward-only by design: undo with a new migration.
 

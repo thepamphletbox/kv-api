@@ -278,7 +278,7 @@ export class SlotsService {
         event: 'BOOKING_CANCELLED_BY_COACH',
         title: '1-on-1 session cancelled',
         body: `Your coach is unavailable: ${b.reason}`,
-        deepLink: `khelveer://bookings/${bk.id}`,
+        deepLink: `whistleup://bookings/${bk.id}`,
       });
     }
     return { cancelledSessionIds: sessions.map((s) => s.id), blockedSlotIds: hit.map((s) => s.id) };

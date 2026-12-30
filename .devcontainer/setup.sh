@@ -42,6 +42,6 @@ cat <<'EOF'
 Dev container ready.
   API:     pnpm start:dev           -> http://localhost:3200/v1/docs
   Worker:  pnpm worker:dev
-  Tests:   pnpm test                (uses its own khelveer_test database)
+  Tests:   pnpm test                (uses its own whistleup_test database)
   Demo:    pnpm seed:all            (all demo data; logins in docs/AUTH_API.md, OTP 123456)
 EOF
