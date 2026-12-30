@@ -38,6 +38,8 @@ RUN pnpm exec prisma generate
 # nest build (tsc builder, as pb-api), src/ only: seeds run through ts-node, never from dist
 COPY tsconfig*.json nest-cli.json ./
 COPY src ./src
+# Default app config, imported by src/modules/admin/admin-config.service.ts
+COPY seed/data/config.json ./seed/data/config.json
 RUN pnpm build
 
 # --- Runtime -----------------------------------------------------------------
@@ -57,6 +59,8 @@ COPY --chown=node:node package.json ./
 COPY --chown=node:node prisma ./prisma
 # The API contract, served at /v1/docs (src/common/spec-paths.ts looks for spec/api/openapi.yaml)
 COPY --chown=node:node spec ./spec
+# dist/ loads the default app config from here at start-up
+COPY --chown=node:node seed/data/config.json ./seed/data/config.json
 
 # Run as the image's unprivileged user, not root
 USER node

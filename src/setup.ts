@@ -12,7 +12,11 @@ export function securityHeaders() {
     res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
     res.setHeader('Permissions-Policy', 'geolocation=(), camera=(), microphone=()');
     if (!String(req.path).includes('/docs'))
-      res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      // form-action, base-uri and frame-ancestors don't fall back to default-src
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      );
     if (env.isProd) res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     if (!String(req.path).includes('/files/')) res.setHeader('Cache-Control', 'no-store'); // API data is per-user
     next();

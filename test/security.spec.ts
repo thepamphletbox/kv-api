@@ -29,6 +29,7 @@ describe('security review (OWASP ASVS L2 items) and rate-limit audit', () => {
     expect(r.headers['x-frame-options']).toBe('DENY');
     expect(r.headers['referrer-policy']).toBe('no-referrer');
     expect(r.headers['content-security-policy']).toContain("default-src 'none'");
+    expect(r.headers['content-security-policy']).toContain("form-action 'none'");
     expect(r.headers['cache-control']).toBe('no-store');
     expect(r.headers['x-powered-by']).toBeUndefined();
     const e = await ctx.http().get('/v1/me').set('Authorization', 'Bearer not.a.jwt');
