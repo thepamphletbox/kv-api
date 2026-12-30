@@ -32,6 +32,10 @@ describe('security review (OWASP ASVS L2 items) and rate-limit audit', () => {
     expect(r.headers['content-security-policy']).toContain("form-action 'none'");
     expect(r.headers['cache-control']).toBe('no-store');
     expect(r.headers['x-powered-by']).toBeUndefined();
+    // outside /v1 too: same headers and problem+json, not Express's HTML 404
+    const root = await ctx.http().get('/robots.txt');
+    expectProblem(root, 404, 'NOT_FOUND');
+    expect(root.headers['content-security-policy']).toBe(r.headers['content-security-policy']);
     const e = await ctx.http().get('/v1/me').set('Authorization', 'Bearer not.a.jwt');
     expectProblem(e, 401, 'UNAUTHORIZED');
     expect(JSON.stringify(e.body)).not.toMatch(/at .*\.ts|node_modules|stack/i);

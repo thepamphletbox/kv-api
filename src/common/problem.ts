@@ -96,6 +96,27 @@ export function zodToErrors(e: ZodError): FieldError[] {
   return e.issues.map((i) => ({ field: i.path.join('.'), message: i.message }));
 }
 
+/** Writes the problem+json response (RFC 9457) */
+export function sendProblem(
+  req: any,
+  res: any,
+  status: number,
+  code: ErrorCode,
+  detail?: string,
+  errors?: FieldError[],
+) {
+  const body = {
+    type: `https://api.whistleup.in/problems/${code.toLowerCase().replace(/_/g, '-')}`,
+    title: TITLES[status] ?? 'Error',
+    status,
+    detail,
+    code,
+    ...(errors ? { errors } : {}),
+    ...(req?.id ? { requestId: req.id } : {}),
+  };
+  res.status(status).type('application/problem+json').send(JSON.stringify(body));
+}
+
 @Catch()
 export class ProblemFilter implements ExceptionFilter {
   private readonly logger = new Logger('Problem');
@@ -158,15 +179,6 @@ export class ProblemFilter implements ExceptionFilter {
       span?.setStatus({ code: SpanStatusCode.ERROR });
     }
 
-    const body = {
-      type: `https://api.whistleup.in/problems/${code.toLowerCase().replace(/_/g, '-')}`,
-      title: TITLES[status] ?? 'Error',
-      status,
-      detail,
-      code,
-      ...(errors ? { errors } : {}),
-      ...(req?.id ? { requestId: req.id } : {}),
-    };
-    res.status(status).type('application/problem+json').send(JSON.stringify(body));
+    sendProblem(req, res, status, code, detail, errors);
   }
 }
