@@ -55,7 +55,7 @@ kv-kit's `spec/` is read-only from here, except `openapi.yaml` for contract chan
 
 ## Database
 
-- PostgreSQL 16 with PostGIS, through Prisma 6. `prisma/migrations/` is the source of truth. See `prisma/README.md`.
+- PostgreSQL 18 with PostGIS, through Prisma 6. `prisma/migrations/` is the source of truth. See `prisma/README.md`.
 - **Every schema change is a new numbered SQL migration**: `pnpm migration:create <short_name>` makes `00NN_<short_name>/migration.sql`. Never edit one that exists. Then `pnpm migration:run`, update `schema.prisma` and `pnpm prisma:generate`.
 - Migrations are forward-only (Prisma has no down migrations). Write them additive, with backfills in the same file.
 

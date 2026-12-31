@@ -32,7 +32,7 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 
 | Tool | Version | Used for | Docs |
 | --- | --- | --- | --- |
-| PostgreSQL + PostGIS | 16 + 3.4 | Main store | https://www.postgresql.org/docs/16/ |
+| PostgreSQL + PostGIS | 18 + 3 (CI image: 3.6) | Main store | https://www.postgresql.org/docs/18/ |
 | Prisma (client and CLI) | 6.19 | ORM, `migrate deploy`, `db pull` | https://www.prisma.io/docs |
 | pg | 8.23 | Test setup (create and drop the test DB) | https://node-postgres.com/ |
 

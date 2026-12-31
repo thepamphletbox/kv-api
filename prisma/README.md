@@ -1,6 +1,6 @@
 # Database migrations
 
-kv-api uses PostgreSQL 16 with PostGIS, through Prisma 6. The SQL files in `prisma/migrations/` are the source of truth for the schema. `schema.prisma` describes the same schema for the Prisma client.
+kv-api uses PostgreSQL 18 with PostGIS, through Prisma 6. The SQL files in `prisma/migrations/` are the source of truth for the schema. `schema.prisma` describes the same schema for the Prisma client.
 
 ## Where the schema came from
 

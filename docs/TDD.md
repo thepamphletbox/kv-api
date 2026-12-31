@@ -30,7 +30,7 @@ Two processes run from one image and one codebase:
 - **API** (`node dist/main.js`): NestJS 12 on Express, Node 26.13.1, TypeScript 6, global prefix `/v1`.
 - **Worker** (`node dist/worker.js`): a Nest application context with three BullMQ workers: `system` (ping), `scheduled` (cron jobs) and `notifications` (delayed delivery).
 
-Both use PostgreSQL 16 (Prisma 6) and Redis. Redis holds OTPs, rate-limit counters and BullMQ queues, all under `REDIS_PREFIX` (default `whistleup:`). Files go to S3-compatible storage (MinIO locally) through presigned URLs. Both send traces, logs and metrics over OTLP when an endpoint is set (§10).
+Both use PostgreSQL 18 (Prisma 6) and Redis. Redis holds OTPs, rate-limit counters and BullMQ queues, all under `REDIS_PREFIX` (default `whistleup:`). Files go to S3-compatible storage (MinIO locally) through presigned URLs. Both send traces, logs and metrics over OTLP when an endpoint is set (§10).
 
 ## 2. Request pipeline
 
@@ -91,7 +91,7 @@ See `docs/AUTH_API.md` for the endpoints.
 
 ## 6. Data layer
 
-- PostgreSQL 16 with PostGIS; Prisma 6 client; 86 models.
+- PostgreSQL 18 with PostGIS; Prisma 6 client; 86 models.
 - 20 forward-only SQL migrations. `0001_init` is `../kv-kit/spec/db/schema.sql` verbatim (D-02); `schema.prisma` comes from `prisma db pull`. See `prisma/README.md`.
 - Ids are UUIDv7. Timestamps are `timestamptz`.
 - State columns use Postgres enums or `text` with `CHECK` constraints.
