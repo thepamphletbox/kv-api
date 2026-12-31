@@ -1,5 +1,5 @@
 # kv-api dev container: the app container plus the services kv-api needs.
-# Same images as CI (.github/workflows/pr.yml) and kv-kit's local stack.
+# Same Postgres and Redis majors as CI (.github/workflows/pr.yml).
 # No host ports are published, so this never clashes with kv-kit's stack
 # (5544, 6390); devcontainer.json forwards what you need.
 
@@ -45,13 +45,17 @@ services:
         condition: service_started
 
   postgres:
-    image: postgis/postgis:16-3.4
+    build:
+      context: ./postgres
     environment:
       POSTGRES_DB: whistleup
       POSTGRES_USER: whistleup
       POSTGRES_PASSWORD: whistleup-dev
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # Postgres 18 keeps its data in /var/lib/postgresql/18/docker, so the
+      # volume mounts one level up. Versioned name: a data folder from another
+      # major won't start, and the old volume is left untouched.
+      - postgres18_data:/var/lib/postgresql
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U whistleup -d whistleup']
       interval: 5s
@@ -79,5 +83,5 @@ services:
 volumes:
   node_modules:
   lgtm_data:
-  postgres_data:
+  postgres18_data:
   redis_data:

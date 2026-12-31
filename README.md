@@ -1,6 +1,6 @@
 # kv-api: WhistleUp Phase 1 backend
 
-NestJS 12 + TypeScript 6 (strict) on Node 26.13.1, PostgreSQL 16 (Prisma 6), Redis (BullMQ, rate limits, OTP), S3-compatible storage,
+NestJS 12 + TypeScript 6 (strict) on Node 26.13.1, PostgreSQL 18 (Prisma 6), Redis (BullMQ, rate limits, OTP), S3-compatible storage,
 OpenTelemetry (traces, logs, metrics over OTLP). External services are live by default (Gupshup, Meta WhatsApp, Expo, S3, Cashfree); set `ADAPTER_MODE=mock` for local work
 without provider keys (OTP is always `123456`, payments complete through `/v1/_dev/payments/{id}/succeed`). Tests always use the mocks.
 Requirements live in [kv-kit](../kv-kit/spec/README.md), beside this repo.
@@ -16,7 +16,7 @@ Or use the dev container (next section), which does all of this for you.
 5. `pnpm start:dev` (API on :3200, docs at `/v1/docs`) and `pnpm worker:dev` (BullMQ worker with reload). Script list: [docs/TOOLS_REFERENCE.md](docs/TOOLS_REFERENCE.md).
 
 ## Dev container
-Open the folder in VS Code and choose **Reopen in Container** (Dev Containers extension). It starts Node 26, Postgres+PostGIS 16, Redis 7 and a local Grafana stack (traces, logs, metrics on port 3000), then runs `.devcontainer/setup.sh`: `pnpm install --frozen-lockfile`, Prisma client, migrations, `seed:ref`, `seed:admin` and gitleaks. Start the API with `pnpm start:dev` (port 3200 is forwarded). The container sets its own `DATABASE_URL` and `REDIS_URL`, publishes no host ports (no clash with kv-kit's stack on 5544/6390), and keeps its Linux `node_modules` in a volume so the host's copy is untouched. Keep `kv-kit` beside `kv-api`: the parent folder is mounted so `../kv-kit` resolves.
+Open the folder in VS Code and choose **Reopen in Container** (Dev Containers extension). It starts Node 26, Postgres 18 with PostGIS, Redis 7 and a local Grafana stack (traces, logs, metrics on port 3000), then runs `.devcontainer/setup.sh`: `pnpm install --frozen-lockfile`, Prisma client, migrations, `seed:ref`, `seed:admin` and gitleaks. Start the API with `pnpm start:dev` (port 3200 is forwarded). The container sets its own `DATABASE_URL` and `REDIS_URL`, publishes no host ports (no clash with kv-kit's stack on 5544/6390), and keeps its Linux `node_modules` in a volume so the host's copy is untouched. Keep `kv-kit` beside `kv-api`: the parent folder is mounted so `../kv-kit` resolves.
 
 ## Tests
 `pnpm test` runs unit + integration tests (391 today); `pnpm test:cov` adds coverage and fails below the threshold in `jest.config.js`. Integration tests use their own database `whistleup_test` (created and migrated
