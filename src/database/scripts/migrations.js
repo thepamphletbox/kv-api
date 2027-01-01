@@ -36,7 +36,12 @@ const files = () =>
     .filter((f) => f.endsWith('.js'))
     .sort();
 
-const load = (file) => require(path.join(migrationsPath, file));
+/** Loads a migration by name, and only one that is in the migrations folder: names also come from "SequelizeMeta". */
+function load(file) {
+  if (!files().includes(file)) throw new Error(`no migration file named ${file}`);
+  // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal
+  return require(path.join(migrationsPath, file));
+}
 
 /** Runs `work` on its own connection, closes it, and exits 1 with the reason if it fails. */
 async function withDatabase(title, work) {

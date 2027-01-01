@@ -26,6 +26,9 @@ export function databaseOptions(databaseUrl = env.databaseUrl): Options & { mode
   registerColumnParsers();
   if (!databaseUrl) throw new Error('DATABASE_URL is not set');
   const url = new URL(databaseUrl);
+  // TLS comes from the connection string (sslOptions above). The rule accepts only a literal `ssl`
+  // setting, which would also force TLS on the local and CI Postgres.
+  // nosemgrep: javascript.sequelize.security.audit.sequelize-enforce-tls.sequelize-enforce-tls
   return {
     dialect: 'postgres',
     host: url.hostname,
