@@ -19,7 +19,7 @@ x-image: &image
 services:
   migrate:
     <<: *image
-    command: ['./node_modules/.bin/prisma', 'migrate', 'deploy']
+    command: ['node', 'src/database/scripts/run-migrations.js']
     restart: 'no'
 
   api:

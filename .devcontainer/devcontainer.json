@@ -31,7 +31,6 @@
         "anthropic.claude-code",
         "dbaeumer.vscode-eslint",
         "esbenp.prettier-vscode",
-        "Prisma.prisma",
         "Orta.vscode-jest",
         "redhat.vscode-yaml",
         "42Crunch.vscode-openapi",

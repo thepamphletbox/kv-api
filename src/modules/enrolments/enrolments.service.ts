@@ -1,11 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, QueryTypes, UniqueConstraintError } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AppConfig } from '../../common/app-config.service';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { AppError } from '../../common/problem';
-import { PrismaService } from '../../common/prisma.service';
 import { parse } from '../../common/validation';
 import { checkEligibility } from '../../domain/eligibility';
 import { seatsLeft } from '../../domain/seats';
@@ -16,6 +18,18 @@ import { dateStr } from '../me/presenters';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PlayersService } from '../players/players.service';
 import { cycleFor, planAllowed, priceFor, Plan } from './pricing';
+import {
+  Attendance,
+  Batch,
+  City,
+  Coach,
+  CoachSport,
+  Enrolment,
+  Favourite,
+  Player,
+  Review,
+  Session,
+} from '../../models';
 
 const createSchema = z.object({
   batchId: z.string().uuid(),
@@ -45,7 +59,14 @@ const MAX_START_AHEAD_DAYS = 60;
 @Injectable()
 export class EnrolmentsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Attendance) private readonly attendanceModel: typeof Attendance,
+    @InjectModel(Batch) private readonly batchModel: typeof Batch,
+    @InjectModel(CoachSport) private readonly coachSportModel: typeof CoachSport,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Favourite) private readonly favouriteModel: typeof Favourite,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(Review) private readonly reviewModel: typeof Review,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly cfg: AppConfig,
     private readonly players: PlayersService,
@@ -58,16 +79,19 @@ export class EnrolmentsService {
   async create(user: AuthUser, body: unknown) {
     const b = parse(createSchema, body);
     await this.expireDue();
-    const player = await this.prisma.players.findFirst({
+    const player = await this.playerModel.findOne({
       where: { id: b.playerId, owner_user_id: user.id, deleted_at: null },
     });
     if (!player) throw new AppError('NOT_FOUND', 'Player not found', 404);
-    const batch = await this.prisma.batches.findUnique({ where: { id: b.batchId }, include: { coaches: true } });
+    const batch = await this.batchModel.findOne({
+      where: { id: b.batchId },
+      include: [{ model: Coach, as: 'coaches' }],
+    });
     if (!batch) throw new AppError('NOT_FOUND', 'Batch not found', 404);
     if (batch.coaches.user_id === user.id) throw new AppError('FORBIDDEN', 'You cannot enrol in your own batch', 403);
     if (batch.status !== 'ACTIVE') throw new AppError('VALIDATION_FAILED', 'This batch is not open for enrolment', 422);
-    const cs = await this.prisma.coach_sports.findUnique({
-      where: { coach_id_sport_code: { coach_id: batch.coach_id, sport_code: batch.sport_code } },
+    const cs = await this.coachSportModel.findOne({
+      where: { coach_id: batch.coach_id, sport_code: batch.sport_code },
     });
     if (cs?.status !== 'VERIFIED')
       throw new AppError('COACH_NOT_VERIFIED', 'This coach is not verified for this sport yet', 422);
@@ -106,8 +130,8 @@ export class EnrolmentsService {
         { field: 'startDate', message: 'too late' },
       ]);
 
-    const live = await this.prisma.enrolments.findFirst({
-      where: { batch_id: batch.id, player_id: player.id, status: { in: [...LIVE] } },
+    const live = await this.enrolmentModel.findOne({
+      where: { batch_id: batch.id, player_id: player.id, status: { [Op.in]: [...LIVE] } },
     });
     if (live)
       throw new AppError(
@@ -122,14 +146,19 @@ export class EnrolmentsService {
     const id = newId();
     let outcome: 'HELD' | 'WAITLISTED' | 'FREE';
     try {
-      outcome = await this.prisma.$transaction(async (tx) => {
-        await tx.$executeRaw`SELECT id FROM batches WHERE id = ${batch.id}::uuid FOR UPDATE`; // BR-19: serialise seat counting per batch
+      outcome = await this.sequelize.transaction(async (tx) => {
+        await this.sequelize.query('SELECT id FROM batches WHERE id = $1::uuid FOR UPDATE', {
+          bind: [batch.id],
+          type: QueryTypes.SELECT,
+          transaction: tx,
+        }); // BR-19: serialise seat counting per batch
         const [rows, waiting] = await Promise.all([
-          tx.enrolments.findMany({
-            where: { batch_id: batch.id, status: { in: [...SEAT] } },
-            select: { status: true, hold_expires_at: true },
+          this.enrolmentModel.findAll({
+            attributes: ['status', 'hold_expires_at'],
+            where: { batch_id: batch.id, status: { [Op.in]: [...SEAT] } },
+            transaction: tx,
           }),
-          tx.enrolments.count({ where: { batch_id: batch.id, status: 'WAITLISTED' } }),
+          this.enrolmentModel.count({ where: { batch_id: batch.id, status: 'WAITLISTED' }, transaction: tx }),
         ]);
         const left = seatsLeft(
           batch.capacity,
@@ -147,8 +176,8 @@ export class EnrolmentsService {
         };
         if (left > 0 && waiting === 0) {
           const free = totalPaise === 0;
-          await tx.enrolments.create({
-            data: {
+          await this.enrolmentModel.create(
+            {
               ...base,
               status: free ? 'ACTIVE' : 'PENDING_PAYMENT',
               hold_expires_at: free ? null : new Date(now.getTime() + holdMin * 60_000),
@@ -156,19 +185,18 @@ export class EnrolmentsService {
               cycle_end: cyc.cycleEnd ? new Date(`${cyc.cycleEnd}T00:00:00Z`) : null,
               sessions_remaining: cyc.sessions,
             },
-          });
+            { transaction: tx },
+          );
           return free ? 'FREE' : 'HELD';
         }
         if (!b.joinWaitlistIfFull) throw new AppError('SEAT_UNAVAILABLE', 'This batch is full', 409);
         const maxPos =
-          (
-            await tx.enrolments.aggregate({
-              where: { batch_id: batch.id, status: 'WAITLISTED' },
-              _max: { waitlist_position: true },
-            })
-          )._max.waitlist_position ?? 0;
-        await tx.enrolments.create({
-          data: {
+          (await this.enrolmentModel.max<number | null, any>('waitlist_position', {
+            where: { batch_id: batch.id, status: 'WAITLISTED' },
+            transaction: tx,
+          })) ?? 0;
+        await this.enrolmentModel.create(
+          {
             ...base,
             status: 'WAITLISTED',
             waitlist_position: maxPos + 1,
@@ -176,11 +204,12 @@ export class EnrolmentsService {
             cycle_end: cyc.cycleEnd ? new Date(`${cyc.cycleEnd}T00:00:00Z`) : null,
             sessions_remaining: cyc.sessions,
           },
-        });
+          { transaction: tx },
+        );
         return 'WAITLISTED';
       });
     } catch (e: any) {
-      if (e?.code === 'P2002')
+      if (e instanceof UniqueConstraintError)
         throw new AppError(
           'ALREADY_ENROLLED',
           'This player already has an enrolment or waitlist spot in this batch',
@@ -195,20 +224,28 @@ export class EnrolmentsService {
   // ---------- payment hook ----------
   /** Called once payment is captured (BE-24) or directly for free enrolments. Idempotent. */
   async confirm(enrolmentId: string): Promise<void> {
-    const e = await this.prisma.enrolments.findUnique({ where: { id: enrolmentId }, include: { batches: true } });
+    const e = await this.enrolmentModel.findOne({
+      where: { id: enrolmentId },
+      include: [{ model: Batch, as: 'batches' }],
+    });
     if (!e) throw new AppError('NOT_FOUND', 'Enrolment not found', 404);
     if (e.status === 'ACTIVE') return;
     const now = this.clock.now();
     if (!['PENDING_PAYMENT', 'OFFERED', 'EXPIRED', 'RENEWAL_DUE'].includes(e.status))
       throw new AppError('CONFLICT', `Cannot confirm an enrolment that is ${e.status}`, 409);
     const wasRenewal = e.status === 'RENEWAL_DUE';
-    await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT id FROM batches WHERE id = ${e.batch_id}::uuid FOR UPDATE`;
+    await this.sequelize.transaction(async (tx) => {
+      await this.sequelize.query('SELECT id FROM batches WHERE id = $1::uuid FOR UPDATE', {
+        bind: [e.batch_id],
+        type: QueryTypes.SELECT,
+        transaction: tx,
+      });
       if (e.status === 'EXPIRED') {
         // paid after the hold ran out: only if the seat is still free
-        const rows = await tx.enrolments.findMany({
-          where: { batch_id: e.batch_id, status: { in: [...SEAT] } },
-          select: { status: true, hold_expires_at: true },
+        const rows = await this.enrolmentModel.findAll({
+          attributes: ['status', 'hold_expires_at'],
+          where: { batch_id: e.batch_id, status: { [Op.in]: [...SEAT] } },
+          transaction: tx,
         });
         if (
           seatsLeft(
@@ -230,9 +267,8 @@ export class EnrolmentsService {
           sessions_remaining: c.sessions,
         };
       }
-      await tx.enrolments.update({
-        where: { id: e.id },
-        data: {
+      await this.enrolmentModel.update(
+        {
           status: 'ACTIVE',
           hold_expires_at: null,
           offer_expires_at: null,
@@ -240,16 +276,21 @@ export class EnrolmentsService {
           ...cycle,
           updated_at: now,
         },
-      });
+        { where: { id: e.id }, transaction: tx },
+      );
     });
     if (!wasRenewal) await this.activated(e.id);
     else await this.sessions.syncParticipants(e.batch_id, e.id);
   }
 
   private async activated(enrolmentId: string) {
-    const e = await this.prisma.enrolments.findUniqueOrThrow({
+    const e = await this.enrolmentModel.findOne({
       where: { id: enrolmentId },
-      include: { batches: { include: { coaches: true } }, players: true },
+      include: [
+        { model: Batch, as: 'batches', include: [{ model: Coach, as: 'coaches' }] },
+        { model: Player, as: 'players' },
+      ],
+      rejectOnEmpty: true,
     });
     await this.sessions.syncParticipants(e.batch_id, e.id);
     const name = `${e.players.first_name} ${e.players.last_name.charAt(0)}`;
@@ -275,14 +316,19 @@ export class EnrolmentsService {
     const now = this.clock.now();
     const hours = await this.cfg.get<number>('WAITLIST_OFFER_HOURS', 24);
     const offered: string[] = [];
-    await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT id FROM batches WHERE id = ${batchId}::uuid FOR UPDATE`;
-      const batch = await tx.batches.findUnique({ where: { id: batchId } });
+    await this.sequelize.transaction(async (tx) => {
+      await this.sequelize.query('SELECT id FROM batches WHERE id = $1::uuid FOR UPDATE', {
+        bind: [batchId],
+        type: QueryTypes.SELECT,
+        transaction: tx,
+      });
+      const batch = await this.batchModel.findOne({ where: { id: batchId }, transaction: tx });
       if (!batch || batch.status !== 'ACTIVE') return;
       for (;;) {
-        const rows = await tx.enrolments.findMany({
-          where: { batch_id: batchId, status: { in: [...SEAT] } },
-          select: { status: true, hold_expires_at: true },
+        const rows = await this.enrolmentModel.findAll({
+          attributes: ['status', 'hold_expires_at'],
+          where: { batch_id: batchId, status: { [Op.in]: [...SEAT] } },
+          transaction: tx,
         });
         if (
           seatsLeft(
@@ -292,27 +338,35 @@ export class EnrolmentsService {
           ) <= 0
         )
           break;
-        const next = await tx.enrolments.findFirst({
+        const next = await this.enrolmentModel.findOne({
           where: { batch_id: batchId, status: 'WAITLISTED' },
-          orderBy: [{ created_at: 'asc' }, { id: 'asc' }],
+          order: [
+            ['created_at', 'ASC'],
+            ['id', 'ASC'],
+          ],
+          transaction: tx,
         });
         if (!next) break;
-        await tx.enrolments.update({
-          where: { id: next.id },
-          data: {
+        await this.enrolmentModel.update(
+          {
             status: 'OFFERED',
             offer_expires_at: new Date(now.getTime() + hours * 3_600_000),
             waitlist_position: null,
             updated_at: now,
           },
-        });
+          { where: { id: next.id }, transaction: tx },
+        );
         offered.push(next.id);
       }
     });
     for (const id of offered) {
-      const e = await this.prisma.enrolments.findUniqueOrThrow({
+      const e = await this.enrolmentModel.findOne({
         where: { id },
-        include: { batches: true, players: true },
+        include: [
+          { model: Batch, as: 'batches' },
+          { model: Player, as: 'players' },
+        ],
+        rejectOnEmpty: true,
       });
       await this.notifications.notify({
         userId: e.enrolled_by_user_id,
@@ -329,17 +383,17 @@ export class EnrolmentsService {
 
   /** US-DISC-02: seat alerts are one-shot. Fired when a seat is free and nobody is waiting for it. */
   private async alertSeatOpen(batchId: string) {
-    const watchers = await this.prisma.favourites.findMany({
+    const watchers = await this.favouriteModel.findAll({
+      attributes: ['user_id', 'coach_id'],
       where: { seat_alert_batch_id: batchId },
-      select: { user_id: true, coach_id: true },
     });
     if (!watchers.length) return;
-    const batch = await this.prisma.batches.findUnique({ where: { id: batchId } });
+    const batch = await this.batchModel.findOne({ where: { id: batchId } });
     if (!batch || batch.status !== 'ACTIVE') return;
     const now = this.clock.now();
-    const rows = await this.prisma.enrolments.findMany({
-      where: { batch_id: batchId, status: { in: [...SEAT] } },
-      select: { status: true, hold_expires_at: true },
+    const rows = await this.enrolmentModel.findAll({
+      attributes: ['status', 'hold_expires_at'],
+      where: { batch_id: batchId, status: { [Op.in]: [...SEAT] } },
     });
     if (
       seatsLeft(
@@ -349,13 +403,13 @@ export class EnrolmentsService {
       ) <= 0
     )
       return;
-    if (await this.prisma.enrolments.count({ where: { batch_id: batchId, status: 'WAITLISTED' } })) return;
+    if (await this.enrolmentModel.count({ where: { batch_id: batchId, status: 'WAITLISTED' } })) return;
     for (const w of watchers) {
-      const r = await this.prisma.favourites.updateMany({
-        where: { user_id: w.user_id, coach_id: w.coach_id, seat_alert_batch_id: batchId },
-        data: { seat_alert_batch_id: null },
-      });
-      if (r.count)
+      const [rCount] = await this.favouriteModel.update(
+        { seat_alert_batch_id: null },
+        { where: { user_id: w.user_id, coach_id: w.coach_id, seat_alert_batch_id: batchId } },
+      );
+      if (rCount)
         await this.notifications.notify({
           userId: w.user_id,
           event: 'SEAT_OPENED',
@@ -371,48 +425,48 @@ export class EnrolmentsService {
     const now = this.clock.now();
     const today = istDateOf(now);
     const touched = new Set<string>();
-    const held = await this.prisma.enrolments.findMany({
+    const held = await this.enrolmentModel.findAll({
+      attributes: ['id', 'batch_id', 'status'],
       where: {
-        OR: [
-          { status: 'PENDING_PAYMENT', hold_expires_at: { lte: now } },
-          { status: 'OFFERED', offer_expires_at: { lte: now } },
+        [Op.or]: [
+          { status: 'PENDING_PAYMENT', hold_expires_at: { [Op.lte]: now } },
+          { status: 'OFFERED', offer_expires_at: { [Op.lte]: now } },
         ],
       },
-      select: { id: true, batch_id: true, status: true },
     });
     let expired = 0;
     for (const h of held) {
-      const r = await this.prisma.enrolments.updateMany({
-        where: { id: h.id, status: h.status },
-        data: { status: 'EXPIRED', hold_expires_at: null, offer_expires_at: null, updated_at: now },
-      });
-      expired += r.count;
+      const [rCount] = await this.enrolmentModel.update(
+        { status: 'EXPIRED', hold_expires_at: null, offer_expires_at: null, updated_at: now },
+        { where: { id: h.id, status: h.status } },
+      );
+      expired += rCount;
       touched.add(h.batch_id);
     }
-    const stopped = await this.prisma.enrolments.findMany({
+    const stopped = await this.enrolmentModel.findAll({
+      attributes: ['id', 'batch_id'],
       where: {
-        status: { in: ['ACTIVE', 'RENEWAL_DUE'] },
+        status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE'] },
         ends_at_cycle_end: true,
-        cycle_end: { lt: new Date(`${today}T00:00:00Z`) },
+        cycle_end: { [Op.lt]: new Date(`${today}T00:00:00Z`) },
       },
-      select: { id: true, batch_id: true },
     });
     let ended = 0;
     for (const s of stopped) {
-      const r = await this.prisma.enrolments.updateMany({
-        where: { id: s.id, status: { in: ['ACTIVE', 'RENEWAL_DUE'] } },
-        data: { status: 'CANCELLED', autopay_mandate_id: null, updated_at: now },
-      });
-      if (r.count) {
+      const [rCount] = await this.enrolmentModel.update(
+        { status: 'CANCELLED', autopay_mandate_id: null, updated_at: now },
+        { where: { id: s.id, status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE'] } } },
+      );
+      if (rCount) {
         ended += 1;
         touched.add(s.batch_id);
         await this.sessions.dropParticipants(s.id);
       }
     }
-    const waiting = await this.prisma.enrolments.findMany({
+    const waiting = await this.enrolmentModel.findAll({
+      attributes: ['batch_id'],
       where: { status: 'WAITLISTED' },
-      distinct: ['batch_id'],
-      select: { batch_id: true },
+      group: ['batch_id'],
     });
     waiting.forEach((w) => touched.add(w.batch_id));
     let offered = 0;
@@ -423,25 +477,28 @@ export class EnrolmentsService {
   // ---------- read / cancel ----------
   async list(user: AuthUser, query: Record<string, any>) {
     const q = parse(listSchema, query);
-    const mine = await this.prisma.players.findMany({
+    const mine = await this.playerModel.findAll({
+      attributes: ['id'],
       where: { owner_user_id: user.id, deleted_at: null },
-      select: { id: true },
     });
     const ids = mine.map((p) => p.id);
     if (q.playerId && !ids.includes(q.playerId)) throw new AppError('NOT_FOUND', 'Player not found', 404);
-    const rows = await this.prisma.enrolments.findMany({
-      where: { player_id: q.playerId ? q.playerId : { in: ids }, ...(q.status ? { status: q.status } : {}) },
-      orderBy: { created_at: 'desc' },
-      select: { id: true },
-      take: 200,
+    const rows = await this.enrolmentModel.findAll({
+      attributes: ['id'],
+      where: { player_id: q.playerId ? q.playerId : { [Op.in]: ids }, ...(q.status ? { status: q.status } : {}) },
+      order: [['created_at', 'DESC']],
+      limit: 200,
     });
     return Promise.all(rows.map((r) => this.dto(r.id)));
   }
 
   async get(user: AuthUser, id: string) {
-    const e = await this.prisma.enrolments.findUnique({
+    const e = await this.enrolmentModel.findOne({
       where: { id },
-      include: { players: true, batches: { include: { coaches: true } } },
+      include: [
+        { model: Player, as: 'players' },
+        { model: Batch, as: 'batches', include: [{ model: Coach, as: 'coaches' }] },
+      ],
     });
     const admin = user.roles.includes('PLATFORM_ADMIN');
     if (!e || !(e.players.owner_user_id === user.id || e.batches.coaches.user_id === user.id || admin))
@@ -452,26 +509,26 @@ export class EnrolmentsService {
 
   /** WAITLISTED/OFFERED/PENDING_PAYMENT: leave and release the seat. ACTIVE/RENEWAL_DUE: stop renewal, keep access until cycle end. */
   async cancel(user: AuthUser, id: string) {
-    const e = await this.prisma.enrolments.findUnique({ where: { id }, include: { players: true } });
+    const e = await this.enrolmentModel.findOne({ where: { id }, include: [{ model: Player, as: 'players' }] });
     if (!e || e.players.owner_user_id !== user.id) throw new AppError('NOT_FOUND', 'Enrolment not found', 404);
     const now = this.clock.now();
     if (['WAITLISTED', 'OFFERED', 'PENDING_PAYMENT'].includes(e.status)) {
-      const r = await this.prisma.enrolments.updateMany({
-        where: { id, status: e.status },
-        data: {
+      const [rCount] = await this.enrolmentModel.update(
+        {
           status: 'CANCELLED',
           hold_expires_at: null,
           offer_expires_at: null,
           waitlist_position: null,
           updated_at: now,
         },
-      });
-      if (r.count && e.status !== 'WAITLISTED') await this.promote(e.batch_id);
+        { where: { id, status: e.status } },
+      );
+      if (rCount && e.status !== 'WAITLISTED') await this.promote(e.batch_id);
     } else if (['ACTIVE', 'RENEWAL_DUE'].includes(e.status)) {
-      await this.prisma.enrolments.update({
-        where: { id },
-        data: { ends_at_cycle_end: true, autopay_mandate_id: null, updated_at: now },
-      });
+      await this.enrolmentModel.update(
+        { ends_at_cycle_end: true, autopay_mandate_id: null, updated_at: now },
+        { where: { id } },
+      );
     } else {
       throw new AppError('CONFLICT', `Cannot cancel an enrolment that is ${e.status}`, 409);
     }
@@ -479,23 +536,28 @@ export class EnrolmentsService {
   }
 
   async dto(id: string, viewer?: AuthUser) {
-    const e = await this.prisma.enrolments.findUniqueOrThrow({
+    const e = await this.enrolmentModel.findOne({
       where: { id },
-      include: { players: { include: { cities: true } }, batches: true },
+      include: [
+        { model: Player, as: 'players', include: [{ model: City, as: 'cities' }] },
+        { model: Batch, as: 'batches' },
+      ],
+      rejectOnEmpty: true,
     });
     const [batch, [player], attended, reviews, ahead] = await Promise.all([
       this.batches.dto(e.batch_id),
       this.players.dtos([e.players]),
-      this.prisma.attendance.count({
-        where: { player_id: e.player_id, status: 'PRESENT', sessions: { batch_id: e.batch_id } },
+      this.attendanceModel.count({
+        where: { player_id: e.player_id, status: 'PRESENT', '$sessions.batch_id$': e.batch_id },
+        include: [{ model: Session, as: 'sessions', attributes: [] }],
       }),
-      this.prisma.reviews.count({ where: { enrolment_id: id } }),
+      this.reviewModel.count({ where: { enrolment_id: id } }),
       e.status === 'WAITLISTED'
-        ? this.prisma.enrolments.count({
+        ? this.enrolmentModel.count({
             where: {
               batch_id: e.batch_id,
               status: 'WAITLISTED',
-              OR: [{ created_at: { lt: e.created_at } }, { created_at: e.created_at, id: { lt: e.id } }],
+              [Op.or]: [{ created_at: { [Op.lt]: e.created_at } }, { created_at: e.created_at, id: { [Op.lt]: e.id } }],
             },
           })
         : Promise.resolve(0),

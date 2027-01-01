@@ -1,5 +1,7 @@
+import { Op } from 'sequelize';
 import { createTestApp, login, testPhone, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { RefreshToken, User } from '../src/models';
 
 describe('auth (US-AUTH-01)', () => {
   let ctx: TestCtx;
@@ -50,12 +52,9 @@ describe('auth (US-AUTH-01)', () => {
     expectContract(res, '/auth/verify', 'post');
     expect(res.body.isNewUser).toBe(true);
     expect(res.body.expiresIn).toBe(900);
-    const stored = await ctx.prisma.refresh_tokens.findMany({
-      where: { token_hash: { not: res.body.refreshToken } },
-      take: 1,
-    });
+    const stored = await RefreshToken.findAll({ where: { token_hash: { [Op.ne]: res.body.refreshToken } }, limit: 1 });
     expect(stored.length).toBeGreaterThanOrEqual(0);
-    const row = await ctx.prisma.users.findUnique({ where: { phone_e164: `+91${phone}` } });
+    const row = await User.findOne({ where: { phone_e164: `+91${phone}` } });
     expect(row).not.toBeNull();
   });
 
@@ -106,7 +105,7 @@ describe('auth (US-AUTH-01)', () => {
 
   it('refresh tokens are stored hashed and expire after 30 days', async () => {
     const s = await login(ctx);
-    const rows = await ctx.prisma.refresh_tokens.findMany({ where: { token_hash: s.refreshToken } });
+    const rows = await RefreshToken.findAll({ where: { token_hash: s.refreshToken } });
     expect(rows).toHaveLength(0);
     const days = 30 * 86400_000;
     ctx.clock.freeze(new Date(Date.now() + days + 60_000));

@@ -1,14 +1,31 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
 import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { istDateOf } from '../../domain/time';
 import { dateStr } from '../me/presenters';
 import { PlayersService } from '../players/players.service';
 import { AssessmentsService } from './assessments.service';
 import { RatingsService } from './ratings.service';
+import {
+  Assessment,
+  Attendance,
+  Badge,
+  Batch,
+  City,
+  Coach,
+  Enrolment,
+  Player,
+  PlayerBadge,
+  PlayerRating,
+  Session,
+  SessionParticipant,
+  Sport,
+  User,
+} from '../../models';
 
 export const AGE_BANDS: { code: string; under: number | null }[] = [
   { code: 'U12', under: 12 },
@@ -24,7 +41,16 @@ export const bandOf = (age: number) => AGE_BANDS.find((b) => b.under == null || 
 @Injectable()
 export class PlayerSummaryService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Assessment) private readonly assessmentModel: typeof Assessment,
+    @InjectModel(Attendance) private readonly attendanceModel: typeof Attendance,
+    @InjectModel(City) private readonly cityModel: typeof City,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(PlayerBadge) private readonly playerBadgeModel: typeof PlayerBadge,
+    @InjectModel(PlayerRating) private readonly playerRatingModel: typeof PlayerRating,
+    @InjectModel(SessionParticipant) private readonly sessionParticipantModel: typeof SessionParticipant,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(User) private readonly userModel: typeof User,
     private readonly clock: Clock,
     private readonly players: PlayersService,
     private readonly ratings: RatingsService,
@@ -34,58 +60,63 @@ export class PlayerSummaryService {
 
   async get(user: AuthUser, playerId: string, sportCode: string) {
     const { player } = await this.players.access(user, playerId);
-    if (!(await this.prisma.sports.findUnique({ where: { code: sportCode } })))
+    if (!(await this.sportModel.findOne({ where: { code: sportCode } })))
       throw new AppError('NOT_FOUND', 'Sport not found', 404);
     const now = this.clock.now();
     const monthStart = new Date(`${istDateOf(now).slice(0, 7)}-01T00:00:00+05:30`);
     const [rating, attended, hasAssessment, latest, monthPresent, monthHeld, enrol, badges] = await Promise.all([
-      this.prisma.player_ratings.findUnique({
-        where: { player_id_sport_code: { player_id: playerId, sport_code: sportCode } },
-      }),
+      this.playerRatingModel.findOne({ where: { player_id: playerId, sport_code: sportCode } }),
       this.ratings.attendedCount(playerId, sportCode),
-      this.prisma.assessments.count({ where: { player_id: playerId, sport_code: sportCode } }),
+      this.assessmentModel.count({ where: { player_id: playerId, sport_code: sportCode } }),
       this.assessments.latestDto(playerId, sportCode),
-      this.prisma.attendance.count({
+      this.attendanceModel.count({
         where: {
           player_id: playerId,
           status: 'PRESENT',
-          sessions: { sport_code: sportCode, starts_at: { gte: monthStart, lte: now } },
+          '$sessions.sport_code$': sportCode,
+          '$sessions.starts_at$': { [Op.gte]: monthStart, [Op.lte]: now },
         },
+        include: [{ model: Session, as: 'sessions', attributes: [] }],
       }),
-      this.prisma.session_participants.count({
+      this.sessionParticipantModel.count({
         where: {
           player_id: playerId,
-          sessions: { sport_code: sportCode, status: { not: 'CANCELLED' }, starts_at: { gte: monthStart, lte: now } },
+          '$sessions.sport_code$': sportCode,
+          '$sessions.status$': { [Op.ne]: 'CANCELLED' },
+          '$sessions.starts_at$': { [Op.gte]: monthStart, [Op.lte]: now },
         },
+        include: [{ model: Session, as: 'sessions', attributes: [] }],
       }),
-      this.prisma.enrolments.findFirst({
+      this.enrolmentModel.findOne({
         where: {
           player_id: playerId,
-          batches: { sport_code: sportCode },
-          status: { in: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT'] },
+          '$batches.sport_code$': sportCode,
+          status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT'] },
         },
-        orderBy: { created_at: 'desc' },
-        include: { batches: { include: { coaches: true } } },
+        include: [{ model: Batch, as: 'batches', include: [{ model: Coach, as: 'coaches' }] }],
+        order: [['created_at', 'DESC']],
       }),
-      this.prisma.player_badges.findMany({
-        where: { player_id: playerId, OR: [{ sport_code: sportCode }, { sport_code: null }] },
-        include: { badges: true },
-        orderBy: { awarded_at: 'desc' },
+      this.playerBadgeModel.findAll({
+        where: { player_id: playerId, [Op.or]: [{ sport_code: sportCode }, { sport_code: null }] },
+        include: [{ model: Badge, as: 'badges' }],
+        order: [['awarded_at', 'DESC']],
       }),
     ]);
     let coach = enrol?.batches.coaches ?? null;
-    if (!coach && latest) coach = await this.prisma.coaches.findUnique({ where: { id: latest.coach.id } });
+    if (!coach && latest) coach = await this.coachModel.findOne({ where: { id: latest.coach.id } });
     const value = rating?.rating ?? null;
     const yearStart = new Date(`${istDateOf(now).slice(0, 4)}-01-01T00:00:00+05:30`);
     const [progressPrevious, progressMax, sessionsCompletedYtd] = await Promise.all([
       this.ratings.previousRating(playerId, sportCode),
       this.ratings.progressMax(),
-      this.prisma.attendance.count({
+      this.attendanceModel.count({
         where: {
           player_id: playerId,
           status: 'PRESENT',
-          sessions: { sport_code: sportCode, starts_at: { gte: yearStart, lte: now } },
+          '$sessions.sport_code$': sportCode,
+          '$sessions.starts_at$': { [Op.gte]: yearStart, [Op.lte]: now },
         },
+        include: [{ model: Session, as: 'sessions', attributes: [] }],
       }),
     ]);
     const rank = value == null ? null : await this.rank(player, sportCode, value, now);
@@ -129,24 +160,36 @@ export class PlayerSummaryService {
   private async rank(player: any, sportCode: string, rating: number, now: Date) {
     const cityId =
       player.city_id ??
-      (await this.prisma.users.findUnique({ where: { id: player.owner_user_id }, select: { city_id: true } }))?.city_id;
-    const city = cityId ? await this.prisma.cities.findUnique({ where: { id: cityId } }) : null;
+      (await this.userModel.findOne({ attributes: ['city_id'], where: { id: player.owner_user_id } }))?.city_id;
+    const city = cityId ? await this.cityModel.findOne({ where: { id: cityId } }) : null;
     if (!city) return null;
     const age = ageOn(dateStr(player.dob), now);
     const band = bandOf(age);
     const bornAfter =
       band.under == null ? new Date('1900-01-01') : new Date(now.getTime() - band.under * 365.25 * 86_400_000);
-    const better = await this.prisma.player_ratings.count({
+    const better = await this.playerRatingModel.count({
       where: {
         sport_code: sportCode,
-        rating: { gt: rating },
-        players: {
-          deleted_at: null,
-          gender: player.gender,
-          dob: { gt: bornAfter },
-          OR: [{ cities: { state: city.state } }, { cities: null, users: { cities: { state: city.state } } }],
-        },
+        rating: { [Op.gt]: rating },
+        '$players.deleted_at$': null,
+        '$players.gender$': player.gender,
+        '$players.dob$': { [Op.gt]: bornAfter },
+        [Op.or]: [
+          { '$players.cities.state$': city.state },
+          { '$players.city_id$': null, '$players.users.cities.state$': city.state },
+        ],
       },
+      include: [
+        {
+          model: Player,
+          as: 'players',
+          attributes: [],
+          include: [
+            { model: City, as: 'cities', attributes: [] },
+            { model: User, as: 'users', attributes: [], include: [{ model: City, as: 'cities', attributes: [] }] },
+          ],
+        },
+      ],
     });
     return {
       rank: better + 1,

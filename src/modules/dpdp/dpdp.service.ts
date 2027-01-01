@@ -1,9 +1,43 @@
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { PAYMENT_GATEWAY, PaymentGateway } from '../../provider/payment/payment-gateway';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { Hooks } from '../../common/hooks';
-import { PrismaService } from '../../common/prisma.service';
+import {
+  Assessment,
+  AssessmentScore,
+  Attendance,
+  AuditLog,
+  Batch,
+  Booking,
+  ChatMessage,
+  City,
+  Coach,
+  CoachSport,
+  Consent,
+  Device,
+  Enrolment,
+  Invoice,
+  Notification,
+  NotificationPref,
+  ParentLink,
+  Payment,
+  Player,
+  PlayerBadge,
+  PlayerRating,
+  PlayerSport,
+  RefreshToken,
+  Refund,
+  Report,
+  Review,
+  Session,
+  Upload,
+  User,
+  UserRole,
+} from '../../models';
 
 const DAY = 86_400_000;
 export const PURGE_AFTER_DAYS = 30;
@@ -12,7 +46,31 @@ export const PURGE_AFTER_DAYS = 30;
 @Injectable()
 export class DpdpService implements OnModuleInit {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Assessment) private readonly assessmentModel: typeof Assessment,
+    @InjectModel(AssessmentScore) private readonly assessmentScoreModel: typeof AssessmentScore,
+    @InjectModel(Attendance) private readonly attendanceModel: typeof Attendance,
+    @InjectModel(AuditLog) private readonly auditLogModel: typeof AuditLog,
+    @InjectModel(Booking) private readonly bookingModel: typeof Booking,
+    @InjectModel(ChatMessage) private readonly chatMessageModel: typeof ChatMessage,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(CoachSport) private readonly coachSportModel: typeof CoachSport,
+    @InjectModel(Consent) private readonly consentModel: typeof Consent,
+    @InjectModel(Device) private readonly deviceModel: typeof Device,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Notification) private readonly notificationModel: typeof Notification,
+    @InjectModel(NotificationPref) private readonly notificationPrefModel: typeof NotificationPref,
+    @InjectModel(ParentLink) private readonly parentLinkModel: typeof ParentLink,
+    @InjectModel(Payment) private readonly paymentModel: typeof Payment,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(PlayerBadge) private readonly playerBadgeModel: typeof PlayerBadge,
+    @InjectModel(PlayerRating) private readonly playerRatingModel: typeof PlayerRating,
+    @InjectModel(PlayerSport) private readonly playerSportModel: typeof PlayerSport,
+    @InjectModel(RefreshToken) private readonly refreshTokenModel: typeof RefreshToken,
+    @InjectModel(Report) private readonly reportModel: typeof Report,
+    @InjectModel(Review) private readonly reviewModel: typeof Review,
+    @InjectModel(Upload) private readonly uploadModel: typeof Upload,
+    @InjectModel(User) private readonly userModel: typeof User,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     @Inject(PAYMENT_GATEWAY) private readonly gateway: PaymentGateway,
   ) {}
@@ -25,10 +83,17 @@ export class DpdpService implements OnModuleInit {
   // ---------- export (data principal right) ----------
   async exportData(user: AuthUser) {
     const id = user.id;
-    const u = await this.prisma.users.findUniqueOrThrow({ where: { id }, include: { user_roles: true, cities: true } });
-    const players = await this.prisma.players.findMany({
+    const u = await this.userModel.findOne({
+      where: { id },
+      include: [
+        { model: UserRole, as: 'user_roles', separate: true },
+        { model: City, as: 'cities' },
+      ],
+      rejectOnEmpty: true,
+    });
+    const players = await this.playerModel.findAll({
       where: { owner_user_id: id },
-      include: { player_sports: true },
+      include: [{ model: PlayerSport, as: 'player_sports', separate: true }],
     });
     const pids = players.map((p) => p.id);
     const [
@@ -44,23 +109,32 @@ export class DpdpService implements OnModuleInit {
       prefs,
       reports,
     ] = await Promise.all([
-      this.prisma.consents.findMany({ where: { player_id: { in: pids } }, orderBy: { created_at: 'asc' } }),
-      this.prisma.enrolments.findMany({
-        where: { player_id: { in: pids } },
-        include: { batches: { select: { title: true, sport_code: true } } },
+      this.consentModel.findAll({ where: { player_id: { [Op.in]: pids } }, order: [['created_at', 'ASC']] }),
+      this.enrolmentModel.findAll({
+        where: { player_id: { [Op.in]: pids } },
+        include: [{ model: Batch, as: 'batches', attributes: ['title', 'sport_code'] }],
       }),
-      this.prisma.bookings.findMany({ where: { player_id: { in: pids } } }),
-      this.prisma.payments.findMany({ where: { payer_user_id: id }, include: { refunds: true, invoices: true } }),
-      this.prisma.attendance.findMany({
-        where: { player_id: { in: pids } },
-        include: { sessions: { select: { starts_at: true, sport_code: true } } },
+      this.bookingModel.findAll({ where: { player_id: { [Op.in]: pids } } }),
+      this.paymentModel.findAll({
+        where: { payer_user_id: id },
+        include: [
+          { model: Refund, as: 'refunds', separate: true },
+          { model: Invoice, as: 'invoices' },
+        ],
       }),
-      this.prisma.assessments.findMany({ where: { player_id: { in: pids } }, include: { assessment_scores: true } }),
-      this.prisma.reviews.findMany({ where: { author_user_id: id } }),
-      this.prisma.chat_messages.findMany({ where: { sender_user_id: id }, orderBy: { created_at: 'asc' } }),
-      this.prisma.notifications.findMany({ where: { user_id: id }, orderBy: { created_at: 'desc' }, take: 500 }),
-      this.prisma.notification_prefs.findMany({ where: { user_id: id } }),
-      this.prisma.reports.findMany({ where: { reporter_user_id: id } }),
+      this.attendanceModel.findAll({
+        where: { player_id: { [Op.in]: pids } },
+        include: [{ model: Session, as: 'sessions', attributes: ['starts_at', 'sport_code'] }],
+      }),
+      this.assessmentModel.findAll({
+        where: { player_id: { [Op.in]: pids } },
+        include: [{ model: AssessmentScore, as: 'assessment_scores', separate: true }],
+      }),
+      this.reviewModel.findAll({ where: { author_user_id: id } }),
+      this.chatMessageModel.findAll({ where: { sender_user_id: id }, order: [['created_at', 'ASC']] }),
+      this.notificationModel.findAll({ where: { user_id: id }, order: [['created_at', 'DESC']], limit: 500 }),
+      this.notificationPrefModel.findAll({ where: { user_id: id } }),
+      this.reportModel.findAll({ where: { reporter_user_id: id } }),
     ]);
     const d = (x: Date | null) => (x ? x.toISOString() : null);
     return {
@@ -162,61 +236,56 @@ export class DpdpService implements OnModuleInit {
   // ---------- effects ----------
   /** Stop everything that touches the person or their children: AutoPay, running enrolments (end at cycle end), open requests, coach listings. */
   private async stopActivity(playerIds: string[], now: Date) {
-    const enr = await this.prisma.enrolments.findMany({
+    const enr = await this.enrolmentModel.findAll({
       where: {
-        player_id: { in: playerIds },
-        status: { in: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'WAITLISTED', 'OFFERED'] },
+        player_id: { [Op.in]: playerIds },
+        status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'WAITLISTED', 'OFFERED'] },
       },
     });
     for (const e of enr) {
       if (e.autopay_mandate_id) await this.gateway.cancelMandate(e.autopay_mandate_id).catch(() => undefined);
       if (['ACTIVE', 'RENEWAL_DUE'].includes(e.status))
-        await this.prisma.enrolments.update({
-          where: { id: e.id },
-          data: { ends_at_cycle_end: true, autopay_mandate_id: null, updated_at: now },
-        });
+        await this.enrolmentModel.update(
+          { ends_at_cycle_end: true, autopay_mandate_id: null, updated_at: now },
+          { where: { id: e.id } },
+        );
       else
-        await this.prisma.enrolments.update({
-          where: { id: e.id },
-          data: { status: 'CANCELLED', waitlist_position: null, updated_at: now },
-        });
+        await this.enrolmentModel.update(
+          { status: 'CANCELLED', waitlist_position: null, updated_at: now },
+          { where: { id: e.id } },
+        );
     }
-    await this.prisma.bookings.updateMany({
-      where: { player_id: { in: playerIds }, status: 'HELD' },
-      data: { status: 'CANCELLED_BY_STUDENT' },
-    });
+    await this.bookingModel.update(
+      { status: 'CANCELLED_BY_STUDENT' },
+      { where: { player_id: { [Op.in]: playerIds }, status: 'HELD' } },
+    );
     return enr.length;
   }
 
   async onDeletionRequested(userId: string) {
     const now = this.clock.now();
-    const players = await this.prisma.players.findMany({ where: { owner_user_id: userId }, select: { id: true } });
+    const players = await this.playerModel.findAll({ attributes: ['id'], where: { owner_user_id: userId } });
     await this.stopActivity(
       players.map((p) => p.id),
       now,
     );
-    const coach = await this.prisma.coaches.findUnique({ where: { user_id: userId } });
+    const coach = await this.coachModel.findOne({ where: { user_id: userId } });
     if (coach)
-      await this.prisma.coach_sports.updateMany({
-        where: { coach_id: coach.id, status: 'VERIFIED' },
-        data: { status: 'SUSPENDED' },
-      }); // off search and leaderboards
-    await this.prisma.devices.deleteMany({ where: { user_id: userId } });
+      await this.coachSportModel.update({ status: 'SUSPENDED' }, { where: { coach_id: coach.id, status: 'VERIFIED' } }); // off search and leaderboards
+    await this.deviceModel.destroy({ where: { user_id: userId } });
   }
 
   /** BR-40: DATA_PROCESSING withdrawn -> running enrolments end at cycle end; child data deleted after 30 days (see purgeDue). */
   async onConsentWithdrawn(playerId: string) {
     const now = this.clock.now();
     await this.stopActivity([playerId], now);
-    await this.prisma.audit_log.create({
-      data: {
-        actor_user_id: null,
-        action: 'CHILD_DELETION_SCHEDULED',
-        entity_type: 'player',
-        entity_id: playerId,
-        after: { purgeAfterDays: PURGE_AFTER_DAYS } as any,
-        created_at: now,
-      },
+    await this.auditLogModel.create({
+      actor_user_id: null,
+      action: 'CHILD_DELETION_SCHEDULED',
+      entity_type: 'player',
+      entity_id: playerId,
+      after: { purgeAfterDays: PURGE_AFTER_DAYS } as any,
+      created_at: now,
     });
   }
 
@@ -229,19 +298,19 @@ export class DpdpService implements OnModuleInit {
     // children whose DATA_PROCESSING consent is still withdrawn 30 days after the withdrawal
     const sched = opts.userId
       ? []
-      : await this.prisma.audit_log.findMany({
+      : await this.auditLogModel.findAll({
           where: {
             action: 'CHILD_DELETION_SCHEDULED',
-            created_at: { lte: cutoff },
+            created_at: { [Op.lte]: cutoff },
             ...(opts.playerId ? { entity_id: opts.playerId } : {}),
           },
         });
     for (const s of sched) {
-      const p = await this.prisma.players.findUnique({ where: { id: s.entity_id } });
+      const p = await this.playerModel.findOne({ where: { id: s.entity_id } });
       if (!p || p.deleted_at) continue;
-      const latest = await this.prisma.consents.findFirst({
+      const latest = await this.consentModel.findOne({
         where: { player_id: p.id, type: 'DATA_PROCESSING' },
-        orderBy: { created_at: 'desc' },
+        order: [['created_at', 'DESC']],
       });
       if (latest?.granted) continue; // re-granted since
       await this.purgePlayer(p.id, now);
@@ -249,10 +318,10 @@ export class DpdpService implements OnModuleInit {
     }
     const users = opts.playerId
       ? []
-      : await this.prisma.users.findMany({
+      : await this.userModel.findAll({
           where: {
-            deleted_at: { lte: cutoff },
-            NOT: { phone_e164: { startsWith: 'X' } },
+            deleted_at: { [Op.lte]: cutoff },
+            [Op.not]: { phone_e164: { [Op.like]: `${'X'}%` } },
             ...(opts.userId ? { id: opts.userId } : {}),
           },
         });
@@ -263,15 +332,15 @@ export class DpdpService implements OnModuleInit {
     // D-207: a teen whose parent revoked consent is purged like a deleted account after 30 days
     const revoked = opts.playerId
       ? []
-      : await this.prisma.parent_links.findMany({
+      : await this.parentLinkModel.findAll({
           where: {
             status: 'REVOKED',
-            revoked_at: { lte: cutoff },
+            revoked_at: { [Op.lte]: cutoff },
             ...(opts.userId ? { teen_user_id: opts.userId } : {}),
           },
         });
     for (const l of revoked) {
-      const t = await this.prisma.users.findUnique({ where: { id: l.teen_user_id } });
+      const t = await this.userModel.findOne({ where: { id: l.teen_user_id } });
       if (!t || t.phone_e164.startsWith('X')) continue;
       children += await this.purgeUser(t.id, now);
       accounts++;
@@ -280,16 +349,23 @@ export class DpdpService implements OnModuleInit {
   }
 
   private async purgePlayer(playerId: string, now: Date) {
-    await this.prisma.$transaction([
-      this.prisma.assessment_scores.deleteMany({ where: { assessments: { player_id: playerId } } }),
-      this.prisma.assessments.deleteMany({ where: { player_id: playerId } }),
-      this.prisma.player_badges.deleteMany({ where: { player_id: playerId } }),
-      this.prisma.player_ratings.deleteMany({ where: { player_id: playerId } }),
-      this.prisma.player_sports.deleteMany({ where: { player_id: playerId } }),
+    await this.sequelize.transaction(async (tx) => {
+      const assessed = await this.assessmentModel.findAll({
+        attributes: ['id'],
+        where: { player_id: playerId },
+        transaction: tx,
+      });
+      await this.assessmentScoreModel.destroy({
+        where: { assessment_id: { [Op.in]: assessed.map((a) => a.id) } },
+        transaction: tx,
+      });
+      await this.assessmentModel.destroy({ where: { player_id: playerId }, transaction: tx });
+      await this.playerBadgeModel.destroy({ where: { player_id: playerId }, transaction: tx });
+      await this.playerRatingModel.destroy({ where: { player_id: playerId }, transaction: tx });
+      await this.playerSportModel.destroy({ where: { player_id: playerId }, transaction: tx });
       // attendance rows stay for the coach's session records but no longer point to a named person
-      this.prisma.players.update({
-        where: { id: playerId },
-        data: {
+      await this.playerModel.update(
+        {
           first_name: 'Deleted',
           last_name: 'Player',
           avatar_key: null,
@@ -298,56 +374,48 @@ export class DpdpService implements OnModuleInit {
           deleted_at: now,
           updated_at: now,
         },
-      }),
-      this.prisma.audit_log.create({
-        data: {
-          actor_user_id: null,
-          action: 'PLAYER_PURGED',
-          entity_type: 'player',
-          entity_id: playerId,
-          created_at: now,
-        },
-      }),
-    ]);
+        { where: { id: playerId }, transaction: tx },
+      );
+      await this.auditLogModel.create(
+        { actor_user_id: null, action: 'PLAYER_PURGED', entity_type: 'player', entity_id: playerId, created_at: now },
+        { transaction: tx },
+      );
+    });
   }
 
   private async purgeUser(userId: string, now: Date): Promise<number> {
-    const players = await this.prisma.players.findMany({
+    const players = await this.playerModel.findAll({
+      attributes: ['id'],
       where: { owner_user_id: userId, deleted_at: null },
-      select: { id: true },
     });
     for (const p of players) await this.purgePlayer(p.id, now);
-    const coach = await this.prisma.coaches.findUnique({ where: { user_id: userId } });
-    await this.prisma.$transaction([
-      ...(coach
-        ? [
-            this.prisma.coaches.update({
-              where: { id: coach.id },
-              data: {
-                display_name: 'Former coach',
-                bio: null,
-                photo_key: null,
-                gstin: null,
-                payout_ref: null,
-                payout_masked: null,
-                payout_verified: false,
-              },
-            }),
-          ]
-        : []),
-      this.prisma.chat_messages.updateMany({
-        where: { sender_user_id: userId },
-        data: { body: '[message deleted]', image_key: null },
-      }),
-      this.prisma.devices.deleteMany({ where: { user_id: userId } }),
-      this.prisma.notifications.deleteMany({ where: { user_id: userId } }),
-      this.prisma.notification_prefs.deleteMany({ where: { user_id: userId } }),
-      this.prisma.refresh_tokens.deleteMany({ where: { user_id: userId } }),
-      this.prisma.uploads.deleteMany({ where: { owner_user_id: userId } }),
+    const coach = await this.coachModel.findOne({ where: { user_id: userId } });
+    await this.sequelize.transaction(async (tx) => {
+      if (coach)
+        await this.coachModel.update(
+          {
+            display_name: 'Former coach',
+            bio: null,
+            photo_key: null,
+            gstin: null,
+            payout_ref: null,
+            payout_masked: null,
+            payout_verified: false,
+          },
+          { where: { id: coach.id }, transaction: tx },
+        );
+      await this.chatMessageModel.update(
+        { body: '[message deleted]', image_key: null },
+        { where: { sender_user_id: userId }, transaction: tx },
+      );
+      await this.deviceModel.destroy({ where: { user_id: userId }, transaction: tx });
+      await this.notificationModel.destroy({ where: { user_id: userId }, transaction: tx });
+      await this.notificationPrefModel.destroy({ where: { user_id: userId }, transaction: tx });
+      await this.refreshTokenModel.destroy({ where: { user_id: userId }, transaction: tx });
+      await this.uploadModel.destroy({ where: { owner_user_id: userId }, transaction: tx });
       // invoices and payments stay (tax law); the account itself loses every identifier
-      this.prisma.users.update({
-        where: { id: userId },
-        data: {
+      await this.userModel.update(
+        {
           phone_e164: `X${userId.replace(/-/g, '').slice(0, 14)}`,
           name: null,
           email: null,
@@ -356,17 +424,13 @@ export class DpdpService implements OnModuleInit {
           whatsapp_opt_in: false,
           updated_at: now,
         },
-      }),
-      this.prisma.audit_log.create({
-        data: {
-          actor_user_id: null,
-          action: 'ACCOUNT_PURGED',
-          entity_type: 'user',
-          entity_id: userId,
-          created_at: now,
-        },
-      }),
-    ]);
+        { where: { id: userId }, transaction: tx },
+      );
+      await this.auditLogModel.create(
+        { actor_user_id: null, action: 'ACCOUNT_PURGED', entity_type: 'user', entity_id: userId, created_at: now },
+        { transaction: tx },
+      );
+    });
     return players.length;
   }
 }

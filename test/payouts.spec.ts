@@ -1,8 +1,10 @@
+import { QueryTypes } from 'sequelize';
 import { batchBody, createTestApp, login, makeAdmin, makeVenueCoach, TestCtx, verifyCoach } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
 import { newId } from '../src/common/ids';
 import { PAYMENT_GATEWAY } from '../src/provider/payment/payment-gateway';
 import { PayoutsService } from '../src/modules/payments/payouts.service';
+import { Batch, Coach, Enrolment, Notification, Payment, Payout, Refund } from '../src/models';
 
 describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlement webhook, statements', () => {
   let ctx: TestCtx;
@@ -22,9 +24,8 @@ describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlemen
   async function coachWithPayment(opts: { verified?: boolean; fee?: number } = {}) {
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({
-      where: { id: coach.coachId },
-      data: {
+    await Coach.update(
+      {
         police_verified: true,
         first_verified_at: new Date(Date.now() - 120 * 86_400_000),
         payout_verified: opts.verified ?? true,
@@ -32,7 +33,8 @@ describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlemen
         payout_method: 'UPI',
         payout_masked: 'ra***@upi',
       },
-    });
+      { where: { id: coach.coachId } },
+    );
     const batch = (
       await ctx
         .http()
@@ -73,7 +75,7 @@ describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlemen
     return { coach, paymentId: o.paymentId as string, payer: s };
   }
   const payoutOf = (coachId: string) =>
-    ctx.prisma.payouts.findFirst({ where: { coach_id: coachId }, orderBy: { created_at: 'desc' } });
+    Payout.findOne({ where: { coach_id: coachId }, order: [['created_at', 'DESC']] });
   const sendWebhook = (body: any, sig?: string) => {
     const raw = JSON.stringify(body);
     return ctx
@@ -86,8 +88,12 @@ describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlemen
 
   it('build: one payout per coach for payments up to Monday, net of commission, GST and refunds; idempotent; statement served', async () => {
     const { coach, paymentId } = await coachWithPayment();
-    await ctx.prisma.refunds.create({
-      data: { id: newId(), payment_id: paymentId, computed_paise: 50000, approved_paise: 50000, status: 'PROCESSED' },
+    await Refund.create({
+      id: newId(),
+      payment_id: paymentId,
+      computed_paise: 50000,
+      approved_paise: 50000,
+      status: 'PROCESSED',
     });
     ctx.clock.freeze(new Date('2020-01-01T06:00:00Z')); // a fixed Wednesday, so the result never depends on today's weekday
     expect(await svc().build({ coachId: coach.coachId })).toBe(0); // nothing is old enough yet: the payment is after that week's Monday cutoff
@@ -105,7 +111,10 @@ describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlemen
       });
       expect(await svc().build({ coachId: coach.coachId })).toBe(0); // already linked
       expect(
-        await ctx.prisma.$queryRaw<any[]>`SELECT * FROM payout_items WHERE payout_id = ${p.id}::uuid`,
+        await ctx.sequelize.query<any>('SELECT * FROM payout_items WHERE payout_id = $1::uuid', {
+          bind: [p.id],
+          type: QueryTypes.SELECT,
+        }),
       ).toHaveLength(2);
       // coach sees it with a signed statement link
       const l = await ctx.http().get('/v1/coach/payouts').set(coach.auth).expect(200);
@@ -129,34 +138,32 @@ describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlemen
 
   it('minimum payout rolls over; unverified payout account is skipped', async () => {
     const small = await coachWithPayment();
-    const userId = (await ctx.prisma.coaches.findUniqueOrThrow({ where: { id: small.coach.coachId } })).user_id;
-    const enr = await ctx.prisma.enrolments.findFirst({ where: { batches: { coach_id: small.coach.coachId } } });
-    await ctx.prisma.payments.update({
-      where: { id: small.paymentId },
-      data: { amount_paise: 6000, commission_paise: 0 },
+    const userId = (await Coach.findOne({ where: { id: small.coach.coachId }, rejectOnEmpty: true })).user_id;
+    const enr = await Enrolment.findOne({
+      where: { '$batches.coach_id$': small.coach.coachId },
+      include: [{ model: Batch, as: 'batches', attributes: [] }],
     });
+    await Payment.update({ amount_paise: 6000, commission_paise: 0 }, { where: { id: small.paymentId } });
     const mk = async (amount: number) =>
-      ctx.prisma.payments.create({
-        data: {
-          id: newId(),
-          payer_user_id: userId,
-          purpose: 'ENROLMENT',
-          enrolment_id: enr!.id,
-          coach_id: small.coach.coachId,
-          amount_paise: amount,
-          status: 'CAPTURED',
-          gateway: 'mock',
-          idempotency_key: key(),
-          captured_at: new Date(),
-        },
+      Payment.create({
+        id: newId(),
+        payer_user_id: userId,
+        purpose: 'ENROLMENT',
+        enrolment_id: enr!.id,
+        coach_id: small.coach.coachId,
+        amount_paise: amount,
+        status: 'CAPTURED',
+        gateway: 'mock',
+        idempotency_key: key(),
+        captured_at: new Date(),
       });
     later();
     try {
       expect(await svc().build({ coachId: small.coach.coachId })).toBe(0); // Rs 60 < Rs 100: rolls over
-      await ctx.prisma.payments.updateMany({
-        where: { coach_id: small.coach.coachId },
-        data: { captured_at: new Date(Date.now() - 20 * 86_400_000) },
-      });
+      await Payment.update(
+        { captured_at: new Date(Date.now() - 20 * 86_400_000) },
+        { where: { coach_id: small.coach.coachId } },
+      );
     } finally {
       ctx.clock.unfreeze();
     }
@@ -228,7 +235,7 @@ describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlemen
       .send({ payoutIds: [p.id] })
       .expect(202);
     expectContract(ok, '/admin/payouts/approve', 'post');
-    const proc = await ctx.prisma.payouts.findUniqueOrThrow({ where: { id: p.id } });
+    const proc = await Payout.findOne({ where: { id: p.id }, rejectOnEmpty: true });
     expect(proc.status).toBe('PROCESSING');
     expect(proc.gateway_payout_id).toMatch(/^pout_mock_/);
     expect(gw().payouts.some((x: any) => x.payoutId === proc.gateway_payout_id && x.amountPaise === p.net_paise)).toBe(
@@ -252,33 +259,33 @@ describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlemen
     await sendWebhook(ev('e1', 'payout.failed'), 'deadbeef').expect(401);
     await sendWebhook({ id: 'e2', event: 'payout.weird', payload: {} }).expect(400);
     await sendWebhook(ev(`e-${key()}`, 'payout.failed')).expect(200);
-    expect((await ctx.prisma.payouts.findUniqueOrThrow({ where: { id: p.id } })).status).toBe('FAILED');
+    expect((await Payout.findOne({ where: { id: p.id }, rejectOnEmpty: true })).status).toBe('FAILED');
     await ctx
       .http()
       .post('/v1/admin/payouts/approve')
       .set(admin.auth)
       .send({ payoutIds: [p.id] })
       .expect(202); // retry
-    expect((await ctx.prisma.payouts.findUniqueOrThrow({ where: { id: p.id } })).status).toBe('PROCESSING');
+    expect((await Payout.findOne({ where: { id: p.id }, rejectOnEmpty: true })).status).toBe('PROCESSING');
     const evId = `e-${key()}`;
     await sendWebhook(ev(evId, 'payout.processed')).expect(200);
     const dup = await sendWebhook(ev(evId, 'payout.processed')).expect(200);
     expect(dup.body.duplicate).toBe(true);
-    const paid = await ctx.prisma.payouts.findUniqueOrThrow({ where: { id: p.id } });
+    const paid = await Payout.findOne({ where: { id: p.id }, rejectOnEmpty: true });
     expect(paid.status).toBe('PAID');
     expect(paid.paid_at).not.toBeNull();
     expect((await ctx.http().get('/v1/coach/payouts').set(coach.auth)).body.items[0]).toMatchObject({ status: 'PAID' });
     expect(
-      await ctx.prisma.notifications.count({
+      await Notification.count({
         where: {
-          user_id: (await ctx.prisma.coaches.findUniqueOrThrow({ where: { id: coach.coachId } })).user_id,
+          user_id: (await Coach.findOne({ where: { id: coach.coachId }, rejectOnEmpty: true })).user_id,
           event: 'PAYOUT_SENT',
         },
       }),
     ).toBe(1);
     // dev route drives the same path for a gateway failure on approve (mock refuses 'payoutfail' accounts)
     const bad = await coachWithPayment();
-    await ctx.prisma.coaches.update({ where: { id: bad.coach.coachId }, data: { payout_ref: 'fa_payoutfail_1' } });
+    await Coach.update({ payout_ref: 'fa_payoutfail_1' }, { where: { id: bad.coach.coachId } });
     later();
     try {
       await svc().build({ coachId: bad.coach.coachId });
@@ -292,6 +299,6 @@ describe('payouts: weekly build (BR-39), commission (BR-37), approval, settlemen
       .set(admin.auth)
       .send({ payoutIds: [bp.id] })
       .expect(202);
-    expect((await ctx.prisma.payouts.findUniqueOrThrow({ where: { id: bp.id } })).status).toBe('FAILED');
+    expect((await Payout.findOne({ where: { id: bp.id }, rejectOnEmpty: true })).status).toBe('FAILED');
   });
 });

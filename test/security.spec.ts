@@ -11,6 +11,7 @@ import {
 import { expectProblem } from './support/contract';
 import { assertProductionConfig } from '../src/setup';
 import { CASHFREE_REQUIRED_ENV } from '../src/provider/payment/cashfree/cashfree.config';
+import { Coach } from '../src/models';
 
 describe('security review (OWASP ASVS L2 items) and rate-limit audit', () => {
   let ctx: TestCtx;
@@ -89,7 +90,7 @@ describe('security review (OWASP ASVS L2 items) and rate-limit audit', () => {
   it("IDOR: other people's money, bookings, enrolments, players, invoices and threads answer 404/403, never data", async () => {
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const batch = (
       await ctx
         .http()

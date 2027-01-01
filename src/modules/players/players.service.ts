@@ -1,17 +1,36 @@
 import { Hooks } from '../../common/hooks';
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, Includeable } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AppConfig } from '../../common/app-config.service';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock, istDate } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { AppError } from '../../common/problem';
-import { PrismaService } from '../../common/prisma.service';
 import { parse } from '../../common/validation';
 import { istDateOf } from '../../domain/time';
 import { cityDto, dateStr, playerDto } from '../me/presenters';
 import { NotificationsService } from '../notifications/notifications.service';
+import {
+  AuditLog,
+  Batch,
+  Booking,
+  City,
+  Coach,
+  Consent,
+  Enrolment,
+  Player,
+  PlayerRating,
+  PlayerSport,
+  Session,
+  Slot,
+  Sport,
+  Upload,
+  User,
+} from '../../models';
 
 export const playerCreateSchema = z.object({
   firstName: z.string().trim().min(1).max(40),
@@ -60,36 +79,47 @@ const COACH_VISIBILITY_DAYS = 180;
 @Injectable()
 export class PlayersService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(AuditLog) private readonly auditLogModel: typeof AuditLog,
+    @InjectModel(Booking) private readonly bookingModel: typeof Booking,
+    @InjectModel(City) private readonly cityModel: typeof City,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(Consent) private readonly consentModel: typeof Consent,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(PlayerRating) private readonly playerRatingModel: typeof PlayerRating,
+    @InjectModel(PlayerSport) private readonly playerSportModel: typeof PlayerSport,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(Upload) private readonly uploadModel: typeof Upload,
+    @InjectModel(User) private readonly userModel: typeof User,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly cfg: AppConfig,
     private readonly notifications: NotificationsService,
     @Inject(STORAGE) private readonly storage: Storage,
   ) {}
 
-  private include = { cities: true, player_sports: true } as const;
+  private include: Includeable[] = [
+    { model: City, as: 'cities' },
+    { model: PlayerSport, as: 'player_sports', separate: true },
+  ];
 
   /** Owner view (dob included). */
   async dtos(players: any[]) {
     if (!players.length) return [];
     const ids = players.map((p) => p.id);
     const [ratings, consents, enrols] = await Promise.all([
-      this.prisma.player_ratings.findMany({ where: { player_id: { in: ids } } }),
-      this.prisma.consents.findMany({
-        where: { player_id: { in: ids }, type: 'DATA_PROCESSING' },
-        orderBy: { created_at: 'desc' },
+      this.playerRatingModel.findAll({ where: { player_id: { [Op.in]: ids } } }),
+      this.consentModel.findAll({
+        where: { player_id: { [Op.in]: ids }, type: 'DATA_PROCESSING' },
+        order: [['created_at', 'DESC']],
       }),
-      this.prisma.enrolments.findMany({
+      this.enrolmentModel.findAll({
+        attributes: ['player_id', 'status', 'created_at'],
         where: {
-          player_id: { in: ids },
-          status: { in: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'LAPSED', 'EXPIRED'] },
+          player_id: { [Op.in]: ids },
+          status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'LAPSED', 'EXPIRED'] },
         },
-        select: {
-          player_id: true,
-          status: true,
-          created_at: true,
-          batches: { select: { sport_code: true, start_date: true } },
-        },
+        include: [{ model: Batch, as: 'batches', attributes: ['sport_code', 'start_date'] }],
       }),
     ]);
     const now = this.clock.now();
@@ -119,7 +149,7 @@ export class PlayersService {
           .sort((a, b) => a.firstEnrolledAt.localeCompare(b.firstEnrolledAt));
         return {
           ...playerDto(
-            { ...p, city: p.cities, ratings: rmap },
+            { ...p.get({ plain: true }), city: p.cities, ratings: rmap },
             now,
             p.avatar_key ? await this.storage.presignGet(p.avatar_key) : null,
             ok,
@@ -131,21 +161,24 @@ export class PlayersService {
   }
 
   async listOwned(userId: string) {
-    const rows = await this.prisma.players.findMany({
+    const rows = await this.playerModel.findAll({
       where: { owner_user_id: userId, deleted_at: null },
       include: this.include,
-      orderBy: [{ is_self: 'desc' }, { created_at: 'asc' }],
+      order: [
+        ['is_self', 'DESC'],
+        ['created_at', 'ASC'],
+      ],
     });
     return this.dtos(rows);
   }
 
   async createChild(user: AuthUser, body: unknown) {
     const b = parse(playerCreateSchema, body);
-    const u = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
+    const u = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
     if (u.kyc_status !== 'PASSED')
       throw new AppError('KYC_REQUIRED', 'Verify your identity before adding a child', 403);
     const max = await this.cfg.get<number>('MAX_CHILDREN_PER_PARENT', 6);
-    const n = await this.prisma.players.count({ where: { owner_user_id: user.id, is_self: false, deleted_at: null } });
+    const n = await this.playerModel.count({ where: { owner_user_id: user.id, is_self: false, deleted_at: null } });
     if (n >= max) throw new AppError('MAX_CHILDREN_REACHED', `You can add up to ${max} children`, 422);
     if (ageOn(b.dob, this.clock.now()) >= 18)
       throw new AppError('VALIDATION_FAILED', 'Children must be under 18. Adults sign up with their own account', 422, [
@@ -158,9 +191,9 @@ export class PlayersService {
     if (b.cityId) await this.assertCity(b.cityId);
     for (const s of b.sports ?? []) await this.assertSportInput(s.sportCode, s.attributes);
     const id = newId();
-    await this.prisma.$transaction([
-      this.prisma.players.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.playerModel.create(
+        {
           id,
           owner_user_id: user.id,
           is_self: false,
@@ -170,28 +203,27 @@ export class PlayersService {
           gender: b.gender,
           city_id: b.cityId ?? u.city_id,
         },
-      }),
-      ...(b.sports ?? []).map((s) =>
-        this.prisma.player_sports.upsert({
-          where: { player_id_sport_code: { player_id: id, sport_code: s.sportCode } },
-          update: {},
-          create: { player_id: id, sport_code: s.sportCode, level: s.level, attributes: s.attributes ?? {} },
-        }),
-      ),
-    ]);
+        { transaction: tx },
+      );
+      for (const s of b.sports ?? [])
+        await this.playerSportModel.bulkCreate(
+          [{ player_id: id, sport_code: s.sportCode, level: s.level, attributes: s.attributes ?? {} }],
+          { ignoreDuplicates: true, transaction: tx },
+        );
+    });
     return (
-      await this.dtos([await this.prisma.players.findUniqueOrThrow({ where: { id }, include: this.include })])
+      await this.dtos([await this.playerModel.findOne({ where: { id }, include: this.include, rejectOnEmpty: true })])
     )[0];
   }
 
   private async assertCity(id: string) {
-    if (!(await this.prisma.cities.findFirst({ where: { id, is_active: true } })))
+    if (!(await this.cityModel.findOne({ where: { id, is_active: true } })))
       throw new AppError('VALIDATION_FAILED', 'Unknown city', 422, [{ field: 'cityId', message: 'unknown city' }]);
   }
 
   /** Sport must exist; attribute keys/values must match the sport's attribute definitions (ENUM options). */
   private async assertSportInput(sportCode: string, attributes?: Record<string, string>) {
-    const sport = await this.prisma.sports.findFirst({ where: { code: sportCode, enabled: true } });
+    const sport = await this.sportModel.findOne({ where: { code: sportCode, enabled: true } });
     if (!sport)
       throw new AppError('VALIDATION_FAILED', 'Unknown sport', 422, [
         { field: 'sportCode', message: `unknown sport ${sportCode}` },
@@ -213,20 +245,24 @@ export class PlayersService {
   async coachHasRelationship(coachId: string, playerId: string): Promise<boolean> {
     const since = new Date(this.clock.now().getTime() - COACH_VISIBILITY_DAYS * 86_400_000);
     const [e, b] = await Promise.all([
-      this.prisma.enrolments.count({
+      this.enrolmentModel.count({
         where: {
           player_id: playerId,
-          batches: { coach_id: coachId },
-          status: { not: 'WAITLISTED' },
-          OR: [{ status: { in: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT'] } }, { updated_at: { gte: since } }],
+          '$batches.coach_id$': coachId,
+          status: { [Op.ne]: 'WAITLISTED' },
+          [Op.or]: [
+            { status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT'] } },
+            { updated_at: { [Op.gte]: since } },
+          ],
         },
+        include: [{ model: Batch, as: 'batches', attributes: [] }],
       }),
-      this.prisma.bookings.count({
+      this.bookingModel.count({
         where: {
           player_id: playerId,
           coach_id: coachId,
-          status: { in: ['CONFIRMED', 'COMPLETED', 'NO_SHOW', 'CANCELLED_BY_STUDENT', 'CANCELLED_BY_COACH'] },
-          created_at: { gte: since },
+          status: { [Op.in]: ['CONFIRMED', 'COMPLETED', 'NO_SHOW', 'CANCELLED_BY_STUDENT', 'CANCELLED_BY_COACH'] },
+          created_at: { [Op.gte]: since },
         },
       }),
     ]);
@@ -235,13 +271,10 @@ export class PlayersService {
 
   /** Owner, or a coach with a BR-03 relationship. Everyone else gets 404 (existence is not revealed). */
   async access(user: AuthUser, playerId: string): Promise<{ player: any; owner: boolean }> {
-    const player = await this.prisma.players.findFirst({
-      where: { id: playerId, deleted_at: null },
-      include: this.include,
-    });
+    const player = await this.playerModel.findOne({ where: { id: playerId, deleted_at: null }, include: this.include });
     if (!player) throw new AppError('NOT_FOUND', 'Player not found', 404);
     if (player.owner_user_id === user.id) return { player, owner: true };
-    const coach = await this.prisma.coaches.findUnique({ where: { user_id: user.id } });
+    const coach = await this.coachModel.findOne({ where: { user_id: user.id } });
     if (coach && (await this.coachHasRelationship(coach.id, playerId))) return { player, owner: false };
     throw new AppError('NOT_FOUND', 'Player not found', 404);
   }
@@ -271,7 +304,7 @@ export class PlayersService {
     if (b.cityId) await this.assertCity(b.cityId);
     if (
       b.avatarKey &&
-      !(await this.prisma.uploads.findFirst({
+      !(await this.uploadModel.findOne({
         where: { key: b.avatarKey, owner_user_id: user.id, purpose: 'PLAYER_AVATAR' },
       }))
     ) {
@@ -279,9 +312,8 @@ export class PlayersService {
         { field: 'avatarKey', message: 'unknown upload' },
       ]);
     }
-    await this.prisma.players.update({
-      where: { id },
-      data: {
+    await this.playerModel.update(
+      {
         first_name: b.firstName,
         last_name: b.lastName,
         avatar_key: b.avatarKey,
@@ -290,7 +322,8 @@ export class PlayersService {
         city_id: b.cityId,
         updated_at: this.clock.now(),
       },
-    });
+      { where: { id } },
+    );
     return this.get(user, id);
   }
 
@@ -302,17 +335,20 @@ export class PlayersService {
       ]);
     await this.owned(user, playerId);
     await this.assertSportInput(sportCode, b.attributes);
-    await this.prisma.player_sports.upsert({
-      where: { player_id_sport_code: { player_id: playerId, sport_code: sportCode } },
-      update: { level: b.level, attributes: b.attributes ?? undefined },
-      create: { player_id: playerId, sport_code: sportCode, level: b.level, attributes: b.attributes ?? {} },
-    });
+    // A field that wasn't sent keeps its stored value
+    const sent = (['level', 'attributes'] as const).filter((f) => b[f] !== undefined);
+    await this.playerSportModel.bulkCreate(
+      [{ player_id: playerId, sport_code: sportCode, level: b.level, attributes: b.attributes ?? {} }],
+      sent.length
+        ? { updateOnDuplicate: sent, conflictAttributes: ['player_id', 'sport_code'] }
+        : { ignoreDuplicates: true },
+    );
   }
 
   /** D-82: remove a sport from a player; blocked by a live enrolment or an upcoming trial; ratings and assessments are kept so re-adding restores them. */
   async removeSport(user: AuthUser, playerId: string, sportCode: string) {
     await this.owned(user, playerId);
-    await removePlayerSport(this.prisma, playerId, sportCode, this.clock.now());
+    await removePlayerSport(playerId, sportCode, this.clock.now());
   }
 
   /** S07 per-sport summary. Rank and latest assessment arrive with the leaderboard and assessment modules. */
@@ -320,10 +356,7 @@ export class PlayersService {
 
   /** Current state per consent type (latest record wins). */
   async consentState(playerId: string) {
-    const rows = await this.prisma.consents.findMany({
-      where: { player_id: playerId },
-      orderBy: { created_at: 'desc' },
-    });
+    const rows = await this.consentModel.findAll({ where: { player_id: playerId }, order: [['created_at', 'DESC']] });
     return CONSENT_TYPES.map((type) => {
       const r = rows.find((x) => x.type === type);
       return r
@@ -361,8 +394,8 @@ export class PlayersService {
       ]);
     const now = this.clock.now();
     const latest = new Map<string, boolean>(b.consents.map((c) => [c.type, c.granted]));
-    await this.prisma.consents.createMany({
-      data: [...latest.entries()].map(([type, granted]) => ({
+    await this.consentModel.bulkCreate(
+      [...latest.entries()].map(([type, granted]) => ({
         id: newId(),
         player_id: playerId,
         parent_user_id: user.id,
@@ -374,18 +407,16 @@ export class PlayersService {
         device_id: deviceId ?? null,
         created_at: now,
       })),
-    });
+    );
     if (wasGranted && dp && !dp.granted) {
       // BR-40 effects are run by DpdpService via the hook below
-      await this.prisma.audit_log.create({
-        data: {
-          actor_user_id: user.id,
-          action: 'CONSENT_DATA_PROCESSING_WITHDRAWN',
-          entity_type: 'player',
-          entity_id: playerId,
-          after: { textVersion: b.textVersion },
-          created_at: now,
-        },
+      await this.auditLogModel.create({
+        actor_user_id: user.id,
+        action: 'CONSENT_DATA_PROCESSING_WITHDRAWN',
+        entity_type: 'player',
+        entity_id: playerId,
+        after: { textVersion: b.textVersion },
+        created_at: now,
       });
       await Hooks.emit('consent.withdrawn', playerId); // end enrolments at cycle end, schedule deletion (BE-41)
     }
@@ -393,26 +424,31 @@ export class PlayersService {
   }
 }
 
-export async function removePlayerSport(prisma: PrismaService, playerId: string, sportCode: string, now: Date) {
+export async function removePlayerSport(playerId: string, sportCode: string, now: Date) {
   const [enr, trial] = await Promise.all([
-    prisma.enrolments.count({
+    Enrolment.count({
       where: {
         player_id: playerId,
-        status: { in: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'OFFERED'] },
-        batches: { sport_code: sportCode },
+        status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'OFFERED'] },
+        '$batches.sport_code$': sportCode,
       },
+      include: [{ model: Batch, as: 'batches', attributes: [] }],
     }),
-    prisma.bookings.count({
+    Booking.count({
       where: {
         player_id: playerId,
         sport_code: sportCode,
         type: 'TRIAL',
-        status: { in: ['CONFIRMED', 'HELD'] },
-        OR: [{ sessions: { starts_at: { gt: now } } }, { slots: { starts_at: { gt: now } } }],
+        status: { [Op.in]: ['CONFIRMED', 'HELD'] },
+        [Op.or]: [{ '$sessions.starts_at$': { [Op.gt]: now } }, { '$slots.starts_at$': { [Op.gt]: now } }],
       },
+      include: [
+        { model: Session, as: 'sessions', attributes: [] },
+        { model: Slot, as: 'slots', attributes: [] },
+      ],
     }),
   ]);
   if (enr || trial)
     throw new AppError('SPORT_IN_USE', 'Cancel the active enrolment or upcoming trial in this sport first', 409);
-  await prisma.player_sports.deleteMany({ where: { player_id: playerId, sport_code: sportCode } });
+  await PlayerSport.destroy({ where: { player_id: playerId, sport_code: sportCode } });
 }

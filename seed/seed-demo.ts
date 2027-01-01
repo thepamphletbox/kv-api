@@ -1,28 +1,30 @@
 import 'reflect-metadata';
-import { PrismaClient } from '@prisma/client';
+import { NestFactory } from '@nestjs/core';
 import { DEMO_LOGINS, seedDemo } from './lib/demo';
-import { Clock } from '../src/common/clock';
+import { AppModule } from '../src/app.module';
 import { LeaderboardsService } from '../src/modules/scores/leaderboards.service';
 
 // Demo data never talks to real providers (SMS, WhatsApp, push, payments) unless asked to
 process.env.ADAPTER_MODE ??= 'mock';
 
 async function main() {
-  const prisma = new PrismaClient();
+  const app = await NestFactory.createApplicationContext(AppModule, { logger: ['error'] });
   try {
-    const r = await seedDemo(prisma, (m) => console.log(m));
-    // fresh leaderboard snapshots so rank boards match the demo cities (snapshotAll never touches storage)
-    const snaps = await new LeaderboardsService(prisma as any, new Clock(), null as any).snapshotAll();
+    const r = await seedDemo((m) => console.log(m));
+    // fresh leaderboard snapshots so rank boards match the demo cities
+    const snaps = await app.get(LeaderboardsService).snapshotAll();
     console.log(`leaderboard snapshots: ${snaps}`);
     console.log(JSON.stringify(r));
     console.log(
       `demo logins (OTP 123456 in mock mode): student ${DEMO_LOGINS.student}, parent ${DEMO_LOGINS.parent} (2 children), coach ${DEMO_LOGINS.coach} (Ravi Kumar, volleyball), admin ${DEMO_LOGINS.admin}`,
     );
   } finally {
-    await prisma.$disconnect();
+    await app.close();
   }
 }
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+main()
+  .then(() => process.exit(0))
+  .catch((e) => {
+    console.error(e);
+    process.exit(1);
+  });

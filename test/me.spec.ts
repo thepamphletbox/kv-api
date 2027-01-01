@@ -1,5 +1,6 @@
 import { createTestApp, login, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { AuditLog, Device } from '../src/models';
 
 const adult = { firstName: 'Ravi', lastName: 'Kumar', dob: '1990-05-10', gender: 'MALE' };
 
@@ -185,7 +186,7 @@ describe('me (US-AUTH-02, US-SPORT-01)', () => {
       .set(s.auth)
       .send({ ...body, appVersion: '1.0.1' })
       .expect(204);
-    const rows = await ctx.prisma.devices.findMany({ where: { push_token: pushToken } });
+    const rows = await Device.findAll({ where: { push_token: pushToken } });
     expect(rows).toHaveLength(1);
     expect(rows[0].app_version).toBe('1.0.1');
     expectProblem(
@@ -204,10 +205,7 @@ describe('me (US-AUTH-02, US-SPORT-01)', () => {
       401,
       'UNAUTHORIZED',
     );
-    const audit = await ctx.prisma.audit_log.findFirst({
-      where: { action: 'ACCOUNT_DELETION_REQUESTED' },
-      orderBy: { id: 'desc' },
-    });
+    const audit = await AuditLog.findOne({ where: { action: 'ACCOUNT_DELETION_REQUESTED' }, order: [['id', 'DESC']] });
     expect(audit).not.toBeNull();
   });
 });

@@ -1,5 +1,6 @@
 import { createTestApp, login, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { SportCityOverride, Upload } from '../src/models';
 
 describe('reference data & uploads (US-SPORT-01/02)', () => {
   let ctx: TestCtx;
@@ -34,14 +35,13 @@ describe('reference data & uploads (US-SPORT-01/02)', () => {
       res.body.every((s: any) => typeof s.cityCoachCount === 'number' && typeof s.availableInCity === 'boolean'),
     ).toBe(true);
     expect(res.body.find((s: any) => s.code === 'VOLLEYBALL').availableInCity).toBe(false);
-    await ctx.prisma.sport_city_overrides.upsert({
-      where: { sport_code_city_id: { sport_code: 'VOLLEYBALL', city_id: kochi.id } },
-      update: { force_enabled: true },
-      create: { sport_code: 'VOLLEYBALL', city_id: kochi.id, force_enabled: true },
+    await SportCityOverride.bulkCreate([{ sport_code: 'VOLLEYBALL', city_id: kochi.id, force_enabled: true }], {
+      updateOnDuplicate: ['force_enabled'],
+      conflictAttributes: ['sport_code', 'city_id'],
     });
     res = await ctx.http().get(`/v1/sports?cityId=${kochi.id}`).expect(200);
     expect(res.body.find((s: any) => s.code === 'VOLLEYBALL').availableInCity).toBe(true);
-    await ctx.prisma.sport_city_overrides.deleteMany({ where: { sport_code: 'VOLLEYBALL', city_id: kochi.id } });
+    await SportCityOverride.destroy({ where: { sport_code: 'VOLLEYBALL', city_id: kochi.id } });
     expectProblem(await ctx.http().get('/v1/sports?cityId=abc'), 400, 'VALIDATION_FAILED');
   });
 
@@ -86,7 +86,7 @@ describe('reference data & uploads (US-SPORT-01/02)', () => {
     const ms = new Date(res.body.expiresAt).getTime() - Date.now();
     expect(ms).toBeGreaterThan(9 * 60_000);
     expect(ms).toBeLessThanOrEqual(10 * 60_000);
-    expect(await ctx.prisma.uploads.findUnique({ where: { key: res.body.key } })).toMatchObject({
+    expect(await Upload.findOne({ where: { key: res.body.key } })).toMatchObject({
       purpose: 'CREDENTIAL',
       size_bytes: 500_000,
     });

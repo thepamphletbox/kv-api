@@ -1,15 +1,17 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, QueryTypes } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { AppError } from '../../common/problem';
 import { buildPage, parsePage } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { parse } from '../../common/validation';
 import { CoachService } from '../coach/coach.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { AuditLog, Coach, CoachSport, Credential, Sport } from '../../models';
 
 const SLA_HOURS = 48;
 const statusSchema = z.enum(['DRAFT', 'SUBMITTED', 'VERIFIED', 'REJECTED', 'SUSPENDED']);
@@ -23,7 +25,12 @@ const decisionSchema = z.object({
 @Injectable()
 export class AdminService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(AuditLog) private readonly auditLogModel: typeof AuditLog,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(CoachSport) private readonly coachSportModel: typeof CoachSport,
+    @InjectModel(Credential) private readonly credentialModel: typeof Credential,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly coach: CoachService,
     private readonly notifications: NotificationsService,
@@ -34,20 +41,23 @@ export class AdminService {
   async listVerifications(query: Record<string, any>) {
     const status = parse(statusSchema, query.status ?? 'SUBMITTED');
     const { limit, cursor } = parsePage(query);
-    const after =
-      cursor?.t && cursor?.k
-        ? Prisma.sql`AND (COALESCE(a.created_at, cs.created_at), cs.coach_id::text || ':' || cs.sport_code) > (${new Date(cursor.t)}::timestamptz, ${String(cursor.k)})`
-        : Prisma.empty;
-    const rows = await this.prisma.$queryRaw<{ coach_id: string; sport_code: string; submitted_at: Date }[]>`
+    const from = cursor?.t && cursor?.k ? [new Date(cursor.t), String(cursor.k)] : [];
+    const after = from.length
+      ? "AND (COALESCE(a.created_at, cs.created_at), cs.coach_id::text || ':' || cs.sport_code) > ($3::timestamptz, $4)"
+      : '';
+    const rows = await this.sequelize.query<{ coach_id: string; sport_code: string; submitted_at: Date }>(
+      `
       SELECT cs.coach_id::text AS coach_id, cs.sport_code, COALESCE(a.created_at, cs.created_at) AS submitted_at
       FROM coach_sports cs
       LEFT JOIN LATERAL (
         SELECT created_at FROM audit_log
         WHERE action = 'COACH_SPORT_SUBMITTED' AND entity_type = 'coach_sport' AND entity_id = cs.coach_id::text || ':' || cs.sport_code
         ORDER BY id DESC LIMIT 1) a ON true
-      WHERE cs.status = ${status}::verification_status ${after}
+      WHERE cs.status = $1::verification_status ${after}
       ORDER BY 3 ASC, cs.coach_id::text || ':' || cs.sport_code ASC
-      LIMIT ${limit + 1}`;
+      LIMIT $2`,
+      { bind: [status, limit + 1, ...from], type: QueryTypes.SELECT },
+    );
     const page = buildPage(rows, limit, (r) => ({
       t: r.submitted_at.toISOString(),
       k: `${r.coach_id}:${r.sport_code}`,
@@ -55,9 +65,9 @@ export class AdminService {
     const now = this.clock.now().getTime();
     const items = await Promise.all(
       page.items.map(async (r) => {
-        const docs = await this.prisma.credentials.findMany({
-          where: { coach_id: r.coach_id, OR: [{ sport_code: r.sport_code }, { sport_code: null }] },
-          orderBy: { created_at: 'asc' },
+        const docs = await this.credentialModel.findAll({
+          where: { coach_id: r.coach_id, [Op.or]: [{ sport_code: r.sport_code }, { sport_code: null }] },
+          order: [['created_at', 'ASC']],
         });
         return {
           coach: await this.coach.self(r.coach_id),
@@ -88,9 +98,9 @@ export class AdminService {
         { field: 'reason', message: 'required for this decision' },
       ]);
     }
-    const cs = await this.prisma.coach_sports.findUnique({
-      where: { coach_id_sport_code: { coach_id: coachId, sport_code: sportCode } },
-      include: { coaches: true },
+    const cs = await this.coachSportModel.findOne({
+      where: { coach_id: coachId, sport_code: sportCode },
+      include: [{ model: Coach, as: 'coaches' }],
     });
     if (!cs) throw new AppError('NOT_FOUND', 'Coach sport not found', 404);
     const allowed: Record<string, string[]> = {
@@ -103,8 +113,8 @@ export class AdminService {
       throw new AppError('CONFLICT', `${b.decision} is not allowed from ${cs.status}`, 409);
     }
     if (b.verifiedCredentialIds?.length) {
-      const n = await this.prisma.credentials.count({
-        where: { id: { in: b.verifiedCredentialIds }, coach_id: coachId },
+      const n = await this.credentialModel.count({
+        where: { id: { [Op.in]: b.verifiedCredentialIds }, coach_id: coachId },
       });
       if (n !== new Set(b.verifiedCredentialIds).size)
         throw new AppError('VALIDATION_FAILED', 'Unknown credential for this coach', 422, [
@@ -115,17 +125,17 @@ export class AdminService {
     const next = { APPROVE: 'VERIFIED', REJECT: 'REJECTED', REQUEST_INFO: 'DRAFT', SUSPEND: 'SUSPENDED' }[
       b.decision
     ] as 'VERIFIED' | 'REJECTED' | 'DRAFT' | 'SUSPENDED';
-    const ops: Prisma.PrismaPromise<any>[] = [
-      this.prisma.coach_sports.update({
-        where: { coach_id_sport_code: { coach_id: coachId, sport_code: sportCode } },
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.coachSportModel.update(
+        {
           status: next,
           rejection_reason: b.decision === 'APPROVE' ? null : b.reason!,
           verified_at: next === 'VERIFIED' ? now : cs.verified_at,
         },
-      }),
-      this.prisma.audit_log.create({
-        data: {
+        { where: { coach_id: coachId, sport_code: sportCode }, transaction: tx },
+      );
+      await this.auditLogModel.create(
+        {
           actor_user_id: admin.id,
           action: {
             APPROVE: 'COACH_VERIFIED',
@@ -139,32 +149,27 @@ export class AdminService {
           after: { status: next, reason: b.reason ?? null, policeVerified: b.policeVerified ?? null },
           created_at: now,
         },
-      }),
-    ];
-    if (b.decision === 'APPROVE') {
+        { transaction: tx },
+      );
+      if (b.decision !== 'APPROVE') return;
       if (!cs.coaches.first_verified_at || b.policeVerified !== undefined) {
         // first_verified_at starts the BR-37 commission-free window; set once, never moved
-        ops.push(
-          this.prisma.coaches.update({
-            where: { id: coachId },
-            data: {
-              first_verified_at: cs.coaches.first_verified_at ?? now,
-              ...(b.policeVerified !== undefined ? { police_verified: b.policeVerified } : {}),
-            },
-          }),
+        await this.coachModel.update(
+          {
+            first_verified_at: cs.coaches.first_verified_at ?? now,
+            ...(b.policeVerified !== undefined ? { police_verified: b.policeVerified } : {}),
+          },
+          { where: { id: coachId }, transaction: tx },
         );
       }
       if (b.verifiedCredentialIds?.length)
-        ops.push(
-          this.prisma.credentials.updateMany({
-            where: { id: { in: b.verifiedCredentialIds }, coach_id: coachId },
-            data: { verified: true },
-          }),
+        await this.credentialModel.update(
+          { verified: true },
+          { where: { id: { [Op.in]: b.verifiedCredentialIds }, coach_id: coachId }, transaction: tx },
         );
-    }
-    await this.prisma.$transaction(ops);
+    });
 
-    const sport = await this.prisma.sports.findUnique({ where: { code: sportCode } });
+    const sport = await this.sportModel.findOne({ where: { code: sportCode } });
     const label = sport?.name ?? sportCode;
     const msg = {
       APPROVE: {

@@ -1,8 +1,10 @@
 import { Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
 import { AppConfig } from '../../common/app-config.service';
 import { Clock } from '../../common/clock';
-import { PrismaService } from '../../common/prisma.service';
 import { DEFAULT_PLAYER_RATING, playerRating, PlayerRatingConfig } from '../../domain/scores';
+import { Assessment, AssessmentScore, Attendance, CoachSport, PlayerRating, Session } from '../../models';
 
 const MIN_ATTENDED = 4;
 const DAY = 86_400_000;
@@ -11,23 +13,30 @@ const DAY = 86_400_000;
 @Injectable()
 export class RatingsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Assessment) private readonly assessmentModel: typeof Assessment,
+    @InjectModel(Attendance) private readonly attendanceModel: typeof Attendance,
+    @InjectModel(CoachSport) private readonly coachSportModel: typeof CoachSport,
+    @InjectModel(PlayerRating) private readonly playerRatingModel: typeof PlayerRating,
     private readonly clock: Clock,
     private readonly config: AppConfig,
   ) {}
 
   attendedCount(playerId: string, sportCode: string) {
-    return this.prisma.attendance.count({
-      where: { player_id: playerId, status: 'PRESENT', sessions: { sport_code: sportCode } },
+    return this.attendanceModel.count({
+      where: { player_id: playerId, status: 'PRESENT', '$sessions.sport_code$': sportCode },
+      include: [{ model: Session, as: 'sessions', attributes: [] }],
     });
   }
 
   /** latest assessment (by month, then time) over all coaches for this player and sport */
   latestAssessment(playerId: string, sportCode: string) {
-    return this.prisma.assessments.findFirst({
+    return this.assessmentModel.findOne({
       where: { player_id: playerId, sport_code: sportCode },
-      orderBy: [{ period_month: 'desc' }, { updated_at: 'desc' }],
-      include: { assessment_scores: true },
+      include: [{ model: AssessmentScore, as: 'assessment_scores', separate: true }],
+      order: [
+        ['period_month', 'DESC'],
+        ['updated_at', 'DESC'],
+      ],
     });
   }
 
@@ -45,16 +54,16 @@ export class RatingsService {
     } = { rating: null, mean_skill: null, verified_factor: null, attendance_factor: null };
     const template = latest?.assessment_scores.filter((s) => !s.is_custom).map((s) => s.score) ?? [];
     if (latest && template.length && attended >= MIN_ATTENDED) {
-      const cs = await this.prisma.coach_sports.findUnique({
-        where: { coach_id_sport_code: { coach_id: latest.coach_id, sport_code: sportCode } },
-      });
-      const rows = await this.prisma.attendance.findMany({
+      const cs = await this.coachSportModel.findOne({ where: { coach_id: latest.coach_id, sport_code: sportCode } });
+      const rows = await this.attendanceModel.findAll({
+        attributes: ['status'],
         where: {
           player_id: playerId,
-          status: { in: ['PRESENT', 'ABSENT'] },
-          sessions: { sport_code: sportCode, starts_at: { gte: new Date(now.getTime() - 60 * DAY), lte: now } },
+          status: { [Op.in]: ['PRESENT', 'ABSENT'] },
+          '$sessions.sport_code$': sportCode,
+          '$sessions.starts_at$': { [Op.gte]: new Date(now.getTime() - 60 * DAY), [Op.lte]: now },
         },
-        select: { status: true },
+        include: [{ model: Session, as: 'sessions', attributes: [] }],
       });
       const rate = rows.length ? rows.filter((r) => r.status === 'PRESENT').length / rows.length : 1;
       const cfg = await this.config.get<PlayerRatingConfig>('PLAYER_RATING', DEFAULT_PLAYER_RATING);
@@ -69,26 +78,23 @@ export class RatingsService {
         attendance_factor: r.a,
       };
     }
-    await this.prisma.player_ratings.upsert({
-      where: { player_id_sport_code: { player_id: playerId, sport_code: sportCode } },
-      update: { ...data, computed_at: now },
-      create: { player_id: playerId, sport_code: sportCode, ...data, computed_at: now },
-    });
+    await this.playerRatingModel.upsert({ player_id: playerId, sport_code: sportCode, ...data, computed_at: now });
     return data.rating;
   }
 
   /** score at the previous assessment (same attendance and verification factors as now); null without one, or when not rated yet */
   async previousRating(playerId: string, sportCode: string): Promise<number | null> {
-    const row = await this.prisma.player_ratings.findUnique({
-      where: { player_id_sport_code: { player_id: playerId, sport_code: sportCode } },
-    });
+    const row = await this.playerRatingModel.findOne({ where: { player_id: playerId, sport_code: sportCode } });
     if (!row || row.rating == null || row.verified_factor == null || row.attendance_factor == null) return null;
-    const prev = await this.prisma.assessments.findMany({
+    const prev = await this.assessmentModel.findAll({
       where: { player_id: playerId, sport_code: sportCode },
-      orderBy: [{ period_month: 'desc' }, { updated_at: 'desc' }],
-      skip: 1,
-      take: 1,
-      include: { assessment_scores: true },
+      include: [{ model: AssessmentScore, as: 'assessment_scores', separate: true }],
+      order: [
+        ['period_month', 'DESC'],
+        ['updated_at', 'DESC'],
+      ],
+      limit: 1,
+      offset: 1,
     });
     const t = prev[0]?.assessment_scores.filter((x) => !x.is_custom).map((x) => x.score) ?? [];
     if (!t.length) return null;
@@ -103,9 +109,9 @@ export class RatingsService {
 
   /** nightly: every player-sport that has an assessment */
   async recomputeAll() {
-    const pairs = await this.prisma.assessments.findMany({
-      distinct: ['player_id', 'sport_code'],
-      select: { player_id: true, sport_code: true },
+    const pairs = await this.assessmentModel.findAll({
+      attributes: ['player_id', 'sport_code'],
+      group: ['player_id', 'sport_code'],
     });
     for (const p of pairs) await this.recompute(p.player_id, p.sport_code);
     return pairs.length;

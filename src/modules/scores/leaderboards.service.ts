@@ -1,15 +1,39 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, literal } from 'sequelize';
 import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { encodeCursor, PageParams } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { dateStr } from '../me/presenters';
 import { bandOf } from '../assessments/summary.service';
+import {
+  Academy,
+  Batch,
+  Booking,
+  City,
+  Coach,
+  CoachScore,
+  Consent,
+  Enrolment,
+  LeaderboardSnapshot,
+  Player,
+  PlayerCareerStats,
+  PlayerRating,
+  Sport,
+  User,
+  Venue,
+} from '../../models';
+
+/** the scored coach is verified in the sport of the score */
+const VERIFIED_IN_SPORT = literal(
+  `EXISTS (SELECT 1 FROM coach_sports v WHERE v.coach_id = "CoachScore"."coach_id"
+     AND v.sport_code = "CoachScore"."sport_code" AND v.status = 'VERIFIED')`,
+);
 
 const DAY = 86_400_000;
 const querySchema = z.object({
@@ -62,7 +86,19 @@ export const segmentKey = (g?: string, b?: string) => `${g ? g[0] : 'ALL'}:${b ?
 @Injectable()
 export class LeaderboardsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Academy) private readonly academyModel: typeof Academy,
+    @InjectModel(Booking) private readonly bookingModel: typeof Booking,
+    @InjectModel(City) private readonly cityModel: typeof City,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(CoachScore) private readonly coachScoreModel: typeof CoachScore,
+    @InjectModel(Consent) private readonly consentModel: typeof Consent,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(LeaderboardSnapshot) private readonly leaderboardSnapshotModel: typeof LeaderboardSnapshot,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(PlayerCareerStats) private readonly playerCareerStatsModel: typeof PlayerCareerStats,
+    @InjectModel(PlayerRating) private readonly playerRatingModel: typeof PlayerRating,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(User) private readonly userModel: typeof User,
     private readonly clock: Clock,
     @Inject(STORAGE) private readonly storage: Storage,
   ) {}
@@ -71,36 +107,52 @@ export class LeaderboardsService {
   private async coaches(sport: string): Promise<Entity[]> {
     const now = this.clock.now();
     const since = new Date(now.getTime() - 30 * DAY);
-    const rows = await this.prisma.coach_scores.findMany({
+    const rows = await this.coachScoreModel.findAll({
       where: {
         sport_code: sport,
-        review_count: { gte: 3 },
-        coaches: {
-          users: { is_suspended: false, deleted_at: null },
-          coach_sports: { some: { sport_code: sport, status: 'VERIFIED' } },
-        },
+        review_count: { [Op.gte]: 3 },
+        '$coaches.users.is_suspended$': false,
+        '$coaches.users.deleted_at$': null,
+        [Op.and]: VERIFIED_IN_SPORT,
       },
-      include: {
-        coaches: {
-          include: { users: true, venues: { include: { cities: true }, orderBy: { created_at: 'asc' }, take: 1 } },
+      include: [
+        {
+          model: Coach,
+          as: 'coaches',
+          include: [
+            { model: User, as: 'users' },
+            {
+              model: Venue,
+              as: 'venues',
+              separate: true,
+              include: [{ model: City, as: 'cities' }],
+              order: [['created_at', 'ASC']],
+              limit: 1,
+            },
+          ],
         },
-      },
+      ],
     });
     const out: Entity[] = [];
     for (const r of rows) {
       const [enr, bk] = await Promise.all([
-        this.prisma.enrolments.findMany({
-          where: { status: { in: ['ACTIVE', 'RENEWAL_DUE'] }, batches: { coach_id: r.coach_id, sport_code: sport } },
-          select: { player_id: true },
+        this.enrolmentModel.findAll({
+          attributes: ['player_id'],
+          where: {
+            status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE'] },
+            '$batches.coach_id$': r.coach_id,
+            '$batches.sport_code$': sport,
+          },
+          include: [{ model: Batch, as: 'batches', attributes: [] }],
         }),
-        this.prisma.bookings.findMany({
+        this.bookingModel.findAll({
+          attributes: ['player_id'],
           where: {
             coach_id: r.coach_id,
             type: 'ONE_ON_ONE',
-            status: { in: ['CONFIRMED', 'COMPLETED'] },
-            created_at: { gte: since },
+            status: { [Op.in]: ['CONFIRMED', 'COMPLETED'] },
+            created_at: { [Op.gte]: since },
           },
-          select: { player_id: true },
         }),
       ]);
       const students = new Set([...enr.map((e) => e.player_id), ...bk.map((b) => b.player_id)]);
@@ -125,26 +177,44 @@ export class LeaderboardsService {
   }
 
   private async players(sport: string): Promise<Entity[]> {
-    const rows = await this.prisma.player_ratings.findMany({
-      where: { sport_code: sport, rating: { not: null }, players: { deleted_at: null } },
-      include: { players: { include: { cities: true, users: { include: { cities: true } } } } },
+    const rows = await this.playerRatingModel.findAll({
+      where: { sport_code: sport, rating: { [Op.ne]: null }, '$players.deleted_at$': null },
+      include: [
+        {
+          model: Player,
+          as: 'players',
+          include: [
+            { model: City, as: 'cities' },
+            { model: User, as: 'users', include: [{ model: City, as: 'cities' }] },
+          ],
+        },
+      ],
     });
     return this.playerEntities(rows.map((r) => ({ players: r.players, score: r.rating! })));
   }
   /** Phase 2 Player rating board: Elo from confirmed matches, minimum 5 rated matches */
   private async ratingPlayers(sport: string): Promise<Entity[]> {
-    const rows = await this.prisma.player_career_stats.findMany({
-      where: { sport_code: sport, rated_matches: { gte: 5 }, players: { deleted_at: null } },
-      include: { players: { include: { cities: true, users: { include: { cities: true } } } } },
+    const rows = await this.playerCareerStatsModel.findAll({
+      where: { sport_code: sport, rated_matches: { [Op.gte]: 5 }, '$players.deleted_at$': null },
+      include: [
+        {
+          model: Player,
+          as: 'players',
+          include: [
+            { model: City, as: 'cities' },
+            { model: User, as: 'users', include: [{ model: City, as: 'cities' }] },
+          ],
+        },
+      ],
     });
     return this.playerEntities(rows.map((r) => ({ players: r.players, score: Math.round(r.rating) })));
   }
   private async playerEntities(rows: { players: any; score: number }[]): Promise<Entity[]> {
     const now = this.clock.now();
     const ids = rows.map((r) => r.players.id);
-    const consents = await this.prisma.consents.findMany({
-      where: { player_id: { in: ids }, type: 'LEADERBOARD_PUBLIC' },
-      orderBy: { created_at: 'desc' },
+    const consents = await this.consentModel.findAll({
+      where: { player_id: { [Op.in]: ids }, type: 'LEADERBOARD_PUBLIC' },
+      order: [['created_at', 'DESC']],
     });
     return rows.map((r) => {
       const p = r.players;
@@ -175,13 +245,14 @@ export class LeaderboardsService {
   }
 
   private async academies(sport: string): Promise<Entity[]> {
-    const acs = await this.prisma.academies.findMany({ include: { cities: true } });
-    const scores = await this.prisma.coach_scores.findMany({
+    const acs = await this.academyModel.findAll({ include: [{ model: City, as: 'cities' }] });
+    const scores = await this.coachScoreModel.findAll({
       where: {
         sport_code: sport,
-        coaches: { academy_id: { not: null }, coach_sports: { some: { sport_code: sport, status: 'VERIFIED' } } },
+        '$coaches.academy_id$': { [Op.ne]: null },
+        [Op.and]: VERIFIED_IN_SPORT,
       },
-      include: { coaches: true },
+      include: [{ model: Coach, as: 'coaches' }],
     });
     const out: Entity[] = [];
     for (const a of acs) {
@@ -239,18 +310,18 @@ export class LeaderboardsService {
       gender: q0.gender || undefined,
       ageBand: q0.ageBand || undefined,
     });
-    if (!(await this.prisma.sports.findUnique({ where: { code: q.sportCode } })))
+    if (!(await this.sportModel.findOne({ where: { code: q.sportCode } })))
       throw new AppError('NOT_FOUND', 'Sport not found', 404);
     if (q.type !== 'PROGRESS' && q.type !== 'PLAYER' && (q.gender || q.ageBand))
       throw new AppError('VALIDATION_FAILED', 'gender and ageBand apply to player boards only', 400, [
         { field: q.gender ? 'gender' : 'ageBand', message: 'players only' },
       ]);
-    const me = await this.prisma.users.findUnique({ where: { id: user.id }, include: { cities: true } });
+    const me = await this.userModel.findOne({ where: { id: user.id }, include: [{ model: City, as: 'cities' }] });
     let scopeValue: string | null = null;
     let scopeLabel = 'India';
     if (q.scope === 'CITY') {
       const id = q.cityId ?? me?.city_id;
-      const city = id ? await this.prisma.cities.findUnique({ where: { id } }) : null;
+      const city = id ? await this.cityModel.findOne({ where: { id } }) : null;
       if (!city)
         throw new AppError('VALIDATION_FAILED', 'cityId is required for city boards', 400, [
           { field: 'cityId', message: 'required' },
@@ -269,16 +340,16 @@ export class LeaderboardsService {
     const all = await this.entities(q.type, q.sportCode);
     const ranked = LeaderboardsService.rank(LeaderboardsService.filter(all, q.scope, scopeValue, q.gender, q.ageBand));
     const segment = q.type === 'PROGRESS' || q.type === 'PLAYER' ? segmentKey(q.gender, q.ageBand) : 'ALL';
-    const snap = await this.prisma.leaderboard_snapshots.findFirst({
+    const snap = await this.leaderboardSnapshotModel.findOne({
       where: {
         type: dbType(q.type),
         sport_code: q.sportCode,
         scope: q.scope,
         scope_value: scopeValue,
         segment,
-        taken_at: { lte: this.clock.now() },
+        taken_at: { [Op.lte]: this.clock.now() },
       },
-      orderBy: { taken_at: 'desc' },
+      order: [['taken_at', 'DESC']],
     });
     const before = new Map<string, number>(((snap?.entries as any[]) ?? []).map((x) => [x.entityId, x.rank]));
     const beforeScore = new Map<string, number>(
@@ -321,27 +392,28 @@ export class LeaderboardsService {
   private async mine(userId: string, type: Type, sport: string): Promise<Set<string>> {
     const ids = new Set<string>();
     const [coach, players, academies] = await Promise.all([
-      this.prisma.coaches.findUnique({ where: { user_id: userId } }),
-      this.prisma.players.findMany({ where: { owner_user_id: userId, deleted_at: null }, select: { id: true } }),
-      this.prisma.academies.findMany({ where: { admin_user_id: userId }, select: { id: true } }),
+      this.coachModel.findOne({ where: { user_id: userId } }),
+      this.playerModel.findAll({ attributes: ['id'], where: { owner_user_id: userId, deleted_at: null } }),
+      this.academyModel.findAll({ attributes: ['id'], where: { admin_user_id: userId } }),
     ]);
     if (type === 'PROGRESS' || type === 'PLAYER') players.forEach((p) => ids.add(p.id));
     if (type === 'COACH') {
       if (coach) ids.add(coach.id);
-      const e = await this.prisma.enrolments.findMany({
+      const e = await this.enrolmentModel.findAll({
+        attributes: [],
         where: {
-          player_id: { in: players.map((p) => p.id) },
-          status: { in: ['ACTIVE', 'RENEWAL_DUE'] },
-          batches: { sport_code: sport },
+          player_id: { [Op.in]: players.map((p) => p.id) },
+          status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE'] },
+          '$batches.sport_code$': sport,
         },
-        select: { batches: { select: { coach_id: true } } },
+        include: [{ model: Batch, as: 'batches', attributes: ['coach_id'] }],
       });
       e.forEach((x) => ids.add(x.batches.coach_id));
     }
     if (type === 'ACADEMY') {
       academies.forEach((a) => ids.add(a.id));
       if (coach) {
-        const c = await this.prisma.coaches.findUnique({ where: { id: coach.id } });
+        const c = await this.coachModel.findOne({ where: { id: coach.id } });
         if (c?.academy_id) ids.add(c.academy_id);
       }
     }
@@ -366,9 +438,9 @@ export class LeaderboardsService {
   // ---------- weekly snapshots (Monday 00:00 IST) ----------
   async snapshotAll(opts: { sportCode?: string } = {}) {
     const now = this.clock.now();
-    const sports = await this.prisma.sports.findMany({
+    const sports = await this.sportModel.findAll({
+      attributes: ['code'],
       where: opts.sportCode ? { code: opts.sportCode } : { enabled: true },
-      select: { code: true },
     });
     let rows = 0;
     for (const s of sports) {
@@ -399,17 +471,15 @@ export class LeaderboardsService {
         for (const grp of groups.values()) {
           const ranked = LeaderboardsService.rank(LeaderboardsService.filter(all, grp.scope, grp.value, grp.g, grp.b));
           if (!ranked.length) continue;
-          await this.prisma.leaderboard_snapshots.create({
-            data: {
-              id: newId(),
-              type: dbType(type),
-              sport_code: s.code,
-              scope: grp.scope,
-              scope_value: grp.value,
-              segment: grp.seg,
-              taken_at: now,
-              entries: ranked.map((r) => ({ entityId: r.e.id, rank: r.rank, score: r.e.score })),
-            },
+          await this.leaderboardSnapshotModel.create({
+            id: newId(),
+            type: dbType(type),
+            sport_code: s.code,
+            scope: grp.scope,
+            scope_value: grp.value,
+            segment: grp.seg,
+            taken_at: now,
+            entries: ranked.map((r) => ({ entityId: r.e.id, rank: r.rank, score: r.e.score })),
           });
           rows++;
         }

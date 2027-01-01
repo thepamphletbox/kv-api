@@ -3,14 +3,16 @@ import { Test } from '@nestjs/testing';
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { AppModule } from '../../src/app.module';
-import { Clock } from '../../src/common/clock';
-import { PrismaService } from '../../src/common/prisma.service';
+import { Clock, istDate } from '../../src/common/clock';
 import { RedisService } from '../../src/common/redis.service';
 import { configureApp } from '../../src/setup';
+import { guardTransactions } from './transaction-guard';
+import { Coach, CoachSport, User, UserRole } from '../../src/models';
+import { Sequelize } from 'sequelize-typescript';
 
 export interface TestCtx {
   app: INestApplication;
-  prisma: PrismaService;
+  sequelize: Sequelize;
   redis: RedisService;
   clock: Clock;
   http: () => ReturnType<typeof request>;
@@ -22,9 +24,10 @@ export async function createTestApp(): Promise<TestCtx> {
   configureApp(app);
   await app.init();
   const redis = app.get(RedisService);
+  guardTransactions(app.get(Sequelize));
   return {
     app,
-    prisma: app.get(PrismaService),
+    sequelize: app.get(Sequelize),
     redis,
     clock: app.get(Clock),
     http: () => request(app.getHttpServer()),
@@ -57,8 +60,8 @@ export async function login(ctx: TestCtx, phone = testPhone()) {
 
 export async function makeAdmin(ctx: TestCtx) {
   const s = await login(ctx);
-  const u = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${s.phone}` } });
-  await ctx.prisma.user_roles.create({ data: { user_id: u.id, role: 'PLATFORM_ADMIN' } });
+  const u = await User.findOne({ where: { phone_e164: `+91${s.phone}` }, rejectOnEmpty: true });
+  await UserRole.create({ user_id: u.id, role: 'PLATFORM_ADMIN' });
   return { ...s, userId: u.id };
 }
 
@@ -68,7 +71,7 @@ export const BIO =
 export async function makeCoach(ctx: TestCtx, name = 'Ravi Kumar') {
   const s = await login(ctx);
   const res = await ctx.http().post('/v1/coach/profile').set(s.auth).send({ displayName: name }).expect(201);
-  const user = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${s.phone}` } });
+  const user = await User.findOne({ where: { phone_e164: `+91${s.phone}` }, rejectOnEmpty: true });
   return { ...s, coachId: res.body.id as string, userId: user.id };
 }
 
@@ -147,15 +150,20 @@ export function batchBody(venueId: string, extra: any = {}) {
 /** Parent account with KYC passed and the PARENT role. */
 export async function makeParent(ctx: TestCtx) {
   const s = await login(ctx);
-  const user = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${s.phone}` } });
+  const user = await User.findOne({ where: { phone_e164: `+91${s.phone}` }, rejectOnEmpty: true });
   await ctx.http().post('/v1/me/roles').set(s.auth).send({ role: 'PARENT' }).expect(201);
-  await ctx.prisma.users.update({ where: { id: user.id }, data: { kyc_status: 'PASSED' } });
+  await User.update({ kyc_status: 'PASSED' }, { where: { id: user.id } });
   return { ...s, userId: user.id };
 }
 
+/** Birth date on `monthDay` of someone who is `age` today, whether or not this year's birthday has passed. */
+export function dobForAge(age: number, monthDay: string): string {
+  const today = istDate(new Date());
+  return `${Number(today.slice(0, 4)) - age - (today.slice(5) < monthDay ? 1 : 0)}-${monthDay}`;
+}
+
 export function childBody(extra: any = {}) {
-  const year = new Date().getUTCFullYear() - 12;
-  return { firstName: 'Ananya', lastName: 'Sharma', dob: `${year}-06-15`, gender: 'FEMALE', ...extra };
+  return { firstName: 'Ananya', lastName: 'Sharma', dob: dobForAge(12, '06-15'), gender: 'FEMALE', ...extra };
 }
 
 /** Child with DATA_PROCESSING consent granted. */
@@ -171,11 +179,11 @@ export async function makeChild(ctx: TestCtx, parent: { auth: { Authorization: s
 }
 
 export async function verifyCoach(ctx: TestCtx, coachId: string, sportCode = 'VOLLEYBALL') {
-  await ctx.prisma.coach_sports.update({
-    where: { coach_id_sport_code: { coach_id: coachId, sport_code: sportCode } },
-    data: { status: 'VERIFIED', verified_at: new Date() },
-  });
-  await ctx.prisma.coaches.update({ where: { id: coachId }, data: { first_verified_at: new Date() } });
+  await CoachSport.update(
+    { status: 'VERIFIED', verified_at: new Date() },
+    { where: { coach_id: coachId, sport_code: sportCode } },
+  );
+  await Coach.update({ first_verified_at: new Date() }, { where: { id: coachId } });
 }
 
 /** IST wall time `daysAhead` days from now (default 2) as ISO instant. */

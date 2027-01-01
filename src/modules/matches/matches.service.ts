@@ -1,11 +1,13 @@
 import { Injectable } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, literal } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { buildPage, PageParams } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { RALLY_RULESETS } from '../../domain/match-rules';
@@ -15,6 +17,18 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { MatchViewService, MATCH_INCLUDE } from './match-view.service';
 import { positionError } from '../../domain/volleyball';
 import { vbPatchSchema, VolleyballService } from './volleyball.service';
+import {
+  Consent,
+  Match,
+  MatchGame,
+  MatchSide,
+  MatchSidePlayer,
+  ParentLink,
+  Player,
+  SessionMember,
+  Sport,
+  User,
+} from '../../models';
 
 const slotInput = z
   .object({
@@ -87,7 +101,17 @@ const listSchema = z.object({
 @Injectable()
 export class MatchesService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Consent) private readonly consentModel: typeof Consent,
+    @InjectModel(Match) private readonly matchModel: typeof Match,
+    @InjectModel(MatchGame) private readonly matchGameModel: typeof MatchGame,
+    @InjectModel(MatchSide) private readonly matchSideModel: typeof MatchSide,
+    @InjectModel(MatchSidePlayer) private readonly matchSidePlayerModel: typeof MatchSidePlayer,
+    @InjectModel(ParentLink) private readonly parentLinkModel: typeof ParentLink,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(SessionMember) private readonly sessionMemberModel: typeof SessionMember,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(User) private readonly userModel: typeof User,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
     private readonly notifications: NotificationsService,
@@ -106,11 +130,10 @@ export class MatchesService {
   private async ensureConsent(player: { id: string; dob: Date }, ownerId: string) {
     if (ageOn(dateStr(player.dob), this.clock.now()) >= 18) return;
     // a teen's consent is granted by the linked parent (D-203); a managed child's by the owning parent
-    const teenOwner =
-      (await this.prisma.parent_links.count({ where: { teen_user_id: ownerId, status: 'ACTIVE' } })) > 0;
-    const c = await this.prisma.consents.findFirst({
+    const teenOwner = (await this.parentLinkModel.count({ where: { teen_user_id: ownerId, status: 'ACTIVE' } })) > 0;
+    const c = await this.consentModel.findOne({
       where: { player_id: player.id, type: 'DATA_PROCESSING', ...(teenOwner ? {} : { parent_user_id: ownerId }) },
-      orderBy: { created_at: 'desc' },
+      order: [['created_at', 'DESC']],
     });
     if (!c?.granted)
       throw new AppError('CONSENT_REQUIRED', 'Parent consent is needed before a minor can play a match', 422);
@@ -124,7 +147,7 @@ export class MatchesService {
 
   /** sport-aware validation (VB-BE-01): the sport must exist and have scoring enabled */
   private async scoringSport(code: string) {
-    const sport = await this.prisma.sports.findUnique({ where: { code } });
+    const sport = await this.sportModel.findOne({ where: { code } });
     if (!sport) throw new AppError('NOT_FOUND', 'Sport not found', 404);
     if (!sport.scoring_enabled || (code !== 'VOLLEYBALL' && !RALLY_RULESETS[code]))
       throw new AppError('VALIDATION_FAILED', 'Match scoring is not available for this sport yet', 422, [
@@ -138,8 +161,8 @@ export class MatchesService {
     await this.scoringSport(b.sportCode);
     const per = b.category === 'SINGLES' ? 1 : 2;
     const mine = b.myPlayerId
-      ? await this.prisma.players.findFirst({ where: { id: b.myPlayerId, owner_user_id: user.id, deleted_at: null } })
-      : await this.prisma.players.findFirst({ where: { owner_user_id: user.id, is_self: true, deleted_at: null } });
+      ? await this.playerModel.findOne({ where: { id: b.myPlayerId, owner_user_id: user.id, deleted_at: null } })
+      : await this.playerModel.findOne({ where: { owner_user_id: user.id, is_self: true, deleted_at: null } });
     if (!mine)
       throw new AppError(
         b.myPlayerId ? 'NOT_FOUND' : 'VALIDATION_FAILED',
@@ -173,12 +196,12 @@ export class MatchesService {
       throw new AppError('VALIDATION_FAILED', 'A phone is invited twice', 400, [
         { field: 'players', message: 'duplicate invite' },
       ]);
-    const me = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
+    const me = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
     if (phones.includes(me.phone_e164.replace(/^\+91/, '')))
       throw new AppError('VALIDATION_FAILED', 'You cannot invite yourself', 400, [
         { field: 'players', message: 'self invite' },
       ]);
-    const found = await this.prisma.players.findMany({ where: { id: { in: ids }, deleted_at: null } });
+    const found = await this.playerModel.findAll({ where: { id: { [Op.in]: ids }, deleted_at: null } });
     if (found.length !== ids.length) throw new AppError('NOT_FOUND', 'Player not found', 404);
     const byId = new Map(found.map((p) => [p.id, p]));
     // slot rows
@@ -244,9 +267,9 @@ export class MatchesService {
       scorerUserId = b.scorerUserId;
     }
     const id = newId();
-    await this.prisma.$transaction(async (tx) => {
-      await tx.matches.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.matchModel.create(
+        {
           id,
           kind: 'FRIENDLY',
           visibility: b.visibility ?? 'FOLLOWERS',
@@ -264,20 +287,25 @@ export class MatchesService {
           fun_commentary: b.funCommentary,
           locale: b.locale,
         },
-      });
-      await tx.match_sides.createMany({
-        data: [
+        { transaction: tx },
+      );
+      await this.matchSideModel.bulkCreate(
+        [
           { match_id: id, side_no: 1 },
           { match_id: id, side_no: 2 },
         ],
-      });
-      await tx.match_side_players.createMany({ data: rows.map((r) => ({ match_id: id, ...r })) });
+        { transaction: tx },
+      );
+      await this.matchSidePlayerModel.bulkCreate(
+        rows.map((r) => ({ match_id: id, ...r })),
+        { transaction: tx },
+      );
     });
     // notify invited people
     for (const r of rows.filter((x) => x.status === 'INVITED')) {
       const target = r.player_id
         ? byId.get(r.player_id)!.owner_user_id
-        : (await this.prisma.users.findUnique({ where: { phone_e164: r.invite_phone } }))?.id;
+        : (await this.userModel.findOne({ where: { phone_e164: r.invite_phone } }))?.id;
       if (target)
         await this.notify(
           target,
@@ -294,7 +322,7 @@ export class MatchesService {
   }
 
   private async checkScorer(scorerUserId: string, participantOwners: string[]) {
-    const u = await this.prisma.users.findUnique({ where: { id: scorerUserId } });
+    const u = await this.userModel.findOne({ where: { id: scorerUserId } });
     if (!u || u.deleted_at || u.is_suspended) throw new AppError('NOT_FOUND', 'Scorer not found', 404);
     if (participantOwners.includes(scorerUserId))
       throw new AppError('VALIDATION_FAILED', 'The scorer cannot be a player in the match', 422, [
@@ -315,22 +343,31 @@ export class MatchesService {
       sportCode: q0.sportCode || undefined,
       needsMyAction: q0.needsMyAction || undefined,
     });
-    const me = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
-    const rows = await this.prisma.matches.findMany({
+    const me = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
+    const slots = await this.matchSidePlayerModel.findAll({
+      attributes: ['match_id'],
+      where: {
+        [Op.or]: [{ '$players.owner_user_id$': user.id }, { invite_phone: me.phone_e164, player_id: null }],
+      },
+      include: [{ model: Player, as: 'players', attributes: [] }],
+    });
+    const rows = await this.matchModel.findAll({
       where: {
         ...(q.status ? { status: q.status } : {}),
         ...(q.sportCode ? { sport_code: q.sportCode } : {}),
-        OR: [
+        [Op.or]: [
           { created_by_user_id: user.id },
           { scorer_user_id: user.id },
           { pending_scorer_user_id: user.id },
-          { match_side_players: { some: { players: { owner_user_id: user.id } } } },
-          { match_side_players: { some: { invite_phone: me.phone_e164, player_id: null } } },
+          { id: { [Op.in]: slots.map((x) => x.match_id) } },
         ],
       },
       include: MATCH_INCLUDE,
-      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
-      take: 200,
+      order: [
+        ['created_at', 'DESC'],
+        ['id', 'DESC'],
+      ],
+      limit: 200,
     });
     const dtos = [];
     for (const m of rows) dtos.push(await this.view.dto(m, user.id, user.roles));
@@ -342,18 +379,21 @@ export class MatchesService {
   /** PUBLIC same-city live matches plus every live match the viewer may see (D-96) */
   async live(user: AuthUser, q: Record<string, any>, page: PageParams) {
     const off = page.cursor?.o ? Number(page.cursor.o) : 0;
-    const me = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
-    const rows = await this.prisma.matches.findMany({
+    const me = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
+    const rows = await this.matchModel.findAll({
       where: { status: 'LIVE', ...(q.sportCode ? { sport_code: String(q.sportCode) } : {}) },
       include: MATCH_INCLUDE,
-      orderBy: [{ started_at: 'desc' }, { id: 'desc' }],
-      take: 300,
+      order: [
+        ['started_at', 'DESC'],
+        ['id', 'DESC'],
+      ],
+      limit: 300,
     });
     const cities = new Map(
       (
-        await this.prisma.users.findMany({
-          where: { id: { in: [...new Set(rows.map((r: any) => r.created_by_user_id))] as string[] } },
-          select: { id: true, city_id: true },
+        await this.userModel.findAll({
+          attributes: ['id', 'city_id'],
+          where: { id: { [Op.in]: [...new Set(rows.map((r: any) => r.created_by_user_id))] as string[] } },
         })
       ).map((u) => [u.id, u.city_id]),
     );
@@ -382,10 +422,10 @@ export class MatchesService {
       (x: any) => x.players?.owner_user_id === user.id && ageOn(dateStr(x.players.dob), this.clock.now()) < 18,
     );
     if (!mine.length) throw new AppError('NOT_FOUND', 'Match not found', 404);
-    await this.prisma.match_side_players.updateMany({
-      where: { id: { in: mine.map((x: any) => x.id) } },
-      data: { public_ok: allow },
-    });
+    await this.matchSidePlayerModel.update(
+      { public_ok: allow },
+      { where: { id: { [Op.in]: mine.map((x: any) => x.id) } } },
+    );
     return this.view.dto(await this.view.load(id), user.id, user.roles);
   }
 
@@ -401,14 +441,14 @@ export class MatchesService {
     ) {
       if (b.scoringMode === 'QUICK' && m.scoring_mode === 'DETAILED')
         throw new AppError('CONFLICT', 'A match cannot switch back to quick scoring', 409);
-      await this.prisma.matches.update({
-        where: { id },
-        data: {
+      await this.matchModel.update(
+        {
           visibility: b.visibility,
           ...(b.scoringMode ? { scoring_mode: b.scoringMode } : {}),
           updated_at: this.clock.now(),
         },
-      });
+        { where: { id } },
+      );
       return this.view.dto(await this.view.load(id), user.id, user.roles);
     }
     if (b.scoringMode) {
@@ -425,10 +465,7 @@ export class MatchesService {
       )
         throw new AppError('FORBIDDEN', 'Only the scorer can change the scoring mode', 403);
       if (m.status === 'LIVE') {
-        await this.prisma.matches.update({
-          where: { id },
-          data: { scoring_mode: b.scoringMode, updated_at: this.clock.now() },
-        });
+        await this.matchModel.update({ scoring_mode: b.scoringMode, updated_at: this.clock.now() }, { where: { id } });
         return this.view.dto(await this.view.load(id), user.id, user.roles);
       }
     }
@@ -471,7 +508,7 @@ export class MatchesService {
       );
       if (
         m.session_id &&
-        !(await this.prisma.session_members.count({
+        !(await this.sessionMemberModel.count({
           where: { session_id: m.session_id, user_id: b.scorerUserId, status: 'ACCEPTED' },
         }))
       )
@@ -480,7 +517,7 @@ export class MatchesService {
         ]);
       data.scorer_user_id = b.scorerUserId;
     }
-    await this.prisma.matches.update({ where: { id }, data: { ...data, updated_at: this.clock.now() } });
+    await this.matchModel.update({ ...data, updated_at: this.clock.now() }, { where: { id } });
     if (data.scorer_user_id && data.scorer_user_id !== m.scorer_user_id)
       await this.notify(
         data.scorer_user_id,
@@ -526,7 +563,7 @@ export class MatchesService {
         accepted_at: this.clock.now(),
       };
     } else if (b.playerId) {
-      const p = await this.prisma.players.findFirst({ where: { id: b.playerId, deleted_at: null } });
+      const p = await this.playerModel.findOne({ where: { id: b.playerId, deleted_at: null } });
       if (!p) throw new AppError('NOT_FOUND', 'Player not found', 404);
       if (m.match_side_players.some((s: any) => s.player_id === p.id && s.id !== slot.id))
         throw new AppError('CONFLICT', 'Player is already in this match', 409);
@@ -569,7 +606,7 @@ export class MatchesService {
         invite_token: randomBytes(12).toString('base64url'),
         accepted_at: null,
       };
-      target = (await this.prisma.users.findUnique({ where: { phone_e164: e164 } }))?.id;
+      target = (await this.userModel.findOne({ where: { phone_e164: e164 } }))?.id;
     }
     if (b.position) {
       if (m.sport_code !== 'VOLLEYBALL')
@@ -580,16 +617,15 @@ export class MatchesService {
       if (pe) throw new AppError('VALIDATION_FAILED', pe, 422, [{ field: 'position', message: pe }]);
       data.playing_position = b.position;
     }
-    await this.prisma.match_side_players.update({ where: { id: slot.id }, data });
+    await this.matchSidePlayerModel.update(data, { where: { id: slot.id } });
     const after = await this.view.load(id);
     if (b.playerId && after.category === 'MIXED_DOUBLES') {
       const g = after.match_side_players
         .filter((s: any) => s.side_no === b.sideNo && s.players)
         .map((s: any) => s.players.gender);
       if (!this.mixedOk(g)) {
-        await this.prisma.match_side_players.update({
-          where: { id: slot.id },
-          data: {
+        await this.matchSidePlayerModel.update(
+          {
             player_id: slot.player_id,
             status: slot.status,
             parent_approval: slot.parent_approval,
@@ -598,7 +634,8 @@ export class MatchesService {
             invite_token: slot.invite_token,
             invite_name: slot.invite_name,
           },
-        });
+          { where: { id: slot.id } },
+        );
         throw new AppError('VALIDATION_FAILED', 'Mixed doubles needs one man and one woman per side', 422);
       }
     }
@@ -616,7 +653,7 @@ export class MatchesService {
 
   /** the slot the caller may act on (accept/decline) */
   private async mySlot(user: AuthUser, m: any, b: { playerId?: string; token?: string }) {
-    const me = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
+    const me = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
     let slot: any;
     if (b.token) {
       slot = m.match_side_players.find((s: any) => s.invite_token && s.invite_token === b.token);
@@ -647,13 +684,12 @@ export class MatchesService {
     if (!slot.player_id) {
       const pid =
         b.playerId ??
-        (await this.prisma.players.findFirst({ where: { owner_user_id: user.id, is_self: true, deleted_at: null } }))
-          ?.id;
+        (await this.playerModel.findOne({ where: { owner_user_id: user.id, is_self: true, deleted_at: null } }))?.id;
       if (!pid)
         throw new AppError('VALIDATION_FAILED', 'Choose the player who will take this slot', 422, [
           { field: 'playerId', message: 'required' },
         ]);
-      player = await this.prisma.players.findFirst({ where: { id: pid, owner_user_id: user.id, deleted_at: null } });
+      player = await this.playerModel.findOne({ where: { id: pid, owner_user_id: user.id, deleted_at: null } });
       if (!player) throw new AppError('NOT_FOUND', 'Player not found', 404);
       if (m.match_side_players.some((s: any) => s.player_id === player.id))
         throw new AppError('CONFLICT', 'That player is already in this match', 409);
@@ -669,9 +705,8 @@ export class MatchesService {
     }
     const minor = this.isMinor(player);
     if (minor) await this.ensureConsent(player, user.id);
-    await this.prisma.match_side_players.update({
-      where: { id: slot.id },
-      data: {
+    await this.matchSidePlayerModel.update(
+      {
         player_id: player.id,
         status: 'ACCEPTED',
         accepted_at: this.clock.now(),
@@ -679,12 +714,13 @@ export class MatchesService {
         parent_approval: minor ? 'APPROVED' : 'NOT_REQUIRED',
         parent_user_id: minor ? user.id : null,
       },
-    });
+      { where: { id: slot.id } },
+    );
     if (m.session_id)
-      await this.prisma.session_members.updateMany({
-        where: { session_id: m.session_id, user_id: user.id, status: 'INVITED' },
-        data: { status: 'ACCEPTED' },
-      }); // accepting the match joins the session
+      await this.sessionMemberModel.update(
+        { status: 'ACCEPTED' },
+        { where: { session_id: m.session_id, user_id: user.id, status: 'INVITED' } },
+      ); // accepting the match joins the session
     await this.notify(
       m.created_by_user_id,
       'MATCH_INVITE_ACCEPTED',
@@ -701,14 +737,14 @@ export class MatchesService {
     const m = await this.view.load(id);
     if (m.status !== 'SCHEDULED') throw new AppError('CONFLICT', 'The match has already started', 409);
     const slot = await this.mySlot(user, m, b);
-    await this.prisma.match_side_players.update({
-      where: { id: slot.id },
-      data: {
+    await this.matchSidePlayerModel.update(
+      {
         status: 'DECLINED',
         parent_approval: slot.parent_approval === 'PENDING' ? 'DECLINED' : slot.parent_approval,
         invite_token: null,
       },
-    });
+      { where: { id: slot.id } },
+    );
     await this.notify(
       m.created_by_user_id,
       'MATCH_INVITE_DECLINED',
@@ -721,13 +757,13 @@ export class MatchesService {
   }
 
   async invitePreview(user: AuthUser, token: string) {
-    const slot = await this.prisma.match_side_players.findUnique({
+    const slot = await this.matchSidePlayerModel.findOne({
       where: { invite_token: token },
-      include: { matches: { include: { users_matches_created_by_user_idTousers: true } } },
+      include: [{ model: Match, as: 'matches', include: [{ model: User, as: 'created_by_user' }] }],
     });
     if (!slot) throw new AppError('NOT_FOUND', 'Invite not found or already used', 404);
     const m = slot.matches;
-    const c = m.users_matches_created_by_user_idTousers;
+    const c = m.created_by_user;
     return {
       matchId: m.id,
       sportCode: m.sport_code,
@@ -749,16 +785,12 @@ export class MatchesService {
     if (!dto.ready)
       throw new AppError('PLAYERS_PENDING', 'Waiting for every player to accept (and a parent to approve minors)', 409);
     const now = this.clock.now();
-    await this.prisma.$transaction(async (tx) => {
-      await tx.matches.update({
-        where: { id },
-        data: { status: 'LIVE', started_at: now, updated_at: now, rally_version: { increment: 1 } },
-      });
-      await tx.match_games.upsert({
-        where: { match_id_game_no: { match_id: id, game_no: 1 } },
-        update: {},
-        create: { match_id: id, game_no: 1 },
-      });
+    await this.sequelize.transaction(async (tx) => {
+      await this.matchModel.update(
+        { status: 'LIVE', started_at: now, updated_at: now, rally_version: literal('rally_version + 1') },
+        { where: { id }, transaction: tx },
+      );
+      await this.matchGameModel.bulkCreate([{ match_id: id, game_no: 1 }], { ignoreDuplicates: true, transaction: tx });
     });
     return this.view.liveDto(await this.view.load(id));
   }

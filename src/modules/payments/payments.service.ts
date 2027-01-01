@@ -1,6 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, UniqueConstraintError } from 'sequelize';
 import {
   GatewayCustomer,
   GatewayEvent,
@@ -17,7 +19,6 @@ import { env } from '../../common/env';
 import { newId } from '../../common/ids';
 import { pctOf } from '../../common/money';
 import { buildPage, parsePage } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { RedisService } from '../../common/redis.service';
 import { parse } from '../../common/validation';
@@ -27,6 +28,19 @@ import { cycleFor, priceFor, Plan } from '../enrolments/pricing';
 import { EnrolmentsService } from '../enrolments/enrolments.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { simplePdf } from './pdf';
+import {
+  AuditLog,
+  Batch,
+  Booking,
+  Coach,
+  Enrolment,
+  Invoice,
+  Payment,
+  Player,
+  Refund,
+  Sport,
+  User,
+} from '../../models';
 
 const orderSchema = z
   .object({
@@ -48,7 +62,14 @@ const FILE_TTL_SEC = 300;
 @Injectable()
 export class PaymentsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(AuditLog) private readonly auditLogModel: typeof AuditLog,
+    @InjectModel(Booking) private readonly bookingModel: typeof Booking,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Invoice) private readonly invoiceModel: typeof Invoice,
+    @InjectModel(Payment) private readonly paymentModel: typeof Payment,
+    @InjectModel(Refund) private readonly refundModel: typeof Refund,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(User) private readonly userModel: typeof User,
     private readonly clock: Clock,
     private readonly cfg: AppConfig,
     private readonly redis: RedisService,
@@ -68,9 +89,12 @@ export class PaymentsService {
     let autopayMax: number | null = null;
     if (b.enrolmentId) {
       await this.enrolments.expireDue();
-      const e = await this.prisma.enrolments.findUnique({
+      const e = await this.enrolmentModel.findOne({
         where: { id: b.enrolmentId },
-        include: { players: true, batches: true },
+        include: [
+          { model: Player, as: 'players' },
+          { model: Batch, as: 'batches' },
+        ],
       });
       if (!e || e.players.owner_user_id !== user.id) throw new AppError('NOT_FOUND', 'Enrolment not found', 404);
       if (!['PENDING_PAYMENT', 'OFFERED', 'RENEWAL_DUE'].includes(e.status)) {
@@ -95,7 +119,7 @@ export class PaymentsService {
       }
     } else {
       await this.bookings.expireHolds();
-      const bk = await this.prisma.bookings.findUnique({ where: { id: b.bookingId! } });
+      const bk = await this.bookingModel.findOne({ where: { id: b.bookingId! } });
       if (!bk || bk.booked_by_user_id !== user.id) throw new AppError('NOT_FOUND', 'Booking not found', 404);
       if (bk.status !== 'HELD')
         throw bk.status === 'EXPIRED'
@@ -112,45 +136,44 @@ export class PaymentsService {
     }
     const target = b.enrolmentId ? { enrolment_id: b.enrolmentId } : { booking_id: b.bookingId };
     // one open order per target: a retry with a new key resumes it; a failed one starts a fresh order
-    const open = await this.prisma.payments.findFirst({
-      where: { ...target, status: { in: ['CREATED', 'AUTHORIZED'] } },
-      orderBy: { created_at: 'desc' },
+    const open = await this.paymentModel.findOne({
+      where: { ...target, status: { [Op.in]: ['CREATED', 'AUTHORIZED'] } },
+      order: [['created_at', 'DESC']],
     });
     if (open) {
       if (open.autopay_requested !== !!autopayMax)
-        await this.prisma.payments.update({ where: { id: open.id }, data: { autopay_requested: !!autopayMax } });
+        await this.paymentModel.update({ autopay_requested: !!autopayMax }, { where: { id: open.id } });
       return this.orderDto(open.id, user, autopayMax, undefined);
     }
-    if (purpose !== 'RENEWAL' && (await this.prisma.payments.count({ where: { ...target, status: 'CAPTURED' } })))
+    if (purpose !== 'RENEWAL' && (await this.paymentModel.count({ where: { ...target, status: 'CAPTURED' } })))
       throw new AppError('CONFLICT', 'Already paid', 409);
 
     const id = newId();
     const order = await this.gateway.createOrder(amount, id, await this.customer(user.id));
-    await this.prisma.payments.create({
-      data: {
-        id,
-        payer_user_id: user.id,
-        purpose,
-        ...target,
-        coach_id: coachId,
-        amount_paise: amount,
-        status: 'CREATED',
-        gateway: this.gateway.name,
-        gateway_order_id: order.orderId,
-        idempotency_key: `${user.id}:${idemKey}`,
-        autopay_requested: !!autopayMax,
-        created_at: now,
-        updated_at: now,
-      },
+    await this.paymentModel.create({
+      id,
+      payer_user_id: user.id,
+      purpose,
+      ...target,
+      coach_id: coachId,
+      amount_paise: amount,
+      status: 'CREATED',
+      gateway: this.gateway.name,
+      gateway_order_id: order.orderId,
+      idempotency_key: `${user.id}:${idemKey}`,
+      autopay_requested: !!autopayMax,
+      created_at: now,
+      updated_at: now,
     });
     return this.orderDto(id, user, autopayMax, order);
   }
 
   /** Who pays, for the gateway's checkout (Cashfree needs id and phone). */
   private async customer(userId: string): Promise<GatewayCustomer> {
-    const u = await this.prisma.users.findUniqueOrThrow({
+    const u = await this.userModel.findOne({
       where: { id: userId },
-      include: { players: { where: { is_self: true }, take: 1 } },
+      include: [{ model: Player, as: 'players', separate: true, where: { is_self: true }, limit: 1 }],
+      rejectOnEmpty: true,
     });
     const self = u.players[0];
     return {
@@ -163,10 +186,11 @@ export class PaymentsService {
 
   /** `order` is the gateway's answer when we just created it; a resumed order asks the gateway again (same receipt). */
   private async orderDto(id: string, user: AuthUser, autopayMax: number | null, order: GatewayOrder | undefined) {
-    const p = await this.prisma.payments.findUniqueOrThrow({ where: { id } });
-    const u = await this.prisma.users.findUniqueOrThrow({
+    const p = await this.paymentModel.findOne({ where: { id }, rejectOnEmpty: true });
+    const u = await this.userModel.findOne({
       where: { id: user.id },
-      include: { players: { where: { is_self: true }, take: 1 } },
+      include: [{ model: Player, as: 'players', separate: true, where: { is_self: true }, limit: 1 }],
+      rejectOnEmpty: true,
     });
     const self = u.players[0];
     return {
@@ -200,23 +224,23 @@ export class PaymentsService {
   }
 
   async apply(ev: GatewayEvent) {
-    const p = await this.prisma.payments.findUnique({
+    const p = await this.paymentModel.findOne({
       where: { gateway_order_id: ev.orderId },
-      include: { coaches: true },
+      include: [{ model: Coach, as: 'coaches' }],
     });
     if (!p) return; // not ours; acknowledge so the provider stops retrying
     const now = this.clock.now();
     if (ev.type === 'payment.failed') {
-      const r = await this.prisma.payments.updateMany({
-        where: { id: p.id, status: { in: ['CREATED', 'AUTHORIZED'] } },
-        data: {
+      const [rCount] = await this.paymentModel.update(
+        {
           status: 'FAILED',
           failure_reason: ev.failureReason ?? 'Payment failed',
           method: ev.method ?? null,
           updated_at: now,
         },
-      });
-      if (r.count)
+        { where: { id: p.id, status: { [Op.in]: ['CREATED', 'AUTHORIZED'] } } },
+      );
+      if (rCount)
         await this.notifications.notify({
           userId: p.payer_user_id,
           event: 'PAYMENT_FAILED',
@@ -232,9 +256,8 @@ export class PaymentsService {
     const free =
       p.coaches.first_verified_at && now.getTime() - p.coaches.first_verified_at.getTime() < freeDays * 86_400_000;
     const commission = free ? 0 : pctOf(p.amount_paise, pct); // BR-37
-    const up = await this.prisma.payments.updateMany({
-      where: { id: p.id, status: { in: ['CREATED', 'AUTHORIZED', 'FAILED'] } },
-      data: {
+    const [upCount] = await this.paymentModel.update(
+      {
         status: 'CAPTURED',
         gateway_payment_id: ev.paymentId,
         method: ev.method ?? null,
@@ -243,8 +266,9 @@ export class PaymentsService {
         commission_paise: commission,
         updated_at: now,
       },
-    });
-    if (up.count !== 1) return;
+      { where: { id: p.id, status: { [Op.in]: ['CREATED', 'AUTHORIZED', 'FAILED'] } } },
+    );
+    if (upCount !== 1) return;
     await this.createInvoice(p.id, p.coaches.gstin, p.amount_paise, now);
     await this.notifications.notify({
       userId: p.payer_user_id,
@@ -262,26 +286,22 @@ export class PaymentsService {
     } catch (e: any) {
       // money was taken but the seat/slot is gone (hold ran out and someone else got it): queue a full refund for BE-26 to process
       if (!(e instanceof AppError) || ![409].includes(e.getStatus())) throw e;
-      await this.prisma.refunds.create({
-        data: {
-          id: newId(),
-          payment_id: p.id,
-          computed_paise: p.amount_paise,
-          approved_paise: p.amount_paise,
-          status: 'APPROVED',
-          reason: `AUTO: ${e.code} after payment`,
-          created_at: now,
-          updated_at: now,
-        },
+      await this.refundModel.create({
+        id: newId(),
+        payment_id: p.id,
+        computed_paise: p.amount_paise,
+        approved_paise: p.amount_paise,
+        status: 'APPROVED',
+        reason: `AUTO: ${e.code} after payment`,
+        created_at: now,
+        updated_at: now,
       });
-      await this.prisma.audit_log.create({
-        data: {
-          action: 'PAYMENT_UNFULFILLED',
-          entity_type: 'payment',
-          entity_id: p.id,
-          after: { code: e.code },
-          created_at: now,
-        },
+      await this.auditLogModel.create({
+        action: 'PAYMENT_UNFULFILLED',
+        entity_type: 'payment',
+        entity_id: p.id,
+        after: { code: e.code },
+        created_at: now,
       });
       await this.notifications.notify({
         userId: p.payer_user_id,
@@ -295,13 +315,13 @@ export class PaymentsService {
 
   /** US-PAY-02: the payer opted in, so register a UPI AutoPay mandate (max = 1.2 x fee) once the first payment is captured. */
   private async createMandate(enrolmentId: string, amount: number, userId: string) {
-    const e = await this.prisma.enrolments.findUnique({ where: { id: enrolmentId } });
+    const e = await this.enrolmentModel.findOne({ where: { id: enrolmentId } });
     if (!e || e.autopay_mandate_id) return;
     const m = await this.gateway.createMandate(enrolmentId, Math.round(amount * 1.2));
-    await this.prisma.enrolments.update({
-      where: { id: enrolmentId },
-      data: { autopay_mandate_id: m.mandateId, updated_at: this.clock.now() },
-    });
+    await this.enrolmentModel.update(
+      { autopay_mandate_id: m.mandateId, updated_at: this.clock.now() },
+      { where: { id: enrolmentId } },
+    );
     await this.notifications.notify({
       userId,
       event: 'AUTOPAY_ACTIVATED',
@@ -313,14 +333,17 @@ export class PaymentsService {
 
   /** DELETE /autopay/mandates/{enrolmentId} */
   async cancelMandate(user: AuthUser, enrolmentId: string) {
-    const e = await this.prisma.enrolments.findUnique({ where: { id: enrolmentId }, include: { players: true } });
+    const e = await this.enrolmentModel.findOne({
+      where: { id: enrolmentId },
+      include: [{ model: Player, as: 'players' }],
+    });
     if (!e || e.players.owner_user_id !== user.id || !e.autopay_mandate_id)
       throw new AppError('NOT_FOUND', 'No active AutoPay for this enrolment', 404);
     await this.gateway.cancelMandate(e.autopay_mandate_id);
-    await this.prisma.enrolments.update({
-      where: { id: enrolmentId },
-      data: { autopay_mandate_id: null, updated_at: this.clock.now() },
-    });
+    await this.enrolmentModel.update(
+      { autopay_mandate_id: null, updated_at: this.clock.now() },
+      { where: { id: enrolmentId } },
+    );
   }
 
   private link(p: { enrolment_id: string | null; booking_id: string | null; id: string }) {
@@ -329,7 +352,7 @@ export class PaymentsService {
 
   /** Dev/mock only: finish an order by sending ourselves the same signed webhook a gateway would. */
   async devFinish(paymentId: string, result: 'succeed' | 'fail') {
-    const p = await this.prisma.payments.findUnique({ where: { id: paymentId } });
+    const p = await this.paymentModel.findOne({ where: { id: paymentId } });
     if (!p?.gateway_order_id) throw new AppError('NOT_FOUND', 'Payment not found', 404);
     const body = Buffer.from(
       JSON.stringify({
@@ -357,26 +380,24 @@ export class PaymentsService {
     })();
     const prefix = `WU/${fy}/`;
     for (let attempt = 0; attempt < 6; attempt++) {
-      const last = await this.prisma.invoices.findFirst({
-        where: { number: { startsWith: prefix } },
-        orderBy: { number: 'desc' },
+      const last = await this.invoiceModel.findOne({
+        where: { number: { [Op.like]: `${prefix}%` } },
+        order: [['number', 'DESC']],
       });
       const seq = (last ? Number(last.number.slice(prefix.length)) : 0) + 1 + attempt;
       try {
-        await this.prisma.invoices.create({
-          data: {
-            id: newId(),
-            payment_id: paymentId,
-            number: `${prefix}${String(seq).padStart(6, '0')}`,
-            coach_gstin: gstin,
-            amount_paise: amount,
-            issued_at: now,
-          },
+        await this.invoiceModel.create({
+          id: newId(),
+          payment_id: paymentId,
+          number: `${prefix}${String(seq).padStart(6, '0')}`,
+          coach_gstin: gstin,
+          amount_paise: amount,
+          issued_at: now,
         });
         return;
       } catch (e: any) {
-        if (e?.code !== 'P2002') throw e;
-        if (await this.prisma.invoices.findUnique({ where: { payment_id: paymentId } })) return;
+        if (!(e instanceof UniqueConstraintError)) throw e;
+        if (await this.invoiceModel.findOne({ where: { payment_id: paymentId } })) return;
       }
     }
     throw new AppError('INTERNAL', 'Could not allocate an invoice number', 500);
@@ -388,9 +409,9 @@ export class PaymentsService {
 
   /** GET /invoices/{id}/pdf: 302 to a short-lived signed URL served by this API (works in mock and live mode). */
   async invoiceRedirect(user: AuthUser, invoiceId: string): Promise<string> {
-    const inv = await this.prisma.invoices.findUnique({
+    const inv = await this.invoiceModel.findOne({
       where: { id: invoiceId },
-      include: { payments: { include: { coaches: true } } },
+      include: [{ model: Payment, as: 'payments', include: [{ model: Coach, as: 'coaches' }] }],
     });
     const admin = user.roles.includes('PLATFORM_ADMIN');
     if (!inv || !(inv.payments.payer_user_id === user.id || inv.payments.coaches.user_id === user.id || admin))
@@ -410,9 +431,18 @@ export class PaymentsService {
       !timingSafeEqual(given, good)
     )
       throw new AppError('FORBIDDEN', 'Link expired or invalid', 403);
-    const inv = await this.prisma.invoices.findUnique({
+    const inv = await this.invoiceModel.findOne({
       where: { id: invoiceId },
-      include: { payments: { include: { coaches: true, users: true } } },
+      include: [
+        {
+          model: Payment,
+          as: 'payments',
+          include: [
+            { model: Coach, as: 'coaches' },
+            { model: User, as: 'users' },
+          ],
+        },
+      ],
     });
     if (!inv) throw new AppError('NOT_FOUND', 'Invoice not found', 404);
     const p = inv.payments;
@@ -446,22 +476,25 @@ export class PaymentsService {
     coach_id: string;
   }): Promise<string> {
     if (p.enrolment_id) {
-      const e = await this.prisma.enrolments.findUnique({ where: { id: p.enrolment_id }, include: { batches: true } });
+      const e = await this.enrolmentModel.findOne({
+        where: { id: p.enrolment_id },
+        include: [{ model: Batch, as: 'batches' }],
+      });
       if (e) {
         const d = e.cycle_start ?? p.created_at;
         return `${e.batches.title} · ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
       }
     }
     if (p.booking_id) {
-      const b = await this.prisma.bookings.findUnique({ where: { id: p.booking_id } });
-      const sport = b ? await this.prisma.sports.findUnique({ where: { code: b.sport_code } }) : null;
+      const b = await this.bookingModel.findOne({ where: { id: p.booking_id } });
+      const sport = b ? await this.sportModel.findOne({ where: { code: b.sport_code } }) : null;
       return `${sport?.name ?? 'Session'} ${p.purpose === 'TRIAL' ? 'trial' : '1-on-1 session'}`;
     }
     return 'WhistleUp payment';
   }
 
   private async dto(p: any) {
-    const inv = p.invoices ?? (await this.prisma.invoices.findUnique({ where: { payment_id: p.id } }));
+    const inv = p.invoices ?? (await this.invoiceModel.findOne({ where: { payment_id: p.id } }));
     return {
       id: p.id,
       status: p.status,
@@ -476,29 +509,32 @@ export class PaymentsService {
   }
 
   async get(user: AuthUser, id: string) {
-    const p = await this.prisma.payments.findUnique({ where: { id }, include: { invoices: true } });
+    const p = await this.paymentModel.findOne({ where: { id }, include: [{ model: Invoice, as: 'invoices' }] });
     if (!p || p.payer_user_id !== user.id) throw new AppError('NOT_FOUND', 'Payment not found', 404);
     return this.dto(p);
   }
 
   async listMine(user: AuthUser, query: Record<string, any>) {
     const { limit, cursor } = parsePage(query);
-    const rows = await this.prisma.payments.findMany({
+    const rows = await this.paymentModel.findAll({
       where: {
         payer_user_id: user.id,
-        status: { not: 'CREATED' },
+        status: { [Op.ne]: 'CREATED' },
         ...(cursor?.t
           ? {
-              OR: [
-                { created_at: { lt: new Date(cursor.t) } },
-                { created_at: new Date(cursor.t), id: { lt: String(cursor.id) } },
+              [Op.or]: [
+                { created_at: { [Op.lt]: new Date(cursor.t) } },
+                { created_at: new Date(cursor.t), id: { [Op.lt]: String(cursor.id) } },
               ],
             }
           : {}),
       },
-      include: { invoices: true },
-      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
-      take: limit + 1,
+      include: [{ model: Invoice, as: 'invoices' }],
+      order: [
+        ['created_at', 'DESC'],
+        ['id', 'DESC'],
+      ],
+      limit: limit + 1,
     });
     const page = buildPage(rows, limit, (r) => ({ t: r.created_at.toISOString(), id: r.id }));
     return { items: await Promise.all(page.items.map((r) => this.dto(r))), nextCursor: page.nextCursor };

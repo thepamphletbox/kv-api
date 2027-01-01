@@ -1,12 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import { createHmac, timingSafeEqual } from 'crypto';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, Transaction } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AppConfig } from '../../common/app-config.service';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { env } from '../../common/env';
 import { Hooks } from '../../common/hooks';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { istDateOf } from '../../domain/time';
@@ -14,6 +16,18 @@ import { SessionsService } from '../batches/sessions.service';
 import { BookingsService } from '../bookings/bookings.service';
 import { dateStr } from '../me/presenters';
 import { NotificationsService } from '../notifications/notifications.service';
+import {
+  Attendance,
+  AuditLog,
+  Batch,
+  Booking,
+  Coach,
+  ParentLink,
+  Player,
+  Session,
+  SessionParticipant,
+  Venue,
+} from '../../models';
 
 const MIN = 60_000;
 const OPEN_BEFORE_MIN = 30;
@@ -32,7 +46,14 @@ const cancelSchema = z.object({ reason: z.string().trim().min(3).max(300) });
 @Injectable()
 export class AttendanceService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Attendance) private readonly attendanceModel: typeof Attendance,
+    @InjectModel(AuditLog) private readonly auditLogModel: typeof AuditLog,
+    @InjectModel(Booking) private readonly bookingModel: typeof Booking,
+    @InjectModel(ParentLink) private readonly parentLinkModel: typeof ParentLink,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(Session) private readonly sessionModel: typeof Session,
+    @InjectModel(SessionParticipant) private readonly sessionParticipantModel: typeof SessionParticipant,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly cfg: AppConfig,
     private readonly notifications: NotificationsService,
@@ -42,9 +63,13 @@ export class AttendanceService {
 
   // ---------- access ----------
   private async load(user: AuthUser, sessionId: string, opts: { allowAdmin?: boolean } = { allowAdmin: true }) {
-    const s = await this.prisma.sessions.findUnique({
+    const s = await this.sessionModel.findOne({
       where: { id: sessionId },
-      include: { venues: true, batches: true, coaches: true },
+      include: [
+        { model: Venue, as: 'venues' },
+        { model: Batch, as: 'batches' },
+        { model: Coach, as: 'coaches' },
+      ],
     });
     const admin = !!opts.allowAdmin && user.roles.includes('PLATFORM_ADMIN');
     if (!s || !(s.coaches.user_id === user.id || admin)) throw new AppError('NOT_FOUND', 'Session not found', 404);
@@ -66,11 +91,11 @@ export class AttendanceService {
 
   private async rosterDto(s: any) {
     const now = this.clock.now();
-    const parts = await this.prisma.session_participants.findMany({
+    const parts = await this.sessionParticipantModel.findAll({
       where: { session_id: s.id },
-      include: { players: true },
+      include: [{ model: Player, as: 'players' }],
     });
-    const att = await this.prisma.attendance.findMany({ where: { session_id: s.id } });
+    const att = await this.attendanceModel.findAll({ where: { session_id: s.id } });
     const entries = parts
       .map((p) => {
         const a = att.find((x) => x.player_id === p.player_id);
@@ -118,9 +143,9 @@ export class AttendanceService {
         'Attendance can be marked from 30 minutes before the session until 24 hours after it ends. Ask an admin to edit it.',
         409,
       );
-    const parts = await this.prisma.session_participants.findMany({
+    const parts = await this.sessionParticipantModel.findAll({
       where: { session_id: sessionId },
-      include: { players: true },
+      include: [{ model: Player, as: 'players' }],
     });
     const byPlayer = new Map(parts.map((p) => [p.player_id, p]));
     const bad = b.entries.filter((e) => !byPlayer.has(e.playerId));
@@ -132,39 +157,35 @@ export class AttendanceService {
         bad.map((e) => ({ field: 'entries.playerId', message: `${e.playerId} is not on the roster` })),
       );
     const last = new Map(b.entries.map((e) => [e.playerId, e.status])); // last write wins inside one request
-    const before = await this.prisma.attendance.findMany({
-      where: { session_id: sessionId, player_id: { in: [...last.keys()] } },
+    const before = await this.attendanceModel.findAll({
+      where: { session_id: sessionId, player_id: { [Op.in]: [...last.keys()] } },
     });
     const source = isCoach ? 'COACH' : 'ADMIN';
     const changed: { playerId: string; status: string }[] = [];
-    await this.prisma.$transaction(async (tx) => {
+    await this.sequelize.transaction(async (tx) => {
       for (const [playerId, status] of last) {
         const prev = before.find((x) => x.player_id === playerId);
-        await tx.attendance.upsert({
-          where: { session_id_player_id: { session_id: sessionId, player_id: playerId } },
-          update: { status, source, marked_by_user_id: user.id, marked_at: now },
-          create: {
-            session_id: sessionId,
-            player_id: playerId,
-            status,
-            source,
-            marked_by_user_id: user.id,
-            marked_at: now,
+        await this.attendanceModel.bulkCreate(
+          [{ session_id: sessionId, player_id: playerId, status, source, marked_by_user_id: user.id, marked_at: now }],
+          {
+            updateOnDuplicate: ['status', 'source', 'marked_by_user_id', 'marked_at'],
+            conflictAttributes: ['session_id', 'player_id'],
+            transaction: tx,
           },
-        });
+        );
         if (prev?.status !== status) {
           changed.push({ playerId, status });
           await this.packageUsage(tx, s.batch_id, playerId, prev?.status ?? null, status);
         }
         const bookingId = byPlayer.get(playerId)!.booking_id;
         if (bookingId && status !== 'EXCUSED')
-          await tx.bookings.updateMany({
-            where: { id: bookingId, status: { in: ['CONFIRMED', 'COMPLETED', 'NO_SHOW'] } },
-            data: { status: status === 'PRESENT' ? 'COMPLETED' : 'NO_SHOW' },
-          });
+          await this.bookingModel.update(
+            { status: status === 'PRESENT' ? 'COMPLETED' : 'NO_SHOW' },
+            { where: { id: bookingId, status: { [Op.in]: ['CONFIRMED', 'COMPLETED', 'NO_SHOW'] } }, transaction: tx },
+          );
       }
       if (s.ends_at <= now && s.status === 'SCHEDULED')
-        await tx.sessions.update({ where: { id: sessionId }, data: { status: 'COMPLETED' } });
+        await this.sessionModel.update({ status: 'COMPLETED' }, { where: { id: sessionId }, transaction: tx });
     });
     await this.audit(user, sessionId, changed, admin && !isCoach);
     await this.notifyParents(
@@ -173,16 +194,21 @@ export class AttendanceService {
       byPlayer,
     );
     return this.rosterDto(
-      await this.prisma.sessions.findUniqueOrThrow({
+      await this.sessionModel.findOne({
         where: { id: sessionId },
-        include: { venues: true, batches: true, coaches: true },
+        include: [
+          { model: Venue, as: 'venues' },
+          { model: Batch, as: 'batches' },
+          { model: Coach, as: 'coaches' },
+        ],
+        rejectOnEmpty: true,
       }),
     );
   }
 
   /** D-60: PACKAGE / PER_SESSION enrolments use one session when a player becomes PRESENT; correcting it away from PRESENT gives it back. */
   private async packageUsage(
-    db: Pick<PrismaService, '$executeRaw'>,
+    tx: Transaction | null,
     batchId: string | null,
     playerId: string,
     prev: string | null,
@@ -191,9 +217,12 @@ export class AttendanceService {
     if (!batchId) return;
     const delta = next === 'PRESENT' && prev !== 'PRESENT' ? -1 : prev === 'PRESENT' && next !== 'PRESENT' ? 1 : 0;
     if (!delta) return;
-    await db.$executeRaw`UPDATE enrolments SET sessions_remaining = GREATEST(0, sessions_remaining + ${delta}), updated_at = now()
-      WHERE batch_id = ${batchId}::uuid AND player_id = ${playerId}::uuid AND plan IN ('PACKAGE', 'PER_SESSION')
-        AND status IN ('ACTIVE', 'RENEWAL_DUE') AND sessions_remaining IS NOT NULL`;
+    await this.sequelize.query(
+      `UPDATE enrolments SET sessions_remaining = GREATEST(0, sessions_remaining + $1), updated_at = now()
+      WHERE batch_id = $2::uuid AND player_id = $3::uuid AND plan IN ('PACKAGE', 'PER_SESSION')
+        AND status IN ('ACTIVE', 'RENEWAL_DUE') AND sessions_remaining IS NOT NULL`,
+      { bind: [delta, batchId, playerId], transaction: tx },
+    );
   }
 
   private async audit(
@@ -203,15 +232,13 @@ export class AttendanceService {
     byAdmin: boolean,
   ) {
     if (byAdmin && changed.length)
-      await this.prisma.audit_log.create({
-        data: {
-          actor_user_id: user.id,
-          action: 'ATTENDANCE_ADMIN_EDIT',
-          entity_type: 'session',
-          entity_id: sessionId,
-          after: { changed } as any,
-          created_at: this.clock.now(),
-        },
+      await this.auditLogModel.create({
+        actor_user_id: user.id,
+        action: 'ATTENDANCE_ADMIN_EDIT',
+        entity_type: 'session',
+        entity_id: sessionId,
+        after: { changed } as any,
+        created_at: this.clock.now(),
       });
   }
 
@@ -222,9 +249,7 @@ export class AttendanceService {
       let to: string | null = p.owner_user_id;
       if (p.is_self) {
         // adults are not notified about themselves; a teen's parent is (D-204)
-        const link = await this.prisma.parent_links.findFirst({
-          where: { teen_user_id: p.owner_user_id, status: 'ACTIVE' },
-        });
+        const link = await this.parentLinkModel.findOne({ where: { teen_user_id: p.owner_user_id, status: 'ACTIVE' } });
         to = link?.parent_user_id ?? null;
       }
       if (!to) continue;
@@ -267,8 +292,8 @@ export class AttendanceService {
     const ttl = await this.ttl();
     const bucket = Math.floor(now.getTime() / ttl);
     const [expected, checkedIn] = await Promise.all([
-      this.prisma.session_participants.count({ where: { session_id: sessionId } }),
-      this.prisma.attendance.count({ where: { session_id: sessionId, status: 'PRESENT' } }),
+      this.sessionParticipantModel.count({ where: { session_id: sessionId } }),
+      this.attendanceModel.count({ where: { session_id: sessionId, status: 'PRESENT' } }),
     ]);
     return {
       token: `${sessionId}.${bucket}.${this.sig(sessionId, bucket)}`,
@@ -298,11 +323,11 @@ export class AttendanceService {
     const ttl = await this.ttl();
     if (now.getTime() >= (bucket + 1) * ttl)
       throw new AppError('QR_EXPIRED', 'This QR code expired. Ask your coach to refresh it.', 410);
-    const player = await this.prisma.players.findFirst({
+    const player = await this.playerModel.findOne({
       where: { id: b.playerId, owner_user_id: user.id, deleted_at: null },
     });
     if (!player) throw new AppError('NOT_FOUND', 'Player not found', 404);
-    const s = await this.prisma.sessions.findUnique({ where: { id: sessionId } });
+    const s = await this.sessionModel.findOne({ where: { id: sessionId } });
     if (!s) throw new AppError('NOT_FOUND', 'Session not found', 404);
     if (!this.qrWindow(s, now))
       throw new AppError(
@@ -310,37 +335,35 @@ export class AttendanceService {
         'Check-in is open from 15 minutes before to 30 minutes after the session starts',
         409,
       );
-    if (!(await this.prisma.session_participants.count({ where: { session_id: sessionId, player_id: player.id } })))
+    if (!(await this.sessionParticipantModel.count({ where: { session_id: sessionId, player_id: player.id } })))
       throw new AppError('FORBIDDEN', 'This player is not booked into this session', 403);
-    const prev = await this.prisma.attendance.findUnique({
-      where: { session_id_player_id: { session_id: sessionId, player_id: player.id } },
-    });
+    const prev = await this.attendanceModel.findOne({ where: { session_id: sessionId, player_id: player.id } });
     if (prev && prev.source !== 'QR') {
       if (prev.status === 'PRESENT')
         return { sessionId, playerId: player.id, status: 'PRESENT', checkedInAt: prev.marked_at.toISOString() };
       throw new AppError('CONFLICT', 'Your coach already marked attendance for this session', 409);
     }
-    const row = await this.prisma.attendance.upsert({
-      where: { session_id_player_id: { session_id: sessionId, player_id: player.id } },
-      update: {},
-      create: {
-        session_id: sessionId,
-        player_id: player.id,
-        status: 'PRESENT',
-        source: 'QR',
-        marked_by_user_id: user.id,
-        marked_at: now,
-      },
+    await this.attendanceModel.bulkCreate(
+      [
+        {
+          session_id: sessionId,
+          player_id: player.id,
+          status: 'PRESENT',
+          source: 'QR',
+          marked_by_user_id: user.id,
+          marked_at: now,
+        },
+      ],
+      { ignoreDuplicates: true },
+    );
+    const row = await this.attendanceModel.findOne({
+      where: { session_id: sessionId, player_id: player.id },
+      rejectOnEmpty: true,
     });
-    if (!prev) await this.packageUsage(this.prisma, s.batch_id, player.id, null, 'PRESENT');
-    const part = await this.prisma.session_participants.findUnique({
-      where: { session_id_player_id: { session_id: sessionId, player_id: player.id } },
-    });
+    if (!prev) await this.packageUsage(null, s.batch_id, player.id, null, 'PRESENT');
+    const part = await this.sessionParticipantModel.findOne({ where: { session_id: sessionId, player_id: player.id } });
     if (part?.booking_id)
-      await this.prisma.bookings.updateMany({
-        where: { id: part.booking_id, status: 'CONFIRMED' },
-        data: { status: 'COMPLETED' },
-      });
+      await this.bookingModel.update({ status: 'COMPLETED' }, { where: { id: part.booking_id, status: 'CONFIRMED' } });
     return { sessionId, playerId: player.id, status: 'PRESENT', checkedInAt: row.marked_at.toISOString() };
   }
 
@@ -352,40 +375,43 @@ export class AttendanceService {
       throw new AppError('CONFLICT', `A ${s.status.toLowerCase()} session cannot be cancelled`, 409);
     if (s.starts_at <= this.clock.now()) throw new AppError('CONFLICT', 'This session has already started', 409);
     if (s.kind === 'ONE_ON_ONE') {
-      const bk = await this.prisma.bookings.findFirst({
-        where: { session_id: sessionId, status: { in: ['HELD', 'CONFIRMED'] } },
+      const bk = await this.bookingModel.findOne({
+        where: { session_id: sessionId, status: { [Op.in]: ['HELD', 'CONFIRMED'] } },
       });
       if (bk) await this.bookings.cancel(user, bk.id, { reason: b.reason });
       else await this.sessions.cancelSessions([sessionId], b.reason);
     } else {
       await this.sessions.cancelSessions([sessionId], b.reason);
-      const trials = await this.prisma.bookings.findMany({
-        where: { session_id: sessionId, status: { in: ['HELD', 'CONFIRMED'] } },
-        select: { id: true, price_paise: true },
+      const trials = await this.bookingModel.findAll({
+        attributes: ['id', 'price_paise'],
+        where: { session_id: sessionId, status: { [Op.in]: ['HELD', 'CONFIRMED'] } },
       });
       for (const t of trials) {
-        await this.prisma.bookings.updateMany({
-          where: { id: t.id, status: { in: ['HELD', 'CONFIRMED'] } },
-          data: { status: 'CANCELLED_BY_COACH', hold_expires_at: null },
-        });
+        await this.bookingModel.update(
+          { status: 'CANCELLED_BY_COACH', hold_expires_at: null },
+          { where: { id: t.id, status: { [Op.in]: ['HELD', 'CONFIRMED'] } } },
+        );
         if (t.price_paise > 0) await Hooks.emit('booking.cancelled', t.id);
       }
     }
-    await this.prisma.audit_log.create({
-      data: {
-        actor_user_id: user.id,
-        action: 'SESSION_CANCELLED',
-        entity_type: 'session',
-        entity_id: sessionId,
-        after: { reason: b.reason },
-        created_at: this.clock.now(),
-      },
+    await this.auditLogModel.create({
+      actor_user_id: user.id,
+      action: 'SESSION_CANCELLED',
+      entity_type: 'session',
+      entity_id: sessionId,
+      after: { reason: b.reason },
+      created_at: this.clock.now(),
     });
     return (
       await this.rosterDto(
-        await this.prisma.sessions.findUniqueOrThrow({
+        await this.sessionModel.findOne({
           where: { id: sessionId },
-          include: { venues: true, batches: true, coaches: true },
+          include: [
+            { model: Venue, as: 'venues' },
+            { model: Batch, as: 'batches' },
+            { model: Coach, as: 'coaches' },
+          ],
+          rejectOnEmpty: true,
         }),
       )
     ).session;
@@ -393,14 +419,16 @@ export class AttendanceService {
 
   /** Job (every 15 min): sessions that ended are COMPLETED. */
   async completeEnded(opts: { batchId?: string } = {}) {
-    const r = await this.prisma.sessions.updateMany({
-      where: {
-        status: 'SCHEDULED',
-        ends_at: { lt: this.clock.now() },
-        ...(opts.batchId ? { batch_id: opts.batchId } : {}),
+    const [rCount] = await this.sessionModel.update(
+      { status: 'COMPLETED' },
+      {
+        where: {
+          status: 'SCHEDULED',
+          ends_at: { [Op.lt]: this.clock.now() },
+          ...(opts.batchId ? { batch_id: opts.batchId } : {}),
+        },
       },
-      data: { status: 'COMPLETED' },
-    });
-    return r.count;
+    );
+    return rCount;
   }
 }

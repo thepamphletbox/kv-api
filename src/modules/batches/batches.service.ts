@@ -1,13 +1,15 @@
 import { buildPage, PageParams } from '../../common/pagination';
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { Hooks } from '../../common/hooks';
 import { AppConfig } from '../../common/app-config.service';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { AppError } from '../../common/problem';
-import { PrismaService } from '../../common/prisma.service';
 import { parse } from '../../common/validation';
 import { seatsLeft } from '../../domain/seats';
 import { scheduleLabel, scheduleSelfOverlap } from '../../domain/sessions-gen';
@@ -15,6 +17,7 @@ import { addDays, istDateOf } from '../../domain/time';
 import { CoachService } from '../coach/coach.service';
 import { VenuesService } from '../venues/venues.service';
 import { SessionsService } from './sessions.service';
+import { AuditLog, Batch, BatchSchedule, Coach, CoachSport, Enrolment, Session, Venue } from '../../models';
 
 const date = z
   .string()
@@ -78,7 +81,13 @@ const slug = (s: string) =>
 @Injectable()
 export class BatchesService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(AuditLog) private readonly auditLogModel: typeof AuditLog,
+    @InjectModel(Batch) private readonly batchModel: typeof Batch,
+    @InjectModel(BatchSchedule) private readonly batchScheduleModel: typeof BatchSchedule,
+    @InjectModel(CoachSport) private readonly coachSportModel: typeof CoachSport,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Session) private readonly sessionModel: typeof Session,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly cfg: AppConfig,
     private readonly coach: CoachService,
@@ -126,11 +135,7 @@ export class BatchesService {
   }
 
   private async assertCoachSport(coachId: string, sportCode: string) {
-    if (
-      !(await this.prisma.coach_sports.findUnique({
-        where: { coach_id_sport_code: { coach_id: coachId, sport_code: sportCode } },
-      }))
-    ) {
+    if (!(await this.coachSportModel.findOne({ where: { coach_id: coachId, sport_code: sportCode } }))) {
       this.fail([{ field: 'sportCode', message: 'add this sport to your coach profile first' }]);
     }
   }
@@ -145,9 +150,9 @@ export class BatchesService {
     if (status === 'ACTIVE') this.assertMinorsAllowed(coach, b.minAge);
     const id = newId();
     const now = this.clock.now();
-    await this.prisma.$transaction([
-      this.prisma.batches.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.batchModel.create(
+        {
           id,
           coach_id: coach.id,
           sport_code: b.sportCode,
@@ -176,24 +181,26 @@ export class BatchesService {
           created_at: now,
           updated_at: now,
         },
-      }),
-      this.prisma.batch_schedule.createMany({
-        data: b.schedule.map((s) => ({
+        { transaction: tx },
+      );
+      await this.batchScheduleModel.bulkCreate(
+        b.schedule.map((s) => ({
           id: newId(),
           batch_id: id,
           weekday: s.weekday,
           start_time: new Date(`1970-01-01T${s.startTime}:00Z`),
           duration_min: s.durationMin,
         })),
-      }),
-    ]);
+        { transaction: tx },
+      );
+    });
     if (status === 'ACTIVE') await this.sessions.generateForBatch(id);
     return this.dto(id);
   }
 
   private async owned(user: AuthUser, id: string) {
     const coach = await this.coach.coachOf(user.id);
-    const b = await this.prisma.batches.findUnique({ where: { id } });
+    const b = await this.batchModel.findOne({ where: { id } });
     if (!b) throw new AppError('NOT_FOUND', 'Batch not found', 404);
     if (b.coach_id !== coach.id) throw new AppError('FORBIDDEN', 'This is not your batch', 403);
     return { batch: b, coach };
@@ -236,18 +243,17 @@ export class BatchesService {
       await this.coach.assertVenueForSport(coach, merged.venueId, merged.sportCode);
     const publishing = b.status === 'ACTIVE' && batch.status === 'DRAFT';
     if (publishing || batch.status === 'ACTIVE') this.assertMinorsAllowed(coach, merged.minAge);
-    const enrolledCount = await this.prisma.enrolments.count({
-      where: { batch_id: id, status: { in: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'OFFERED'] } },
+    const enrolledCount = await this.enrolmentModel.count({
+      where: { batch_id: id, status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'OFFERED'] } },
     });
     if (merged.capacity < enrolledCount)
       this.fail([{ field: 'capacity', message: `capacity cannot go below current enrolments (${enrolledCount})` }]);
 
     const scheduleChanged =
       !!b.schedule && JSON.stringify([...b.schedule].sort(cmp)) !== JSON.stringify([...cur].sort(cmp));
-    const ops: any[] = [
-      this.prisma.batches.update({
-        where: { id },
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.batchModel.update(
+        {
           sport_code: merged.sportCode,
           venue_id: merged.venueId,
           title: merged.title,
@@ -273,23 +279,21 @@ export class BatchesService {
           status: publishing ? 'ACTIVE' : undefined,
           updated_at: this.clock.now(),
         },
-      }),
-    ];
-    if (scheduleChanged) {
-      ops.push(this.prisma.batch_schedule.deleteMany({ where: { batch_id: id } }));
-      ops.push(
-        this.prisma.batch_schedule.createMany({
-          data: merged.schedule.map((s) => ({
-            id: newId(),
-            batch_id: id,
-            weekday: s.weekday,
-            start_time: new Date(`1970-01-01T${s.startTime}:00Z`),
-            duration_min: s.durationMin,
-          })),
-        }),
+        { where: { id }, transaction: tx },
       );
-    }
-    await this.prisma.$transaction(ops);
+      if (!scheduleChanged) return;
+      await this.batchScheduleModel.destroy({ where: { batch_id: id }, transaction: tx });
+      await this.batchScheduleModel.bulkCreate(
+        merged.schedule.map((s) => ({
+          id: newId(),
+          batch_id: id,
+          weekday: s.weekday,
+          start_time: new Date(`1970-01-01T${s.startTime}:00Z`),
+          duration_min: s.durationMin,
+        })),
+        { transaction: tx },
+      );
+    });
     if (publishing || batch.status === 'ACTIVE')
       await this.sessions.generateForBatch(id, { regenerate: scheduleChanged || !!b.startDate || !!b.endDate });
     return this.dto(id);
@@ -317,31 +321,29 @@ export class BatchesService {
       if (s.endDate < istDateOf(batch.start_date))
         this.fail([{ field: 'endDate', message: 'endDate must be on or after startDate' }], 'endDate invalid');
     }
-    await this.prisma.batches.update({
-      where: { id },
-      data: {
+    await this.batchModel.update(
+      {
         status: s.status,
         updated_at: now,
         ...(s.status === 'CLOSED' ? { end_date: new Date(`${s.endDate}T00:00:00Z`) } : {}),
       },
-    });
-    await this.prisma.audit_log.create({
-      data: {
-        actor_user_id: user.id,
-        action: `BATCH_${s.status}`,
-        entity_type: 'batch',
-        entity_id: id,
-        before: { status: batch.status },
-        after: { status: s.status, reason: s.reason ?? null },
-        created_at: now,
-      },
+      { where: { id } },
+    );
+    await this.auditLogModel.create({
+      actor_user_id: user.id,
+      action: `BATCH_${s.status}`,
+      entity_type: 'batch',
+      entity_id: id,
+      before: { status: batch.status },
+      after: { status: s.status, reason: s.reason ?? null },
+      created_at: now,
     });
     if (s.status === 'ACTIVE') await this.sessions.generateForBatch(id);
     if (s.status === 'CLOSED') {
       const cutoff = new Date(new Date(`${addDays(s.endDate!, 1)}T00:00:00Z`).getTime() - 330 * 60_000); // first instant after endDate (IST)
-      const late = await this.prisma.sessions.findMany({
-        where: { batch_id: id, status: 'SCHEDULED', starts_at: { gte: cutoff } },
-        select: { id: true },
+      const late = await this.sessionModel.findAll({
+        attributes: ['id'],
+        where: { batch_id: id, status: 'SCHEDULED', starts_at: { [Op.gte]: cutoff } },
       });
       await this.sessions.cancelSessions(
         late.map((x) => x.id),
@@ -353,7 +355,7 @@ export class BatchesService {
   }
 
   async get(user: AuthUser, id: string) {
-    const b = await this.prisma.batches.findUnique({ where: { id }, include: { coaches: true } });
+    const b = await this.batchModel.findOne({ where: { id }, include: [{ model: Coach, as: 'coaches' }] });
     if (!b) throw new AppError('NOT_FOUND', 'Batch not found', 404);
     if (b.status === 'DRAFT' && b.coaches.user_id !== user.id) throw new AppError('NOT_FOUND', 'Batch not found', 404);
     return this.dto(id);
@@ -362,10 +364,10 @@ export class BatchesService {
   async listForCoach(user: AuthUser, status?: string) {
     const st = status ? parse(z.enum(['DRAFT', 'ACTIVE', 'PAUSED', 'CLOSED']), status) : undefined;
     const coach = await this.coach.coachOf(user.id);
-    const rows = await this.prisma.batches.findMany({
+    const rows = await this.batchModel.findAll({
+      attributes: ['id'],
       where: { coach_id: coach.id, ...(st ? { status: st } : {}) },
-      orderBy: { created_at: 'desc' },
-      select: { id: true },
+      order: [['created_at', 'DESC']],
     });
     return Promise.all(rows.map((r) => this.dto(r.id)));
   }
@@ -373,14 +375,25 @@ export class BatchesService {
   /** Batches run by the academy's member coaches, newest first (keyset on created_at,id). */
   async listForAcademy(academyId: string, page: PageParams) {
     const c = page.cursor;
-    const rows = await this.prisma.batches.findMany({
+    const rows = await this.batchModel.findAll({
+      attributes: ['id', 'created_at'],
       where: {
-        coaches: { academy_id: academyId },
-        ...(c ? { OR: [{ created_at: { lt: new Date(c.d) } }, { created_at: new Date(c.d), id: { lt: c.id } }] } : {}),
+        '$coaches.academy_id$': academyId,
+        ...(c
+          ? {
+              [Op.or]: [
+                { created_at: { [Op.lt]: new Date(c.d) } },
+                { created_at: new Date(c.d), id: { [Op.lt]: c.id } },
+              ],
+            }
+          : {}),
       },
-      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
-      take: page.limit + 1,
-      select: { id: true, created_at: true },
+      include: [{ model: Coach, as: 'coaches', attributes: [] }],
+      order: [
+        ['created_at', 'DESC'],
+        ['id', 'DESC'],
+      ],
+      limit: page.limit + 1,
     });
     const p = buildPage(rows, page.limit, (r) => ({ d: r.created_at.toISOString(), id: r.id }));
     return { items: await Promise.all(p.items.map((r) => this.dto(r.id))), nextCursor: p.nextCursor };
@@ -394,16 +407,16 @@ export class BatchesService {
     const from = q.from ?? today;
     const to = q.to ?? addDays(today, 56);
     if (to < from) this.fail([{ field: 'to', message: 'to must be on or after from' }], 'Invalid range');
-    const rows = await this.prisma.sessions.findMany({
+    const rows = await this.sessionModel.findAll({
       where: {
         batch_id: id,
         starts_at: {
-          gte: new Date(new Date(`${from}T00:00:00Z`).getTime() - 330 * 60_000),
-          lt: new Date(new Date(`${addDays(to, 1)}T00:00:00Z`).getTime() - 330 * 60_000),
+          [Op.gte]: new Date(new Date(`${from}T00:00:00Z`).getTime() - 330 * 60_000),
+          [Op.lt]: new Date(new Date(`${addDays(to, 1)}T00:00:00Z`).getTime() - 330 * 60_000),
         },
       },
-      include: { venues: true },
-      orderBy: { starts_at: 'asc' },
+      include: [{ model: Venue, as: 'venues' }],
+      order: [['starts_at', 'ASC']],
     });
     return rows.map((s) => ({
       id: s.id,
@@ -421,15 +434,19 @@ export class BatchesService {
   }
 
   async dto(id: string) {
-    const b = await this.prisma.batches.findUniqueOrThrow({ where: { id }, include: { coaches: true } });
+    const b = await this.batchModel.findOne({
+      where: { id },
+      include: [{ model: Coach, as: 'coaches' }],
+      rejectOnEmpty: true,
+    });
     const now = this.clock.now();
     const [schedule, enrol, waitlist, venue] = await Promise.all([
       this.sessions.scheduleOf(id),
-      this.prisma.enrolments.findMany({
-        where: { batch_id: id, status: { in: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'OFFERED'] } },
-        select: { status: true, hold_expires_at: true },
+      this.enrolmentModel.findAll({
+        attributes: ['status', 'hold_expires_at'],
+        where: { batch_id: id, status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'OFFERED'] } },
       }),
-      this.prisma.enrolments.count({ where: { batch_id: id, status: 'WAITLISTED' } }),
+      this.enrolmentModel.count({ where: { batch_id: id, status: 'WAITLISTED' } }),
       this.venues.get(b.venue_id),
     ]);
     const rows = enrol.map((e) => ({ status: e.status, holdExpiresAt: e.hold_expires_at }));

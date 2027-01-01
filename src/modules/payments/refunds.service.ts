@@ -1,12 +1,13 @@
 import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
 import { PAYMENT_GATEWAY, PaymentGateway } from '../../provider/payment/payment-gateway';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { Hooks } from '../../common/hooks';
 import { newId } from '../../common/ids';
 import { buildPage, parsePage } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { closureRefund, refundQuote } from '../../domain/refund';
@@ -14,6 +15,7 @@ import { istDateOf } from '../../domain/time';
 import { SessionsService } from '../batches/sessions.service';
 import { EnrolmentsService } from '../enrolments/enrolments.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { AuditLog, Batch, Coach, Enrolment, Payment, Player, Refund, Session, SessionParticipant } from '../../models';
 
 const COACH_WINDOW_HOURS = 48;
 const STATUSES = [
@@ -38,7 +40,13 @@ const inr = (p: number) => `Rs ${(p / 100).toFixed(2)}`;
 @Injectable()
 export class RefundsService implements OnModuleInit {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(AuditLog) private readonly auditLogModel: typeof AuditLog,
+    @InjectModel(Batch) private readonly batchModel: typeof Batch,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Payment) private readonly paymentModel: typeof Payment,
+    @InjectModel(Refund) private readonly refundModel: typeof Refund,
+    @InjectModel(SessionParticipant) private readonly sessionParticipantModel: typeof SessionParticipant,
     private readonly clock: Clock,
     private readonly notifications: NotificationsService,
     private readonly enrolments: EnrolmentsService,
@@ -53,15 +61,18 @@ export class RefundsService implements OnModuleInit {
 
   // ---------- quote ----------
   private async refundable(user: AuthUser | null, enrolmentId: string) {
-    const e = await this.prisma.enrolments.findUnique({
+    const e = await this.enrolmentModel.findOne({
       where: { id: enrolmentId },
-      include: { players: true, batches: true },
+      include: [
+        { model: Player, as: 'players' },
+        { model: Batch, as: 'batches' },
+      ],
     });
     if (!e || (user && e.players.owner_user_id !== user.id))
       throw new AppError('NOT_FOUND', 'Enrolment not found', 404);
-    const payment = await this.prisma.payments.findFirst({
-      where: { enrolment_id: enrolmentId, status: { in: ['CAPTURED', 'PARTIALLY_REFUNDED'] } },
-      orderBy: { captured_at: 'desc' },
+    const payment = await this.paymentModel.findOne({
+      where: { enrolment_id: enrolmentId, status: { [Op.in]: ['CAPTURED', 'PARTIALLY_REFUNDED'] } },
+      order: [['captured_at', 'DESC']],
     });
     return { e, payment };
   }
@@ -69,9 +80,10 @@ export class RefundsService implements OnModuleInit {
   /** Sessions this enrolment was expected at in the current cycle (cancelled ones do not count). */
   private async sessionCounts(enrolmentId: string) {
     const now = this.clock.now();
-    const rows = await this.prisma.session_participants.findMany({
-      where: { enrolment_id: enrolmentId, is_trial: false, sessions: { status: { not: 'CANCELLED' } } },
-      select: { sessions: { select: { ends_at: true } } },
+    const rows = await this.sessionParticipantModel.findAll({
+      attributes: [],
+      where: { enrolment_id: enrolmentId, is_trial: false, '$sessions.status$': { [Op.ne]: 'CANCELLED' } },
+      include: [{ model: Session, as: 'sessions', attributes: ['ends_at'] }],
     });
     return { inCycle: rows.length, held: rows.filter((r) => r.sessions.ends_at <= now).length };
   }
@@ -120,30 +132,29 @@ export class RefundsService implements OnModuleInit {
     const { e, payment } = await this.refundable(user, b.enrolmentId);
     if (!payment || !['ACTIVE', 'RENEWAL_DUE'].includes(e.status))
       throw new AppError('REFUND_NOT_ALLOWED', 'There is no refundable payment for this enrolment', 422);
-    if (await this.prisma.refunds.count({ where: { payment_id: payment.id, status: { in: [...OPEN] } } }))
+    if (await this.refundModel.count({ where: { payment_id: payment.id, status: { [Op.in]: [...OPEN] } } }))
       throw new AppError('REFUND_NOT_ALLOWED', 'A refund for this payment is already in progress or done', 409);
     const q = await this.compute(e, payment.amount_paise);
     const auto = q.eligible && q.amountPaise > 0;
     const id = newId();
     const now = this.clock.now();
-    await this.prisma.refunds.create({
-      data: {
-        id,
-        payment_id: payment.id,
-        requested_by_user_id: user.id,
-        computed_paise: q.amountPaise,
-        approved_paise: auto ? q.amountPaise : null,
-        status: auto ? 'APPROVED' : 'PENDING_COACH',
-        reason: b.reason ?? null,
-        created_at: now,
-        updated_at: now,
-      },
+    await this.refundModel.create({
+      id,
+      payment_id: payment.id,
+      requested_by_user_id: user.id,
+      computed_paise: q.amountPaise,
+      approved_paise: auto ? q.amountPaise : null,
+      status: auto ? 'APPROVED' : 'PENDING_COACH',
+      reason: b.reason ?? null,
+      created_at: now,
+      updated_at: now,
     });
     if (auto) await this.process(id);
     else {
-      const batch = await this.prisma.batches.findUniqueOrThrow({
+      const batch = await this.batchModel.findOne({
         where: { id: e.batch_id },
-        include: { coaches: true },
+        include: [{ model: Coach, as: 'coaches' }],
+        rejectOnEmpty: true,
       });
       await this.notifications.notify({
         userId: batch.coaches.user_id,
@@ -159,12 +170,16 @@ export class RefundsService implements OnModuleInit {
   // ---------- gateway ----------
   /** APPROVED -> gateway -> PROCESSED (or FAILED). Idempotent: only an APPROVED row is claimed. */
   async process(refundId: string): Promise<void> {
-    const claimed = await this.prisma.refunds.updateMany({
-      where: { id: refundId, status: 'APPROVED' },
-      data: { status: 'PROCESSED', updated_at: this.clock.now() },
+    const [claimedCount] = await this.refundModel.update(
+      { status: 'PROCESSED', updated_at: this.clock.now() },
+      { where: { id: refundId, status: 'APPROVED' } },
+    );
+    if (claimedCount !== 1) return;
+    const r = await this.refundModel.findOne({
+      where: { id: refundId },
+      include: [{ model: Payment, as: 'payments' }],
+      rejectOnEmpty: true,
     });
-    if (claimed.count !== 1) return;
-    const r = await this.prisma.refunds.findUniqueOrThrow({ where: { id: refundId }, include: { payments: true } });
     const amount = r.approved_paise ?? r.computed_paise;
     try {
       const g = await this.gateway.refund({
@@ -173,25 +188,24 @@ export class RefundsService implements OnModuleInit {
         amountPaise: amount,
         refundId: r.id,
       });
-      await this.prisma.refunds.update({ where: { id: r.id }, data: { gateway_refund_id: g.refundId } });
+      await this.refundModel.update({ gateway_refund_id: g.refundId }, { where: { id: r.id } });
     } catch {
-      await this.prisma.refunds.update({
-        where: { id: r.id },
-        data: { status: 'FAILED', decision_note: 'Gateway refund failed', updated_at: this.clock.now() },
-      });
+      await this.refundModel.update(
+        { status: 'FAILED', decision_note: 'Gateway refund failed', updated_at: this.clock.now() },
+        { where: { id: r.id } },
+      );
       return;
     }
-    const done = await this.prisma.refunds.aggregate({
+    const done = await this.refundModel.sum('approved_paise', {
       where: { payment_id: r.payment_id, status: 'PROCESSED' },
-      _sum: { approved_paise: true },
     });
-    await this.prisma.payments.update({
-      where: { id: r.payment_id },
-      data: {
-        status: (done._sum.approved_paise ?? 0) >= r.payments.amount_paise ? 'REFUNDED' : 'PARTIALLY_REFUNDED',
+    await this.paymentModel.update(
+      {
+        status: (done ?? 0) >= r.payments.amount_paise ? 'REFUNDED' : 'PARTIALLY_REFUNDED',
         updated_at: this.clock.now(),
       },
-    });
+      { where: { id: r.payment_id } },
+    );
     await this.notifications.notify({
       userId: r.payments.payer_user_id,
       event: 'REFUND_PROCESSED',
@@ -205,13 +219,13 @@ export class RefundsService implements OnModuleInit {
   }
 
   private async endEnrolment(enrolmentId: string) {
-    const e = await this.prisma.enrolments.findUnique({ where: { id: enrolmentId } });
+    const e = await this.enrolmentModel.findOne({ where: { id: enrolmentId } });
     if (!e || !['ACTIVE', 'RENEWAL_DUE'].includes(e.status)) return;
     if (e.autopay_mandate_id) await this.gateway.cancelMandate(e.autopay_mandate_id).catch(() => undefined);
-    await this.prisma.enrolments.update({
-      where: { id: enrolmentId },
-      data: { status: 'CANCELLED', autopay_mandate_id: null, updated_at: this.clock.now() },
-    });
+    await this.enrolmentModel.update(
+      { status: 'CANCELLED', autopay_mandate_id: null, updated_at: this.clock.now() },
+      { where: { id: enrolmentId } },
+    );
     await this.sessions.dropParticipants(enrolmentId);
     await this.enrolments.promote(e.batch_id);
   }
@@ -219,9 +233,9 @@ export class RefundsService implements OnModuleInit {
   // ---------- decisions (coach, then admin) ----------
   private async decide(actor: AuthUser, refundId: string, body: unknown, who: 'COACH' | 'ADMIN') {
     const d = parse(decisionSchema, body);
-    const r = await this.prisma.refunds.findUnique({
+    const r = await this.refundModel.findOne({
       where: { id: refundId },
-      include: { payments: { include: { coaches: true } } },
+      include: [{ model: Payment, as: 'payments', include: [{ model: Coach, as: 'coaches' }] }],
     });
     const mine = who === 'ADMIN' || r?.payments.coaches.user_id === actor.id;
     if (!r || !mine) throw new AppError('NOT_FOUND', 'Refund not found', 404);
@@ -231,10 +245,10 @@ export class RefundsService implements OnModuleInit {
     if (!d.approve) {
       // a coach "no" goes to the admin for the final word; an admin "no" is final
       const status = who === 'COACH' ? 'PENDING_ADMIN' : 'REJECTED';
-      await this.prisma.refunds.update({
-        where: { id: r.id },
-        data: { status, decision_note: d.note ?? null, updated_at: now },
-      });
+      await this.refundModel.update(
+        { status, decision_note: d.note ?? null, updated_at: now },
+        { where: { id: r.id } },
+      );
       if (status === 'REJECTED')
         await this.notifications.notify({
           userId: r.payments.payer_user_id,
@@ -244,16 +258,15 @@ export class RefundsService implements OnModuleInit {
           deepLink: r.payments.enrolment_id ? `whistleup://enrolments/${r.payments.enrolment_id}` : undefined,
         });
     } else {
-      const already = await this.prisma.refunds.aggregate({
+      const already = await this.refundModel.sum('approved_paise', {
         where: { payment_id: r.payment_id, status: 'PROCESSED' },
-        _sum: { approved_paise: true },
       });
-      const room = r.payments.amount_paise - (already._sum.approved_paise ?? 0);
+      const room = r.payments.amount_paise - (already ?? 0);
       let amount = d.approvedPaise;
       if (amount == null) {
         if (r.computed_paise > 0) amount = r.computed_paise;
         else if (r.payments.enrolment_id) {
-          const e = await this.prisma.enrolments.findUniqueOrThrow({ where: { id: r.payments.enrolment_id } });
+          const e = await this.enrolmentModel.findOne({ where: { id: r.payments.enrolment_id }, rejectOnEmpty: true });
           amount = (await this.compute(e, r.payments.amount_paise)).prorata;
         } else amount = room;
       }
@@ -261,22 +274,20 @@ export class RefundsService implements OnModuleInit {
         throw new AppError('VALIDATION_FAILED', `Approved amount must be between 1 and ${room} paise`, 422, [
           { field: 'approvedPaise', message: `1..${room}` },
         ]);
-      await this.prisma.refunds.update({
-        where: { id: r.id },
-        data: { status: 'APPROVED', approved_paise: amount, decision_note: d.note ?? null, updated_at: now },
-      });
+      await this.refundModel.update(
+        { status: 'APPROVED', approved_paise: amount, decision_note: d.note ?? null, updated_at: now },
+        { where: { id: r.id } },
+      );
       await this.process(r.id);
     }
-    await this.prisma.audit_log.create({
-      data: {
-        actor_user_id: actor.id,
-        action: d.approve ? 'REFUND_APPROVED' : 'REFUND_DECLINED',
-        entity_type: 'refund',
-        entity_id: r.id,
-        before: { status: r.status },
-        after: { by: who, approve: d.approve, approvedPaise: d.approvedPaise ?? null },
-        created_at: now,
-      },
+    await this.auditLogModel.create({
+      actor_user_id: actor.id,
+      action: d.approve ? 'REFUND_APPROVED' : 'REFUND_DECLINED',
+      entity_type: 'refund',
+      entity_id: r.id,
+      before: { status: r.status },
+      after: { by: who, approve: d.approve, approvedPaise: d.approvedPaise ?? null },
+      created_at: now,
     });
     return this.dto(r.id);
   }
@@ -288,42 +299,62 @@ export class RefundsService implements OnModuleInit {
   }
 
   // ---------- lists ----------
-  private async page(query: Record<string, any>, where: any) {
+  private async page(query: Record<string, any>, coachId?: string) {
     const q = parse(listSchema, query);
     const { limit, cursor } = parsePage(query);
-    const rows = await this.prisma.refunds.findMany({
+    const rows = await this.refundModel.findAll({
+      attributes: ['id', 'created_at'],
       where: {
-        ...where,
+        ...(coachId ? { '$payments.coach_id$': coachId } : {}),
         ...(q.status ? { status: q.status } : {}),
         ...(cursor?.t
           ? {
-              OR: [
-                { created_at: { lt: new Date(cursor.t) } },
-                { created_at: new Date(cursor.t), id: { lt: String(cursor.id) } },
+              [Op.or]: [
+                { created_at: { [Op.lt]: new Date(cursor.t) } },
+                { created_at: new Date(cursor.t), id: { [Op.lt]: String(cursor.id) } },
               ],
             }
           : {}),
       },
-      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
-      take: limit + 1,
-      select: { id: true, created_at: true },
+      include: [{ model: Payment, as: 'payments', attributes: [] }],
+      order: [
+        ['created_at', 'DESC'],
+        ['id', 'DESC'],
+      ],
+      limit: limit + 1,
     });
     const p = buildPage(rows, limit, (r) => ({ t: r.created_at.toISOString(), id: r.id }));
     return { items: await Promise.all(p.items.map((r) => this.dto(r.id))), nextCursor: p.nextCursor };
   }
   adminList(query: Record<string, any>) {
-    return this.page(query, {});
+    return this.page(query);
   }
   async coachList(user: AuthUser, query: Record<string, any>) {
-    const coach = await this.prisma.coaches.findUnique({ where: { user_id: user.id } });
+    const coach = await this.coachModel.findOne({ where: { user_id: user.id } });
     if (!coach) throw new AppError('FORBIDDEN', 'Coach profile required', 403);
-    return this.page(query, { payments: { coach_id: coach.id } });
+    return this.page(query, coach.id);
   }
 
   async dto(id: string) {
-    const r = await this.prisma.refunds.findUniqueOrThrow({
+    const r = await this.refundModel.findOne({
       where: { id },
-      include: { payments: { include: { enrolments: { include: { batches: true, players: true } } } } },
+      include: [
+        {
+          model: Payment,
+          as: 'payments',
+          include: [
+            {
+              model: Enrolment,
+              as: 'enrolments',
+              include: [
+                { model: Batch, as: 'batches' },
+                { model: Player, as: 'players' },
+              ],
+            },
+          ],
+        },
+      ],
+      rejectOnEmpty: true,
     });
     const e = r.payments.enrolments;
     return {
@@ -346,67 +377,71 @@ export class RefundsService implements OnModuleInit {
   /** Job (every minute): process APPROVED rows (incl. late-payment refunds from BE-24) and escalate stale coach requests after 48 h. */
   async runPending() {
     const now = this.clock.now();
-    const approved = await this.prisma.refunds.findMany({ where: { status: 'APPROVED' }, select: { id: true } });
+    const approved = await this.refundModel.findAll({ attributes: ['id'], where: { status: 'APPROVED' } });
     for (const a of approved) await this.process(a.id);
-    const esc = await this.prisma.refunds.updateMany({
-      where: { status: 'PENDING_COACH', created_at: { lte: new Date(now.getTime() - COACH_WINDOW_HOURS * 3_600_000) } },
-      data: { status: 'PENDING_ADMIN', updated_at: now },
-    });
-    return { processed: approved.length, escalated: esc.count };
+    const [escCount] = await this.refundModel.update(
+      { status: 'PENDING_ADMIN', updated_at: now },
+      {
+        where: {
+          status: 'PENDING_COACH',
+          created_at: { [Op.lte]: new Date(now.getTime() - COACH_WINDOW_HOURS * 3_600_000) },
+        },
+      },
+    );
+    return { processed: approved.length, escalated: escCount };
   }
 
   /** BR-38: the coach closes the batch -> 100% of the unused (cancelled) portion of the current cycle, automatically. */
   async refundClosedBatch(batchId: string) {
-    const live = await this.prisma.enrolments.findMany({
-      where: { batch_id: batchId, status: { in: ['WAITLISTED', 'OFFERED', 'PENDING_PAYMENT'] } },
-      select: { id: true },
+    const live = await this.enrolmentModel.findAll({
+      attributes: ['id'],
+      where: { batch_id: batchId, status: { [Op.in]: ['WAITLISTED', 'OFFERED', 'PENDING_PAYMENT'] } },
     });
     for (const w of live)
-      await this.prisma.enrolments.update({
-        where: { id: w.id },
-        data: {
+      await this.enrolmentModel.update(
+        {
           status: 'CANCELLED',
           hold_expires_at: null,
           offer_expires_at: null,
           waitlist_position: null,
           updated_at: this.clock.now(),
         },
-      });
-    const active = await this.prisma.enrolments.findMany({
-      where: { batch_id: batchId, status: { in: ['ACTIVE', 'RENEWAL_DUE'] } },
+        { where: { id: w.id } },
+      );
+    const active = await this.enrolmentModel.findAll({
+      where: { batch_id: batchId, status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE'] } },
     });
     let refunded = 0;
     for (const e of active) {
-      const payment = await this.prisma.payments.findFirst({
+      const payment = await this.paymentModel.findOne({
         where: { enrolment_id: e.id, status: 'CAPTURED' },
-        orderBy: { captured_at: 'desc' },
+        order: [['captured_at', 'DESC']],
       });
       if (e.autopay_mandate_id) await this.gateway.cancelMandate(e.autopay_mandate_id).catch(() => undefined);
-      await this.prisma.enrolments.update({
-        where: { id: e.id },
-        data: { ends_at_cycle_end: true, autopay_mandate_id: null, updated_at: this.clock.now() },
-      });
-      if (!payment || (await this.prisma.refunds.count({ where: { payment_id: payment.id, reason: 'BATCH_CLOSED' } })))
+      await this.enrolmentModel.update(
+        { ends_at_cycle_end: true, autopay_mandate_id: null, updated_at: this.clock.now() },
+        { where: { id: e.id } },
+      );
+      if (!payment || (await this.refundModel.count({ where: { payment_id: payment.id, reason: 'BATCH_CLOSED' } })))
         continue;
-      const total = await this.prisma.session_participants.count({ where: { enrolment_id: e.id, is_trial: false } });
-      const cancelled = await this.prisma.session_participants.count({
-        where: { enrolment_id: e.id, is_trial: false, sessions: { status: 'CANCELLED' } },
+      const total = await this.sessionParticipantModel.count({ where: { enrolment_id: e.id, is_trial: false } });
+      const cancelled = await this.sessionParticipantModel.count({
+        where: { enrolment_id: e.id, is_trial: false, '$sessions.status$': 'CANCELLED' },
+        include: [{ model: Session, as: 'sessions', attributes: [] }],
       });
       const amount = closureRefund(payment.amount_paise, total, cancelled);
       if (amount <= 0) continue;
       const id = newId();
       const now = this.clock.now();
-      await this.prisma.refunds.create({
-        data: {
-          id,
-          payment_id: payment.id,
-          computed_paise: amount,
-          approved_paise: amount,
-          status: 'APPROVED',
-          reason: 'BATCH_CLOSED',
-          created_at: now,
-          updated_at: now,
-        },
+      await this.refundModel.create({
+        id,
+        payment_id: payment.id,
+        computed_paise: amount,
+        approved_paise: amount,
+        status: 'APPROVED',
+        reason: 'BATCH_CLOSED',
+        created_at: now,
+        updated_at: now,
       });
       await this.process(id);
       refunded++;
@@ -416,22 +451,23 @@ export class RefundsService implements OnModuleInit {
 
   /** A confirmed, paid booking was cancelled with a refund right (student >= 12 h before, or coach). */
   async refundBooking(bookingId: string) {
-    const payment = await this.prisma.payments.findFirst({ where: { booking_id: bookingId, status: 'CAPTURED' } });
-    if (!payment || (await this.prisma.refunds.count({ where: { payment_id: payment.id, status: { in: [...OPEN] } } })))
+    const payment = await this.paymentModel.findOne({ where: { booking_id: bookingId, status: 'CAPTURED' } });
+    if (
+      !payment ||
+      (await this.refundModel.count({ where: { payment_id: payment.id, status: { [Op.in]: [...OPEN] } } }))
+    )
       return;
     const id = newId();
     const now = this.clock.now();
-    await this.prisma.refunds.create({
-      data: {
-        id,
-        payment_id: payment.id,
-        computed_paise: payment.amount_paise,
-        approved_paise: payment.amount_paise,
-        status: 'APPROVED',
-        reason: 'BOOKING_CANCELLED',
-        created_at: now,
-        updated_at: now,
-      },
+    await this.refundModel.create({
+      id,
+      payment_id: payment.id,
+      computed_paise: payment.amount_paise,
+      approved_paise: payment.amount_paise,
+      status: 'APPROVED',
+      reason: 'BOOKING_CANCELLED',
+      created_at: now,
+      updated_at: now,
     });
     await this.process(id);
   }

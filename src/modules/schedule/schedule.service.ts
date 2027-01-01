@@ -1,11 +1,23 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, fn, col } from 'sequelize';
 import { AuthUser } from '../../common/auth';
 import { AppError } from '../../common/problem';
-import { PrismaService } from '../../common/prisma.service';
 import { parse } from '../../common/validation';
 import { addDays, DAY_MS, IST_MS, istDateOf, istTimeOf } from '../../domain/time';
 import { CoachService } from '../coach/coach.service';
+import {
+  Batch,
+  Booking,
+  CoachTimeOff,
+  Enrolment,
+  Player,
+  Session,
+  SessionParticipant,
+  Slot,
+  Venue,
+} from '../../models';
 
 const date = z
   .string()
@@ -25,7 +37,10 @@ const rupees = (paise: number) => `₹${(paise / 100).toLocaleString('en-IN', { 
 @Injectable()
 export class ScheduleService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(CoachTimeOff) private readonly coachTimeOffModel: typeof CoachTimeOff,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Session) private readonly sessionModel: typeof Session,
+    @InjectModel(Slot) private readonly slotModel: typeof Slot,
     private readonly coach: CoachService,
   ) {}
 
@@ -46,44 +61,55 @@ export class ScheduleService {
     const venueWhere = p.venueId ? { venue_id: p.venueId } : {};
 
     const [sessions, slots, off] = await Promise.all([
-      this.prisma.sessions.findMany({
-        where: { coach_id: coach.id, kind: 'BATCH', starts_at: { gte: start, lt: end }, ...venueWhere },
-        include: { batches: true, venues: true, session_participants: { select: { is_trial: true } } },
-        orderBy: { starts_at: 'asc' },
+      this.sessionModel.findAll({
+        where: { coach_id: coach.id, kind: 'BATCH', starts_at: { [Op.gte]: start, [Op.lt]: end }, ...venueWhere },
+        include: [
+          { model: Batch, as: 'batches' },
+          { model: Venue, as: 'venues' },
+          { model: SessionParticipant, as: 'session_participants', separate: true, attributes: ['is_trial'] },
+        ],
+        order: [['starts_at', 'ASC']],
       }),
-      this.prisma.slots.findMany({
+      this.slotModel.findAll({
         where: {
           coach_id: coach.id,
-          status: { in: ['OPEN', 'HELD', 'BOOKED'] },
-          starts_at: { gte: start, lt: end },
+          status: { [Op.in]: ['OPEN', 'HELD', 'BOOKED'] },
+          starts_at: { [Op.gte]: start, [Op.lt]: end },
           ...venueWhere,
         },
-        include: {
-          venues: true,
-          bookings: { where: { status: { in: ['HELD', 'CONFIRMED', 'COMPLETED'] } }, include: { players: true } },
-        },
-        orderBy: { starts_at: 'asc' },
+        include: [
+          { model: Venue, as: 'venues' },
+          {
+            model: Booking,
+            as: 'bookings',
+            separate: true,
+            where: { status: { [Op.in]: ['HELD', 'CONFIRMED', 'COMPLETED'] } },
+            include: [{ model: Player, as: 'players' }],
+          },
+        ],
+        order: [['starts_at', 'ASC']],
       }),
-      this.prisma.coach_time_off.findMany({
+      this.coachTimeOffModel.findAll({
         where: {
           coach_id: coach.id,
-          starts_at: { lt: end },
-          ends_at: { gt: start },
-          ...(p.venueId ? { OR: [{ venue_id: null }, { venue_id: p.venueId }] } : {}),
+          starts_at: { [Op.lt]: end },
+          ends_at: { [Op.gt]: start },
+          ...(p.venueId ? { [Op.or]: [{ venue_id: null }, { venue_id: p.venueId }] } : {}),
         },
       }),
     ]);
 
     const batchIds = [...new Set(sessions.map((s) => s.batch_id!))];
-    const enrol = await this.prisma.enrolments.groupBy({
-      by: ['batch_id', 'status'],
-      where: { batch_id: { in: batchIds }, status: { in: ['ACTIVE', 'RENEWAL_DUE', 'WAITLISTED'] } },
-      _count: true,
-    });
+    const enrol = (await this.enrolmentModel.findAll({
+      attributes: ['batch_id', 'status', [fn('COUNT', col('*')), 'n']],
+      where: { batch_id: { [Op.in]: batchIds }, status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE', 'WAITLISTED'] } },
+      group: ['batch_id', 'status'],
+      raw: true,
+    })) as unknown as { batch_id: string; status: string; n: number }[];
     const count = (batchId: string, waitlist: boolean) =>
       enrol
         .filter((e) => e.batch_id === batchId && (e.status === 'WAITLISTED') === waitlist)
-        .reduce((a, e) => a + e._count, 0);
+        .reduce((a, e) => a + e.n, 0);
 
     const items: any[] = [];
     for (const s of sessions) {

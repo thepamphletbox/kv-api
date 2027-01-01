@@ -16,7 +16,8 @@ As of 2026-12-14. Describes kv-api as built. Requirements live in kv-kit: rules 
 | `src/telemetry/` | OpenTelemetry start-up, URL redaction, job spans and metrics |
 | `src/provider/` | Vendor interfaces with mock and live implementations |
 | `src/jobs/` | Queue helpers and the scheduled-job registry |
-| `prisma/` | Schema and SQL migrations |
+| `src/models/` | One Sequelize class per table (snake_case attributes, as the columns) |
+| `src/database/` | Migrations, their runner, column types |
 | `spec/api/openapi.yaml` | Copy of the kv-kit contract for CI and the image (`pnpm spec:sync`) |
 | `seed/` | Reference, admin and demo data loaders |
 | `test/` | Integration and contract tests, test harness in `test/support/` |
@@ -30,7 +31,7 @@ Two processes run from one image and one codebase:
 - **API** (`node dist/main.js`): NestJS 12 on Express, Node 26.13.1, TypeScript 6, global prefix `/v1`.
 - **Worker** (`node dist/worker.js`): a Nest application context with three BullMQ workers: `system` (ping), `scheduled` (cron jobs) and `notifications` (delayed delivery).
 
-Both use PostgreSQL 18 (Prisma 6) and Redis. Redis holds OTPs, rate-limit counters and BullMQ queues, all under `REDIS_PREFIX` (default `whistleup:`). Files go to S3-compatible storage (MinIO locally) through presigned URLs. Both send traces, logs and metrics over OTLP when an endpoint is set (§10).
+Both use PostgreSQL 18 (Sequelize 6) and Redis. Redis holds OTPs, rate-limit counters and BullMQ queues, all under `REDIS_PREFIX` (default `whistleup:`). Files go to S3-compatible storage (MinIO locally) through presigned URLs. Both send traces, logs and metrics over OTLP when an endpoint is set (§10).
 
 ## 2. Request pipeline
 
@@ -91,8 +92,8 @@ See `docs/AUTH_API.md` for the endpoints.
 
 ## 6. Data layer
 
-- PostgreSQL 18 with PostGIS; Prisma 6 client; 86 models.
-- 20 forward-only SQL migrations. `0001_init` is `../kv-kit/spec/db/schema.sql` verbatim (D-02); `schema.prisma` comes from `prisma db pull`. See `prisma/README.md`.
+- PostgreSQL 18 with PostGIS; Sequelize 6 with sequelize-typescript; 85 models (`payout_items` is written with SQL).
+- One starting migration, which builds the schema the 20 earlier Prisma migrations built, then one per change. See `src/database/README.md`.
 - Ids are UUIDv7. Timestamps are `timestamptz`.
 - State columns use Postgres enums or `text` with `CHECK` constraints.
 - Users are soft-deleted (`deleted_at`) and anonymised by the purge job; other rows change `status`.
@@ -164,7 +165,7 @@ OpenTelemetry for traces, logs and metrics, exported over OTLP, the same approac
 | --- | --- | --- |
 | Logs | Winston: JSON lines on stdout in production, readable lines in development; every line carries `trace_id` and `span_id` inside a request or job; the same records go out over OTLP | `src/common/logger.ts` |
 | Access log | One line per request: request id, method, path, status, duration. Health checks at debug | `src/common/request-id.ts` |
-| Traces | Auto-instrumented HTTP, Express, NestJS, ioredis and Prisma; one span per BullMQ job | `src/telemetry/instrumentation.ts`, `src/telemetry/jobs.ts` |
+| Traces | Auto-instrumented HTTP, Express, NestJS, ioredis and pg; one span per BullMQ job | `src/telemetry/instrumentation.ts`, `src/telemetry/jobs.ts` |
 | Metrics | `http.server.request.duration` (by route and status), Node.js runtime, `whistleup.job.duration` (by queue, job, outcome), `whistleup.queue.jobs` (by queue and state) | same |
 | Errors | 5xx responses record the exception on the request span; failed jobs mark their span and log the stack | `src/common/problem.ts`, `src/telemetry/jobs.ts` |
 | Health | `GET /v1/healthz`: Postgres and Redis, `ok` or `degraded` (not traced) | `src/modules/health` |
@@ -175,9 +176,9 @@ The API reports as `kv-api` and the worker as `whistleup-worker`; `service.versi
 - No request bodies or query strings in logs. Invite tokens in paths (`/parents/invites/:token`, `/match-invites/:token`) are replaced with `[REDACTED]`.
 - On spans, URL attributes pass through `RedactingSpanProcessor` before export: invite tokens, `sig`, `token`, `otp`, `code`, `phone` and `q` values are redacted, whichever instrumentation set them.
 - Redis spans carry the command name only, because keys hold phone numbers (`otp:<phone>`). Redis spans are only made inside a request or job, so BullMQ polling isn't traced.
-- Prisma spans carry parameterised SQL (`$1`), never values. Job spans never record job data.
+- Postgres spans carry the SQL with every value replaced by `?` (`src/common/sql-redact.ts`). The debug log does the same. Job spans never record job data.
 
-**Not covered yet:** Prisma connection-pool metrics, and alerting rules and dashboards, which belong with the production Grafana setup.
+**Not covered yet:** Database connection-pool metrics, and alerting rules and dashboards, which belong with the production Grafana setup.
 
 ## 11. Environment variables
 
@@ -247,13 +248,13 @@ First run, on `main` at 12a0640 (2026-12-14): `ci.yml` (checks and image publish
 
 The image carries a copy of the contract at `spec/api/openapi.yaml` for CI and `/v1/docs`. Refresh it with `pnpm spec:sync` whenever `kv-kit/spec/api/openapi.yaml` changes.
 
-**Image** (three stages, as pb-api): `prod-deps` installs production dependencies only and generates the Prisma client; `build` compiles; the runtime stage holds only production `node_modules`, `dist`, `prisma/` and `spec/`, with no pnpm or dev tools, and runs as the unprivileged `node` user. One image, three commands:
+**Image** (three stages, as pb-api): `prod-deps` installs production dependencies only; `build` compiles; the runtime stage holds only production `node_modules`, `dist`, `src/database/` (migrations and their runner) and `spec/`, with no pnpm or dev tools, and runs as the unprivileged `node` user. One image, three commands:
 
 | Use | Command |
 | --- | --- |
 | API (default) | `node dist/main.js` (Node is PID 1 and receives `SIGTERM`) |
 | Worker | `node dist/worker.js` |
-| Migrations | `./node_modules/.bin/prisma migrate deploy` |
+| Migrations | `node src/database/scripts/run-migrations.js` |
 
 **Migrations never run on container start.** They run once per release, as their own step, before the new containers start: the `migrate` service in `docker-compose.yml` (api and worker wait for it to succeed), the image job in `pr.yml`, and the deploy step in production. The PR image job checks that the runtime image holds no dev dependencies or pnpm and that its start command is `node dist/main.js`.
 
@@ -263,4 +264,4 @@ Deployment is not set up. A deploy job belongs in `ci.yml` after `publish-image`
 
 - Live payment gateway (OQ-2) and KYC provider (OQ-3). See [OPEN_QUESTIONS.md](../../kv-kit/coordination/OPEN_QUESTIONS.md).
 - Deploy job, infrastructure as code and a deployment runbook.
-- Prisma connection-pool metrics; production dashboards and alerts.
+- Database connection-pool metrics; production dashboards and alerts.

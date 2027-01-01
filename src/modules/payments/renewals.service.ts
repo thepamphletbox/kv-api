@@ -1,8 +1,9 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
 import { PAYMENT_GATEWAY, PaymentGateway } from '../../provider/payment/payment-gateway';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { RedisService } from '../../common/redis.service';
 import { addDays, istDateOf } from '../../domain/time';
 import { dateStr } from '../me/presenters';
@@ -11,6 +12,7 @@ import { SessionsService } from '../batches/sessions.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { priceFor, Plan } from '../enrolments/pricing';
 import { PaymentsService } from './payments.service';
+import { Batch, Enrolment, Payment, Player } from '../../models';
 
 const LAPSE_AFTER_DAYS = 3;
 const RENEWABLE = ['MONTHLY', 'QUARTERLY'];
@@ -22,7 +24,8 @@ const RENEWABLE = ['MONTHLY', 'QUARTERLY'];
 @Injectable()
 export class RenewalsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Payment) private readonly paymentModel: typeof Payment,
     private readonly clock: Clock,
     private readonly redis: RedisService,
     private readonly notifications: NotificationsService,
@@ -41,15 +44,18 @@ export class RenewalsService {
     const now = this.clock.now();
     const today = istDateOf(now);
     const res = { due: 0, reminded: 0, charged: 0, chargeFailed: 0, lapsed: 0 };
-    const rows = await this.prisma.enrolments.findMany({
+    const rows = await this.enrolmentModel.findAll({
       where: {
-        status: { in: ['ACTIVE', 'RENEWAL_DUE'] },
-        plan: { in: RENEWABLE },
-        cycle_end: { not: null },
+        status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE'] },
+        plan: { [Op.in]: RENEWABLE },
+        cycle_end: { [Op.ne]: null },
         ends_at_cycle_end: false,
         ...(opts.batchId ? { batch_id: opts.batchId } : {}),
       },
-      include: { batches: true, players: true },
+      include: [
+        { model: Batch, as: 'batches' },
+        { model: Player, as: 'players' },
+      ],
     });
     for (const e of rows) {
       const end = dateStr(e.cycle_end!);
@@ -62,11 +68,11 @@ export class RenewalsService {
       }
       if (daysLeft > 3) continue;
       if (e.status === 'ACTIVE') {
-        const r = await this.prisma.enrolments.updateMany({
-          where: { id: e.id, status: 'ACTIVE' },
-          data: { status: 'RENEWAL_DUE', updated_at: now },
-        });
-        res.due += r.count;
+        const [rCount] = await this.enrolmentModel.update(
+          { status: 'RENEWAL_DUE', updated_at: now },
+          { where: { id: e.id, status: 'ACTIVE' } },
+        );
+        res.due += rCount;
       }
       const amount = priceFor(e.batches, e.plan as Plan).totalPaise;
       const link = `whistleup://enrolments/${e.id}`;
@@ -108,28 +114,27 @@ export class RenewalsService {
     userId: string,
     cycleEnd: string,
   ): Promise<boolean> {
-    const e = await this.prisma.enrolments.findUniqueOrThrow({
+    const e = await this.enrolmentModel.findOne({
       where: { id: enrolmentId },
-      include: { batches: true },
+      include: [{ model: Batch, as: 'batches' }],
+      rejectOnEmpty: true,
     });
     const id = newId();
     const now = this.clock.now();
     const r = await this.gateway.chargeMandate(mandateId, amount, id);
-    await this.prisma.payments.create({
-      data: {
-        id,
-        payer_user_id: userId,
-        purpose: 'RENEWAL',
-        enrolment_id: enrolmentId,
-        coach_id: e.batches.coach_id,
-        amount_paise: amount,
-        status: 'CREATED',
-        gateway: this.gateway.name,
-        gateway_order_id: r.orderId,
-        idempotency_key: `autopay:${enrolmentId}:${cycleEnd}`,
-        created_at: now,
-        updated_at: now,
-      },
+    await this.paymentModel.create({
+      id,
+      payer_user_id: userId,
+      purpose: 'RENEWAL',
+      enrolment_id: enrolmentId,
+      coach_id: e.batches.coach_id,
+      amount_paise: amount,
+      status: 'CREATED',
+      gateway: this.gateway.name,
+      gateway_order_id: r.orderId,
+      idempotency_key: `autopay:${enrolmentId}:${cycleEnd}`,
+      created_at: now,
+      updated_at: now,
     });
     await this.payments.apply({
       eventId: `mandate-${id}`,
@@ -148,11 +153,11 @@ export class RenewalsService {
     userId: string,
     mandateId: string | null,
   ): Promise<boolean> {
-    const r = await this.prisma.enrolments.updateMany({
-      where: { id: enrolmentId, status: { in: ['ACTIVE', 'RENEWAL_DUE'] } },
-      data: { status: 'LAPSED', autopay_mandate_id: null, updated_at: this.clock.now() },
-    });
-    if (!r.count) return false;
+    const [rCount] = await this.enrolmentModel.update(
+      { status: 'LAPSED', autopay_mandate_id: null, updated_at: this.clock.now() },
+      { where: { id: enrolmentId, status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE'] } } },
+    );
+    if (!rCount) return false;
     if (mandateId) await this.gateway.cancelMandate(mandateId).catch(() => undefined);
     await this.sessions.dropParticipants(enrolmentId);
     await this.notifications.notify({

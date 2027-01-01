@@ -1,3 +1,4 @@
+import { Op } from 'sequelize';
 import { batchBody, createTestApp, login, makeVenueCoach, TestCtx, verifyCoach } from './support/app';
 import { expectProblem } from './support/contract';
 import { PAYMENT_GATEWAY } from '../src/provider/payment/payment-gateway';
@@ -5,6 +6,7 @@ import { MockPaymentGateway } from '../src/provider/payment/mock';
 import { addDays, istToUtc } from '../src/domain/time';
 import { NotificationsService } from '../src/modules/notifications/notifications.service';
 import { RenewalsService } from '../src/modules/payments/renewals.service';
+import { Enrolment, Invoice, Notification, Payment, Session, SessionParticipant } from '../src/models';
 
 describe('UPI AutoPay mandates and renewals (US-PAY-02, BR-35)', () => {
   let ctx: TestCtx;
@@ -70,12 +72,11 @@ describe('UPI AutoPay mandates and renewals (US-PAY-02, BR-35)', () => {
         .expect(201)
     ).body;
     await ctx.http().post(`/v1/_dev/payments/${o.paymentId}/succeed`).expect(200);
-    return await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: e.id } });
+    return await Enrolment.findOne({ where: { id: e.id }, rejectOnEmpty: true });
   }
   const dateOf = (d: Date) => d.toISOString().slice(0, 10);
-  const row = (id: string) => ctx.prisma.enrolments.findUniqueOrThrow({ where: { id } });
-  const notes = (userId: string, event: string) =>
-    ctx.prisma.notifications.count({ where: { user_id: userId, event } });
+  const row = (id: string) => Enrolment.findOne({ where: { id }, rejectOnEmpty: true });
+  const notes = (userId: string, event: string) => Notification.count({ where: { user_id: userId, event } });
 
   it('AutoPay opt-in creates a mandate on first capture; debit on the last cycle day renews the cycle', async () => {
     const { batch } = await setup();
@@ -105,16 +106,13 @@ describe('UPI AutoPay mandates and renewals (US-PAY-02, BR-35)', () => {
       expect(after.status).toBe('ACTIVE');
       expect(dateOf(after.cycle_start!)).toBe(addDays(end, 1));
       expect(after.cycle_end!.getTime()).toBeGreaterThan(e.cycle_end!.getTime());
-      const pays = await ctx.prisma.payments.findMany({
-        where: { enrolment_id: e.id },
-        orderBy: { created_at: 'asc' },
-      });
+      const pays = await Payment.findAll({ where: { enrolment_id: e.id }, order: [['created_at', 'ASC']] });
       expect(pays.map((p) => [p.purpose, p.status])).toEqual([
         ['ENROLMENT', 'CAPTURED'],
         ['RENEWAL', 'CAPTURED'],
       ]);
-      expect(await ctx.prisma.invoices.count({ where: { payment_id: pays[1].id } })).toBe(1);
-      expect(await ctx.prisma.session_participants.count({ where: { enrolment_id: e.id } })).toBeGreaterThan(0);
+      expect(await Invoice.count({ where: { payment_id: pays[1].id } })).toBe(1);
+      expect(await SessionParticipant.count({ where: { enrolment_id: e.id } })).toBeGreaterThan(0);
     } finally {
       ctx.clock.unfreeze();
       spy.mockRestore();
@@ -143,7 +141,7 @@ describe('UPI AutoPay mandates and renewals (US-PAY-02, BR-35)', () => {
       expect((await renewals.run({ batchId: batch.id })).chargeFailed).toBe(1);
       expect((await row(e.id)).status).toBe('RENEWAL_DUE');
       expect(
-        (await ctx.prisma.payments.findFirstOrThrow({ where: { enrolment_id: e.id, purpose: 'RENEWAL' } })).status,
+        (await Payment.findOne({ where: { enrolment_id: e.id, purpose: 'RENEWAL' }, rejectOnEmpty: true })).status,
       ).toBe('FAILED');
       expect(await notes(a.userId, 'PAYMENT_FAILED')).toBe(1);
       at(addDays(end, 3));
@@ -153,8 +151,9 @@ describe('UPI AutoPay mandates and renewals (US-PAY-02, BR-35)', () => {
       expect((await renewals.run({ batchId: batch.id })).lapsed).toBe(1);
       expect(await row(e.id)).toMatchObject({ status: 'LAPSED', autopay_mandate_id: null });
       expect(
-        await ctx.prisma.session_participants.count({
-          where: { enrolment_id: e.id, sessions: { starts_at: { gt: ctx.clock.now() } } },
+        await SessionParticipant.count({
+          where: { enrolment_id: e.id, '$sessions.starts_at$': { [Op.gt]: ctx.clock.now() } },
+          include: [{ model: Session, as: 'sessions', attributes: [] }],
         }),
       ).toBe(0);
       expect((await row(waiting.id)).status).toBe('OFFERED');
@@ -192,7 +191,7 @@ describe('UPI AutoPay mandates and renewals (US-PAY-02, BR-35)', () => {
       const after = await row(e.id);
       expect(after.status).toBe('ACTIVE');
       expect(dateOf(after.cycle_start!)).toBe(addDays(end, 1));
-      expect((await ctx.prisma.payments.findUniqueOrThrow({ where: { id: o.paymentId } })).purpose).toBe('RENEWAL');
+      expect((await Payment.findOne({ where: { id: o.paymentId }, rejectOnEmpty: true })).purpose).toBe('RENEWAL');
     } finally {
       ctx.clock.unfreeze();
     }

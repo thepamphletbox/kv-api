@@ -10,6 +10,7 @@ import {
   upload,
 } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { AuditLog, Consent, Enrolment, User } from '../src/models';
 
 describe('players, children and consents (US-CHILD-01/02, BR-03/11/40)', () => {
   let ctx: TestCtx;
@@ -25,8 +26,8 @@ describe('players, children and consents (US-CHILD-01/02, BR-03/11/40)', () => {
     expectProblem(await ctx.http().post('/v1/players').set(s.auth).send(childBody()), 403, 'FORBIDDEN'); // no PARENT role
     await ctx.http().post('/v1/me/roles').set(s.auth).send({ role: 'PARENT' }).expect(201);
     expectProblem(await ctx.http().post('/v1/players').set(s.auth).send(childBody()), 403, 'KYC_REQUIRED');
-    const u = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${s.phone}` } });
-    await ctx.prisma.users.update({ where: { id: u.id }, data: { kyc_status: 'PASSED' } });
+    const u = await User.findOne({ where: { phone_e164: `+91${s.phone}` }, rejectOnEmpty: true });
+    await User.update({ kyc_status: 'PASSED' }, { where: { id: u.id } });
     const res = await ctx
       .http()
       .post('/v1/players')
@@ -93,7 +94,7 @@ describe('players, children and consents (US-CHILD-01/02, BR-03/11/40)', () => {
       granted: true,
       textVersion: '2026-12-01',
     });
-    const rec = await ctx.prisma.consents.findFirstOrThrow({ where: { player_id: child.id, type: 'DATA_PROCESSING' } });
+    const rec = await Consent.findOne({ where: { player_id: child.id, type: 'DATA_PROCESSING' }, rejectOnEmpty: true });
     expect(rec).toMatchObject({
       parent_user_id: p.userId,
       method: 'IN_APP_CHECKBOX_AFTER_KYC',
@@ -104,9 +105,9 @@ describe('players, children and consents (US-CHILD-01/02, BR-03/11/40)', () => {
     await post([{ type: 'LEADERBOARD_PUBLIC', granted: false }]).expect(201);
     await post([{ type: 'DATA_PROCESSING', granted: false }]).expect(201); // withdrawal
     expect((await ctx.http().get(`/v1/players/${child.id}`).set(p.auth)).body.consentsComplete).toBe(false);
-    expect(
-      await ctx.prisma.audit_log.count({ where: { action: 'CONSENT_DATA_PROCESSING_WITHDRAWN', entity_id: child.id } }),
-    ).toBe(1);
+    expect(await AuditLog.count({ where: { action: 'CONSENT_DATA_PROCESSING_WITHDRAWN', entity_id: child.id } })).toBe(
+      1,
+    );
     const other = await makeParent(ctx);
     expectProblem(
       await ctx
@@ -222,15 +223,13 @@ describe('players, children and consents (US-CHILD-01/02, BR-03/11/40)', () => {
     const child = await makeChild(ctx, p);
     expectProblem(await ctx.http().get(`/v1/players/${child.id}`).set(coach.auth), 404, 'NOT_FOUND');
     const b = (await ctx.http().post('/v1/batches').set(coach.auth).send(batchBody(coach.venueId))).body;
-    const enrol = await ctx.prisma.enrolments.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
-        batch_id: b.id,
-        player_id: child.id,
-        enrolled_by_user_id: p.userId,
-        status: 'ACTIVE',
-        plan: 'MONTHLY',
-      },
+    const enrol = await Enrolment.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
+      batch_id: b.id,
+      player_id: child.id,
+      enrolled_by_user_id: p.userId,
+      status: 'ACTIVE',
+      plan: 'MONTHLY',
     });
     const res = await ctx.http().get(`/v1/players/${child.id}`).set(coach.auth).expect(200);
     expectContract(res, '/players/{playerId}', 'get');
@@ -244,15 +243,12 @@ describe('players, children and consents (US-CHILD-01/02, BR-03/11/40)', () => {
     );
     expectProblem(await ctx.http().get(`/v1/players/${child.id}/consents`).set(coach.auth), 403, 'FORBIDDEN');
     // ended 200 days ago -> relationship lapsed
-    await ctx.prisma.enrolments.update({
-      where: { id: enrol.id },
-      data: { status: 'CANCELLED', updated_at: new Date(Date.now() - 200 * 86_400_000) },
-    });
+    await Enrolment.update(
+      { status: 'CANCELLED', updated_at: new Date(Date.now() - 200 * 86_400_000) },
+      { where: { id: enrol.id } },
+    );
     expectProblem(await ctx.http().get(`/v1/players/${child.id}`).set(coach.auth), 404, 'NOT_FOUND');
-    await ctx.prisma.enrolments.update({
-      where: { id: enrol.id },
-      data: { updated_at: new Date(Date.now() - 100 * 86_400_000) },
-    });
+    await Enrolment.update({ updated_at: new Date(Date.now() - 100 * 86_400_000) }, { where: { id: enrol.id } });
     await ctx.http().get(`/v1/players/${child.id}`).set(coach.auth).expect(200); // within 180 days
     const other = await makeVenueCoach(ctx);
     expectProblem(await ctx.http().get(`/v1/players/${child.id}`).set(other.auth), 404, 'NOT_FOUND');

@@ -1,9 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, Transaction, literal } from 'sequelize';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { Line } from '../../domain/commentary';
@@ -11,6 +12,17 @@ import { vbMomentLine, vbRallyLine, effectiveTone, VbAction } from '../../domain
 import { applyRally, applySub, LONG_RALLY_TOUCHES, MAX_TIMEOUTS, other, STREAK_STEP } from '../../domain/vb-engine';
 import { MatchViewService } from './match-view.service';
 import { loadVb, RECEPTION, Side, spOf, teamLabel, VbLoaded, vbName } from './vb-live';
+import {
+  CommentaryLine,
+  Match,
+  MatchGame,
+  MatchSide,
+  MatchSubstitution,
+  MatchTimeout,
+  RallyAuditLog,
+  RallyEvent,
+  RallyTouch,
+} from '../../models';
 
 const ACTIONS = [
   'ACE',
@@ -47,7 +59,15 @@ const MAX_UNDO = 20;
 @Injectable()
 export class VbScoringService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(CommentaryLine) private readonly commentaryLineModel: typeof CommentaryLine,
+    @InjectModel(Match) private readonly matchModel: typeof Match,
+    @InjectModel(MatchGame) private readonly matchGameModel: typeof MatchGame,
+    @InjectModel(MatchSide) private readonly matchSideModel: typeof MatchSide,
+    @InjectModel(MatchSubstitution) private readonly matchSubstitutionModel: typeof MatchSubstitution,
+    @InjectModel(MatchTimeout) private readonly matchTimeoutModel: typeof MatchTimeout,
+    @InjectModel(RallyAuditLog) private readonly rallyAuditLogModel: typeof RallyAuditLog,
+    @InjectModel(RallyEvent) private readonly rallyEventModel: typeof RallyEvent,
+    @InjectModel(RallyTouch) private readonly rallyTouchModel: typeof RallyTouch,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
   ) {}
@@ -58,12 +78,14 @@ export class VbScoringService {
   private detailed(m: any) {
     return m.scoring_mode !== 'QUICK';
   }
-  private async say(tx: any, m: any, rallyId: string | null, lines: Line[]) {
+  private async say(tx: Transaction, m: any, rallyId: string | null, lines: Line[]) {
     if (!lines.length) return;
-    let seq = (await tx.commentary_lines.aggregate({ where: { match_id: m.id }, _max: { seq: true } }))._max.seq ?? 0;
+    let seq =
+      (await this.commentaryLineModel.max<number | null, any>('seq', { where: { match_id: m.id }, transaction: tx })) ??
+      0;
     const now = this.clock.now();
-    await tx.commentary_lines.createMany({
-      data: lines.map((l) => ({
+    await this.commentaryLineModel.bulkCreate(
+      lines.map((l) => ({
         id: newId(),
         match_id: m.id,
         rally_id: rallyId,
@@ -74,41 +96,40 @@ export class VbScoringService {
         text_hi: l.hi,
         created_at: now,
       })),
-    });
+      { transaction: tx },
+    );
   }
-  private async bump(tx: any, m: any, extra: any = {}) {
-    await tx.matches.update({
-      where: { id: m.id },
-      data: { rally_version: { increment: 1 }, updated_at: this.clock.now(), ...extra },
-    });
+  private async bump(tx: Transaction, m: any, extra: any = {}) {
+    await this.matchModel.update(
+      { rally_version: literal('rally_version + 1'), updated_at: this.clock.now(), ...extra },
+      { where: { id: m.id }, transaction: tx },
+    );
   }
 
   /** persists set rows (games) and counters from the replayed state */
-  private async sync(tx: any, m: any, l: VbLoaded) {
+  private async sync(tx: Transaction, m: any, l: VbLoaded) {
     const st = l.replay.state;
     const games = st.sets.map((g) => ({ n: g.setNo, a: g.side1, b: g.side2, w: g.winnerSide as number | null }));
     if (!st.over) games.push({ n: st.setNo, a: st.score[0], b: st.score[1], w: null });
-    await tx.match_games.deleteMany({ where: { match_id: m.id } });
-    await tx.match_games.createMany({
-      data: games.map((g) => ({
+    await this.matchGameModel.destroy({ where: { match_id: m.id }, transaction: tx });
+    await this.matchGameModel.bulkCreate(
+      games.map((g) => ({
         match_id: m.id,
         game_no: g.n,
         side1_points: g.a,
         side2_points: g.b,
         winner_side: g.w,
       })),
-    });
+      { transaction: tx },
+    );
     for (const s of [1, 2])
-      await tx.match_sides.update({
-        where: { match_id_side_no: { match_id: m.id, side_no: s } },
-        data: {
-          games_won: st.setsWon[s - 1],
-          points_won: l.rallies.filter((r: any) => r.point_winner_side === s).length,
-        },
-      });
+      await this.matchSideModel.update(
+        { games_won: st.setsWon[s - 1], points_won: l.rallies.filter((r: any) => r.point_winner_side === s).length },
+        { where: { match_id: m.id, side_no: s }, transaction: tx },
+      );
     await this.bump(tx, m, { ended_at: st.over ? this.clock.now() : null });
   }
-  private async fresh(tx: any, m: any, extra?: any) {
+  private async fresh(tx: Transaction, m: any, extra?: any) {
     const m2 = await this.view.load(m.id, tx);
     const out = await this.view.liveDto(m2, tx);
     return extra ? { ...out, ...extra } : out;
@@ -122,7 +143,7 @@ export class VbScoringService {
     if (!this.onCourt(l, s, slotNo)) throw bad(field, `Slot ${slotNo} is not on court for side ${s}`);
   }
 
-  async addRally(tx: any, user: AuthUser, m: any, raw: unknown) {
+  async addRally(tx: Transaction, user: AuthUser, m: any, raw: unknown) {
     const b = parse(rallySchema, raw);
     const l = await loadVb(tx, m);
     const st = l.replay.state;
@@ -186,7 +207,8 @@ export class VbScoringService {
     }
     const { state: next, info } = applyRally(st, w, l.cfg, l.roster, l.replay.courts);
     const seq =
-      ((await tx.rally_events.aggregate({ where: { match_id: m.id }, _max: { seq: true } }))._max.seq ?? 0) + 1;
+      ((await this.rallyEventModel.max<number | null, any>('seq', { where: { match_id: m.id }, transaction: tx })) ??
+        0) + 1;
     const pl = (x: { s: Side; n: number } | null) => spOf(m, x?.s ?? 0, x?.n ?? 0)?.player_id ?? null;
     const set = info.setNoBefore;
     const shown =
@@ -201,8 +223,8 @@ export class VbScoringService {
       side1: st.court[1],
       side2: st.court[2],
     };
-    await tx.rally_events.create({
-      data: {
+    await this.rallyEventModel.create(
+      {
         id: rallyId,
         match_id: m.id,
         game_no: set,
@@ -234,9 +256,10 @@ export class VbScoringService {
           touches: pending.length,
         },
       },
-    });
-    await tx.rally_audit_log.create({
-      data: {
+      { transaction: tx },
+    );
+    await this.rallyAuditLogModel.create(
+      {
         id: newId(),
         rally_id: rallyId,
         match_id: m.id,
@@ -245,14 +268,16 @@ export class VbScoringService {
         at: now,
         after: { setNo: set, seq, pointWinnerSide: w, action: b.action ?? null, scoreAfter: shown },
       },
-    });
+      { transaction: tx },
+    );
     // the chain closes with the rally: open touches belong to it, plus the point-ending touch
-    const tseq = (await tx.rally_touches.aggregate({ where: { match_id: m.id }, _max: { seq: true } }))._max.seq ?? 0;
+    const tseq =
+      (await this.rallyTouchModel.max<number | null, any>('seq', { where: { match_id: m.id }, transaction: tx })) ?? 0;
     if (pending.length)
-      await tx.rally_touches.updateMany({
-        where: { id: { in: pending.map((t: any) => t.id) } },
-        data: { rally_id: rallyId },
-      });
+      await this.rallyTouchModel.update(
+        { rally_id: rallyId },
+        { where: { id: { [Op.in]: pending.map((t: any) => t.id) } }, transaction: tx },
+      );
     const closing =
       b.action === 'KILL' || b.action === 'ATTACK_ERROR'
         ? 'ATTACK'
@@ -262,8 +287,8 @@ export class VbScoringService {
             ? 'RECEPTION'
             : null;
     if (closing && actor)
-      await tx.rally_touches.create({
-        data: {
+      await this.rallyTouchModel.create(
+        {
           id: newId(),
           match_id: m.id,
           rally_id: rallyId,
@@ -274,7 +299,8 @@ export class VbScoringService {
           created_by: user.id,
           created_at: now,
         },
-      });
+        { transaction: tx },
+      );
 
     // commentary (D-185): rally line in DETAILED; the trigger lines in both modes
     const tone = this.tone(m);
@@ -327,16 +353,17 @@ export class VbScoringService {
     return this.fresh(tx, m);
   }
 
-  async touch(tx: any, user: AuthUser, m: any, raw: unknown) {
+  async touch(tx: Transaction, user: AuthUser, m: any, raw: unknown) {
     const b = parse(touchSchema, raw);
     if (!this.detailed(m)) throw new AppError('CONFLICT', 'Touch buttons are for DETAILED scoring', 409);
     const l = await loadVb(tx, m);
     if (l.replay.state.over) throw new AppError('CONFLICT', 'The match is over', 409);
     this.needSlot(m, l, b.sideNo as Side, b.slotNo, 'slotNo');
     const seq =
-      ((await tx.rally_touches.aggregate({ where: { match_id: m.id }, _max: { seq: true } }))._max.seq ?? 0) + 1;
-    await tx.rally_touches.create({
-      data: {
+      ((await this.rallyTouchModel.max<number | null, any>('seq', { where: { match_id: m.id }, transaction: tx })) ??
+        0) + 1;
+    await this.rallyTouchModel.create(
+      {
         id: newId(),
         match_id: m.id,
         seq,
@@ -346,12 +373,13 @@ export class VbScoringService {
         created_by: user.id,
         created_at: this.clock.now(),
       },
-    });
+      { transaction: tx },
+    );
     await this.bump(tx, m);
     return this.fresh(tx, m);
   }
 
-  async timeout(tx: any, user: AuthUser, m: any, raw: unknown) {
+  async timeout(tx: Transaction, user: AuthUser, m: any, raw: unknown) {
     const b = parse(timeoutSchema, raw);
     const l = await loadVb(tx, m);
     const st = l.replay.state;
@@ -362,8 +390,8 @@ export class VbScoringService {
       throw new AppError('CONFLICT', `Each team has ${MAX_TIMEOUTS} timeouts per set`, 409, [
         { field: 'sideNo', message: 'TIMEOUT_LIMIT' },
       ]);
-    await tx.match_timeouts.create({
-      data: {
+    await this.matchTimeoutModel.create(
+      {
         id: newId(),
         match_id: m.id,
         set_no: st.setNo,
@@ -373,7 +401,8 @@ export class VbScoringService {
         created_by: user.id,
         created_at: this.clock.now(),
       },
-    });
+      { transaction: tx },
+    );
     const last = l.rallies[l.rallies.length - 1];
     await this.say(tx, m, null, [
       vbMomentLine('TIMEOUT', this.tone(m), `${m.id}:to:${st.setNo}:${b.sideNo}:${used}`, {
@@ -386,7 +415,7 @@ export class VbScoringService {
     return this.fresh(tx, m, over ? { warnings: ['TIMEOUT_LIMIT'] } : {});
   }
 
-  async substitute(tx: any, user: AuthUser, m: any, raw: unknown) {
+  async substitute(tx: Transaction, user: AuthUser, m: any, raw: unknown) {
     const b = parse(subSchema, raw);
     const l = await loadVb(tx, m);
     const st = l.replay.state;
@@ -395,8 +424,8 @@ export class VbScoringService {
     if (r.error) throw new AppError('VALIDATION_FAILED', r.error, 422, [{ field: 'inSlotNo', message: r.error }]);
     const out = spOf(m, sideNo, b.outSlotNo);
     const inn = spOf(m, sideNo, b.inSlotNo);
-    await tx.match_substitutions.create({
-      data: {
+    await this.matchSubstitutionModel.create(
+      {
         id: newId(),
         match_id: m.id,
         set_no: st.setNo,
@@ -407,7 +436,8 @@ export class VbScoringService {
         is_libero: r.libero,
         created_at: this.clock.now(),
       },
-    });
+      { transaction: tx },
+    );
     const now = this.clock.now();
     const last = l.rallies[l.rallies.length - 1];
     await this.say(tx, m, last?.id ?? null, [
@@ -423,39 +453,41 @@ export class VbScoringService {
   }
 
   /** D-183: undo removes the last open touch first, then the last rally (with the substitutions that followed it) */
-  async undo(tx: any, user: AuthUser, m: any, count: number) {
+  async undo(tx: Transaction, user: AuthUser, m: any, count: number) {
     if (count > MAX_UNDO) throw bad('count', 'count too large');
     const now = this.clock.now();
     for (let i = 0; i < count; i++) {
-      const open = await tx.rally_touches.findFirst({
+      const open = await this.rallyTouchModel.findOne({
         where: { match_id: m.id, rally_id: null, undone_at: null },
-        orderBy: { seq: 'desc' },
+        order: [['seq', 'DESC']],
+        transaction: tx,
       });
       if (open) {
-        await tx.rally_touches.update({ where: { id: open.id }, data: { undone_at: now } });
+        await this.rallyTouchModel.update({ undone_at: now }, { where: { id: open.id }, transaction: tx });
         continue;
       }
-      const live = await tx.rally_events.findMany({
+      const live = await this.rallyEventModel.findAll({
         where: { match_id: m.id, undone_at: null },
-        orderBy: { seq: 'asc' },
+        order: [['seq', 'ASC']],
+        transaction: tx,
       });
       if (!live.length) {
         if (i === 0) throw new AppError('CONFLICT', 'Nothing to undo', 409);
         break;
       }
       const r = live[live.length - 1];
-      await tx.rally_events.update({ where: { id: r.id }, data: { undone_at: now } });
-      await tx.rally_touches.updateMany({ where: { rally_id: r.id }, data: { undone_at: now } });
-      await tx.match_substitutions.updateMany({
-        where: { match_id: m.id, undone_at: null, at_rally: { gte: live.length } },
-        data: { undone_at: now },
-      });
-      await tx.commentary_lines.updateMany({
-        where: { rally_id: r.id, retracted_at: null },
-        data: { retracted_at: now },
-      });
-      await tx.rally_audit_log.create({
-        data: {
+      await this.rallyEventModel.update({ undone_at: now }, { where: { id: r.id }, transaction: tx });
+      await this.rallyTouchModel.update({ undone_at: now }, { where: { rally_id: r.id }, transaction: tx });
+      await this.matchSubstitutionModel.update(
+        { undone_at: now },
+        { where: { match_id: m.id, undone_at: null, at_rally: { [Op.gte]: live.length } }, transaction: tx },
+      );
+      await this.commentaryLineModel.update(
+        { retracted_at: now },
+        { where: { rally_id: r.id, retracted_at: null }, transaction: tx },
+      );
+      await this.rallyAuditLogModel.create(
+        {
           id: newId(),
           rally_id: r.id,
           match_id: m.id,
@@ -464,7 +496,8 @@ export class VbScoringService {
           at: now,
           before: { seq: r.seq, pointWinnerSide: r.point_winner_side, action: r.vb_action },
         },
-      });
+        { transaction: tx },
+      );
     }
     await this.sync(tx, m, await loadVb(tx, m));
     return this.fresh(tx, m);

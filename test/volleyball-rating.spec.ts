@@ -1,5 +1,7 @@
+import { Op } from 'sequelize';
 import { createTestApp, login, makeAdmin, TestCtx } from './support/app';
 import { expectContract } from './support/contract';
+import { Match, RatingHistory } from '../src/models';
 
 describe('Volleyball verification, rating, awards, career, highlights (V-M3) and badminton unchanged', () => {
   let ctx: TestCtx;
@@ -153,7 +155,7 @@ describe('Volleyball verification, rating, awards, career, highlights (V-M3) and
   it('unrated: a side with only guests has no rated player, so a confirmed match stays unrated (D-168)', async () => {
     const a = await mk();
     const id = await vb(a, null);
-    await ctx.prisma.matches.update({ where: { id }, data: { status: 'DISPUTED' } }); // a guest cannot confirm or dispute: an admin settles it
+    await Match.update({ status: 'DISPUTED' }, { where: { id } }); // a guest cannot confirm or dispute: an admin settles it
     const admin = await makeAdmin(ctx);
     const r = await ctx
       .http()
@@ -209,8 +211,8 @@ describe('Volleyball verification, rating, awards, career, highlights (V-M3) and
         q: pick(await career(q, 'BADMINTON')),
         bp: await board(p),
         bq: await board(q),
-        hist: await ctx.prisma.rating_history.count({
-          where: { sport_code: 'BADMINTON', player_id: { in: [p.playerId, q.playerId] } },
+        hist: await RatingHistory.count({
+          where: { sport_code: 'BADMINTON', player_id: { [Op.in]: [p.playerId, q.playerId] } },
         }),
       };
     };

@@ -67,9 +67,6 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Generate the Prisma client
-        run: pnpm exec prisma generate
-
       # Each step below tees its output to ci-logs/, so the "Report the
       # failed step" step can surface the end of it as a PR annotation.
       - run: mkdir -p ci-logs
@@ -201,7 +198,7 @@ jobs:
               if [ -e "node_modules/$dev" ]; then echo "dev dependency in image: $dev"; exit 1; fi
             done
             if command -v pnpm >/dev/null; then echo "pnpm in runtime image"; exit 1; fi
-            test -x node_modules/.bin/prisma || { echo "prisma CLI missing (needed for migrations)"; exit 1; }
+            test -f src/database/scripts/run-migrations.js || { echo "migrations missing from the image"; exit 1; }
             echo "production dependencies only"'
           cmd=$(docker inspect -f '{{json .Config.Cmd}}' kv-api:pr)
           echo "CMD: $cmd"
@@ -237,7 +234,7 @@ jobs:
         run: |
           for pass in 1 2; do
             echo "::group::Pass $pass"
-            docker run --rm --network host --env-file image.env kv-api:pr ./node_modules/.bin/prisma migrate deploy
+            docker run --rm --network host --env-file image.env kv-api:pr node src/database/scripts/run-migrations.js
             echo "::endgroup::"
           done
 

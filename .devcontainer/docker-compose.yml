@@ -14,7 +14,7 @@ services:
     volumes:
       - ../..:/workspaces:cached
       # Linux node_modules live in a volume, so they never overwrite the
-      # host's macOS node_modules (native Prisma engines differ).
+      # host's macOS node_modules (native binaries differ).
       - node_modules:/workspaces/kv-api/node_modules
 
     # Keep the container up; start the API yourself (pnpm start:dev)

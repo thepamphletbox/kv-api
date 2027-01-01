@@ -1,6 +1,7 @@
 import { randomUUID } from 'crypto';
 import { createTestApp, login, makeCoach, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { Player, User } from '../src/models';
 
 describe('Volleyball team tournaments (V-M4): round robin 3/2/1/0, pools to knockout, awards; badminton unchanged', () => {
   let ctx: TestCtx;
@@ -29,16 +30,14 @@ describe('Volleyball team tournaments (V-M4): round robin 3/2/1/0, pools to knoc
     for (let i = 1; i < 6; i++)
       ids.push(
         (
-          await ctx.prisma.players.create({
-            data: {
-              id: randomUUID(),
-              owner_user_id: me.body.id,
-              is_self: false,
-              first_name: `${name}${i}`,
-              last_name: 'Player',
-              dob: new Date('1996-01-01'),
-              gender: 'MALE',
-            },
+          await Player.create({
+            id: randomUUID(),
+            owner_user_id: me.body.id,
+            is_self: false,
+            first_name: `${name}${i}`,
+            last_name: 'Player',
+            dob: new Date('1996-01-01'),
+            gender: 'MALE',
           })
         ).id,
       );
@@ -71,7 +70,7 @@ describe('Volleyball team tournaments (V-M4): round robin 3/2/1/0, pools to knoc
       .expect(201);
   });
   const scorerId = async () =>
-    (await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${scorer.phone}` } })).id;
+    (await User.findOne({ where: { phone_e164: `+91${scorer.phone}` }, rejectOnEmpty: true })).id;
 
   async function comp(cat: any, extra: any = {}) {
     const c = await ctx

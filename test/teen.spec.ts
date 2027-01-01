@@ -1,5 +1,6 @@
 import {
   createTestApp,
+  dobForAge,
   login,
   makeAdmin,
   makeChild,
@@ -11,6 +12,7 @@ import {
 import { expectContract, expectProblem } from './support/contract';
 import { DpdpService } from '../src/modules/dpdp/dpdp.service';
 import { TeensService } from '../src/modules/teens/teens.service';
+import { ChatThread, Consent, ParentLink, ParentLinkInvite, Player, User } from '../src/models';
 
 describe('U18 teen logins with parent consent (D-203..D-208)', () => {
   let ctx: TestCtx;
@@ -21,7 +23,7 @@ describe('U18 teen logins with parent consent (D-203..D-208)', () => {
     await ctx.app.close();
   });
   const S = '/v1';
-  const teenDob = () => `${new Date().getUTCFullYear() - 15}-03-10`;
+  const teenDob = () => dobForAge(15, '03-10');
   const consents = { textVersion: '2026-12-teen-1', consents: [{ type: 'DATA_PROCESSING', granted: true }] };
 
   async function pendingTeen(name = 'Tara') {
@@ -36,8 +38,8 @@ describe('U18 teen logins with parent consent (D-203..D-208)', () => {
   }
   async function invite(teen: { auth: any; phone: string }, parent: { phone: string }) {
     await ctx.http().post(`${S}/me/teen/parent-invite`).set(teen.auth).send({ parentPhone: parent.phone }).expect(201);
-    const u = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${teen.phone}` } });
-    return (await ctx.prisma.parent_link_invites.findFirstOrThrow({ where: { teen_user_id: u.id, status: 'PENDING' } }))
+    const u = await User.findOne({ where: { phone_e164: `+91${teen.phone}` }, rejectOnEmpty: true });
+    return (await ParentLinkInvite.findOne({ where: { teen_user_id: u.id, status: 'PENDING' }, rejectOnEmpty: true }))
       .token;
   }
   async function activeTeen(name = 'Tara') {
@@ -69,9 +71,7 @@ describe('U18 teen logins with parent consent (D-203..D-208)', () => {
       'AGE_UNDER_13',
     );
     expect(
-      await ctx.prisma.players.count({
-        where: { owner_user_id: (await ctx.http().get(`${S}/me`).set(k.auth)).body.id },
-      }),
+      await Player.count({ where: { owner_user_id: (await ctx.http().get(`${S}/me`).set(k.auth)).body.id } }),
     ).toBe(0);
     const t = await pendingTeen();
     expect(t.me).toMatchObject({ ageStatus: 'TEEN_PENDING', parentLinked: false });
@@ -138,7 +138,7 @@ describe('U18 teen logins with parent consent (D-203..D-208)', () => {
     expect(me).toMatchObject({ ageStatus: 'TEEN_ACTIVE', parentLinked: true });
     await ctx.http().get(`${S}/chat/threads`).set(teen.auth).expect(200);
     expect(
-      await ctx.prisma.consents.count({
+      await Consent.count({
         where: { player_id: ok.body.playerId, parent_user_id: parent.userId, type: 'DATA_PROCESSING', granted: true },
       }),
     ).toBe(1);
@@ -154,13 +154,10 @@ describe('U18 teen logins with parent consent (D-203..D-208)', () => {
     const t3 = await pendingTeen('Old');
     const p3 = await makeParent(ctx);
     const tk3 = await invite(t3, p3);
-    await ctx.prisma.parent_link_invites.update({
-      where: { token: tk3 },
-      data: { expires_at: new Date(Date.now() - 1000) },
-    });
+    await ParentLinkInvite.update({ expires_at: new Date(Date.now() - 1000) }, { where: { token: tk3 } });
     expectProblem(await ctx.http().get(`${S}/parents/invites/${tk3}`).set(p3.auth), 410, 'INVITE_EXPIRED');
     expect(await ctx.app.get(TeensService).expireInvites()).toBeGreaterThanOrEqual(1);
-    expect((await ctx.prisma.parent_link_invites.findUniqueOrThrow({ where: { token: tk3 } })).status).toBe('EXPIRED');
+    expect((await ParentLinkInvite.findOne({ where: { token: tk3 }, rejectOnEmpty: true })).status).toBe('EXPIRED');
   });
 
   it('teen guards: no payments, no adult sign-ups, no self-reported contact leak in stats', async () => {
@@ -186,7 +183,7 @@ describe('U18 teen logins with parent consent (D-203..D-208)', () => {
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
     const th = await ctx.http().post(`${S}/chat/threads`).set(teen.auth).send({ coachId: coach.coachId }).expect(201);
-    const row = await ctx.prisma.chat_threads.findUniqueOrThrow({ where: { id: th.body.id } });
+    const row = await ChatThread.findOne({ where: { id: th.body.id }, rejectOnEmpty: true });
     expect(row.member_user_id).toBe(parent.userId);
     expect(row.participant_user_ids).toEqual([teen.userId]);
     await ctx
@@ -251,19 +248,17 @@ describe('U18 teen logins with parent consent (D-203..D-208)', () => {
       .send({ approve: true })
       .expect(200);
     const pid = (await ctx.http().get(`${S}/me`).set(teen.auth)).body.players[0].id;
-    await ctx.prisma.consents.createMany({
-      data: [
-        {
-          id: crypto.randomUUID(),
-          player_id: pid,
-          parent_user_id: parent.userId,
-          type: 'LEADERBOARD_PUBLIC',
-          granted: true,
-          text_version: 'v',
-          method: 'T',
-        },
-      ],
-    });
+    await Consent.bulkCreate([
+      {
+        id: crypto.randomUUID(),
+        player_id: pid,
+        parent_user_id: parent.userId,
+        type: 'LEADERBOARD_PUBLIC',
+        granted: true,
+        text_version: 'v',
+        method: 'T',
+      },
+    ]);
     const r = await ctx.http().post(`${S}/selector/contact-requests`).set(sel.auth).send({ playerId: pid }).expect(201);
     expect((await ctx.http().get(`${S}/me/contact-requests`).set(teen.auth).expect(200)).body).toEqual([]);
     expectProblem(
@@ -289,12 +284,12 @@ describe('U18 teen logins with parent consent (D-203..D-208)', () => {
     expectProblem(await ctx.http().get(`${S}/chat/threads`).set(teen.auth), 403, 'CONSENT_REQUIRED');
     const dpdp = ctx.app.get(DpdpService);
     expect(await dpdp.purgeDue({ userId: teen.userId })).toEqual({ accounts: 0, children: 0 });
-    await ctx.prisma.parent_links.updateMany({
-      where: { teen_user_id: teen.userId },
-      data: { revoked_at: new Date(Date.now() - 31 * 86_400_000) },
-    });
+    await ParentLink.update(
+      { revoked_at: new Date(Date.now() - 31 * 86_400_000) },
+      { where: { teen_user_id: teen.userId } },
+    );
     expect(await dpdp.purgeDue({ userId: teen.userId })).toEqual({ accounts: 1, children: 1 });
-    expect((await ctx.prisma.users.findUniqueOrThrow({ where: { id: teen.userId } })).phone_e164.startsWith('X')).toBe(
+    expect((await User.findOne({ where: { id: teen.userId }, rejectOnEmpty: true })).phone_e164.startsWith('X')).toBe(
       true,
     );
   });
@@ -316,7 +311,7 @@ describe('U18 teen logins with parent consent (D-203..D-208)', () => {
     const g = await ctx.http().post(`${S}/players/${kid.id}/give-login`).set(parent.auth).send({ phone }).expect(201);
     expectContract(g, '/players/{playerId}/give-login', 'post');
     const token = (
-      await ctx.prisma.parent_link_invites.findFirstOrThrow({ where: { player_id: kid.id, status: 'PENDING' } })
+      await ParentLinkInvite.findOne({ where: { player_id: kid.id, status: 'PENDING' }, rejectOnEmpty: true })
     ).token;
     const c = await ctx.http().post(`${S}/me/teen/claim-login`).set(teen.auth).send({ token }).expect(200);
     expect(c.body).toMatchObject({ playerId: kid.id, status: 'ACTIVE' });
@@ -324,15 +319,15 @@ describe('U18 teen logins with parent consent (D-203..D-208)', () => {
     expect(me).toMatchObject({ ageStatus: 'TEEN_ACTIVE', parentLinked: true });
     expect(me.players[0].id).toBe(kid.id);
     // birthday
-    await ctx.prisma.players.update({
-      where: { id: kid.id },
-      data: { dob: new Date(`${new Date().getUTCFullYear() - 19}-01-01T00:00:00Z`) },
-    });
+    await Player.update(
+      { dob: new Date(`${new Date().getUTCFullYear() - 19}-01-01T00:00:00Z`) },
+      { where: { id: kid.id } },
+    );
     expect((await ctx.app.get(TeensService).birthdays()).converted).toBeGreaterThanOrEqual(1);
     expect((await ctx.http().get(`${S}/me`).set(teen.auth)).body).toMatchObject({
       ageStatus: 'ADULT',
       parentLinked: false,
     });
-    expect((await ctx.prisma.parent_links.findFirstOrThrow({ where: { teen_user_id: me.id } })).status).toBe('ENDED');
+    expect((await ParentLink.findOne({ where: { teen_user_id: me.id }, rejectOnEmpty: true })).status).toBe('ENDED');
   });
 });

@@ -1,5 +1,6 @@
 import { createTestApp, login, makeAdmin, makeChild, makeParent, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { User } from '../src/models';
 
 describe('selector contact requests (P2-C) and PlayerCard.userId', () => {
   let ctx: TestCtx;
@@ -174,7 +175,7 @@ describe('users lookup for scorer picking', () => {
   it('returns a minimal card, never the caller, 404 when unknown', async () => {
     const a = await login(ctx);
     const b = await login(ctx);
-    await ctx.prisma.users.update({ where: { phone_e164: `+91${b.phone}` }, data: { name: 'Suresh Kumar Nair' } });
+    await User.update({ name: 'Suresh Kumar Nair' }, { where: { phone_e164: `+91${b.phone}` } });
     const r = await ctx.http().get(`/v1/users/lookup?phone=${b.phone}`).set(a.auth).expect(200);
     expectContract(r, '/users/lookup', 'get');
     expect(r.body).toEqual({ userId: expect.any(String), displayName: 'Suresh K.', initials: 'SK' });

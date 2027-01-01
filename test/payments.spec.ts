@@ -3,6 +3,17 @@ import { batchBody, createTestApp, login, makeVenueCoach, TestCtx, verifyCoach }
 import { expectContract, expectProblem } from './support/contract';
 import { EnrolmentsService } from '../src/modules/enrolments/enrolments.service';
 import { MockPaymentGateway } from '../src/provider/payment/mock';
+import {
+  AuditLog,
+  Coach,
+  Enrolment,
+  Invoice,
+  Notification,
+  Payment,
+  Refund,
+  Session,
+  SessionParticipant,
+} from '../src/models';
 
 describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, BR-37)', () => {
   let ctx: TestCtx;
@@ -22,10 +33,10 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
     if (firstVerifiedDaysAgo != null)
-      await ctx.prisma.coaches.update({
-        where: { id: coach.coachId },
-        data: { first_verified_at: new Date(Date.now() - firstVerifiedDaysAgo * 86_400_000) },
-      });
+      await Coach.update(
+        { first_verified_at: new Date(Date.now() - firstVerifiedDaysAgo * 86_400_000) },
+        { where: { id: coach.coachId } },
+      );
     const batch = (
       await ctx
         .http()
@@ -90,21 +101,19 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
     expectContract(before, '/payments/{paymentId}', 'get');
     expect(before.body).toMatchObject({ status: 'CREATED', purpose: 'ENROLMENT', invoiceId: null });
     expect(before.body.description).toMatch(/^Evening Advanced · [A-Z][a-z]{2} \d{4}$/);
-    expect(await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: e.id } })).toMatchObject({
+    expect(await Enrolment.findOne({ where: { id: e.id }, rejectOnEmpty: true })).toMatchObject({
       status: 'PENDING_PAYMENT',
     }); // the client result alone changes nothing
 
     await dev(o.body.paymentId, 'succeed').expect(200);
-    const row = await ctx.prisma.payments.findUniqueOrThrow({ where: { id: o.body.paymentId } });
+    const row = await Payment.findOne({ where: { id: o.body.paymentId }, rejectOnEmpty: true });
     expect(row).toMatchObject({ status: 'CAPTURED', method: 'upi', commission_paise: 25000 }); // 10% after the free window
-    expect(await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: e.id } })).toMatchObject({
+    expect(await Enrolment.findOne({ where: { id: e.id }, rejectOnEmpty: true })).toMatchObject({
       status: 'ACTIVE',
       hold_expires_at: null,
     });
-    expect(await ctx.prisma.notifications.count({ where: { user_id: a.userId, event: 'PAYMENT_SUCCESS' } })).toBe(1);
-    expect(await ctx.prisma.notifications.count({ where: { user_id: a.userId, event: 'ENROLMENT_CONFIRMED' } })).toBe(
-      1,
-    );
+    expect(await Notification.count({ where: { user_id: a.userId, event: 'PAYMENT_SUCCESS' } })).toBe(1);
+    expect(await Notification.count({ where: { user_id: a.userId, event: 'ENROLMENT_CONFIRMED' } })).toBe(1);
 
     const after = (await ctx.http().get(`/v1/payments/${o.body.paymentId}`).set(a.auth).expect(200)).body;
     expect(after).toMatchObject({ status: 'CAPTURED', method: 'upi' });
@@ -113,7 +122,7 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
     expect(mine.body.items.map((p: any) => p.id)).toEqual([o.body.paymentId]);
 
     // invoice: numbered per financial year, GST wording, signed redirect, PDF bytes
-    const inv = await ctx.prisma.invoices.findUniqueOrThrow({ where: { payment_id: o.body.paymentId } });
+    const inv = await Invoice.findOne({ where: { payment_id: o.body.paymentId }, rejectOnEmpty: true });
     expect(inv.number).toMatch(/^WU\/\d{2}-\d{2}\/\d{6}$/);
     const red = await ctx.http().get(`/v1/invoices/${after.invoiceId}/pdf`).set(a.auth).expect(302);
     expectContract(red, '/invoices/{invoiceId}/pdf', 'get');
@@ -165,7 +174,7 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
     const e = (await enrol(a, batch.id).expect(201)).body;
     const o = (await order(a, { enrolmentId: e.id }).expect(201)).body;
     await dev(o.paymentId, 'succeed').expect(200);
-    expect((await ctx.prisma.payments.findUniqueOrThrow({ where: { id: o.paymentId } })).commission_paise).toBe(0);
+    expect((await Payment.findOne({ where: { id: o.paymentId }, rejectOnEmpty: true })).commission_paise).toBe(0);
   });
 
   it('failed payment keeps the hold; retry makes a new order; late success after failure still captures', async () => {
@@ -176,12 +185,12 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
     await dev(o1.paymentId, 'fail').expect(200);
     const failed = (await ctx.http().get(`/v1/payments/${o1.paymentId}`).set(a.auth)).body;
     expect(failed).toMatchObject({ status: 'FAILED', failureReason: 'Declined by bank (dev)' });
-    expect(await ctx.prisma.notifications.count({ where: { user_id: a.userId, event: 'PAYMENT_FAILED' } })).toBe(1);
-    expect((await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: e.id } })).status).toBe('PENDING_PAYMENT');
+    expect(await Notification.count({ where: { user_id: a.userId, event: 'PAYMENT_FAILED' } })).toBe(1);
+    expect((await Enrolment.findOne({ where: { id: e.id }, rejectOnEmpty: true })).status).toBe('PENDING_PAYMENT');
     const o2 = (await order(a, { enrolmentId: e.id }).expect(201)).body;
     expect(o2.paymentId).not.toBe(o1.paymentId);
     await dev(o2.paymentId, 'succeed').expect(200);
-    expect((await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: e.id } })).status).toBe('ACTIVE');
+    expect((await Enrolment.findOne({ where: { id: e.id }, rejectOnEmpty: true })).status).toBe('ACTIVE');
     expect((await ctx.http().get('/v1/me/payments').set(a.auth)).body.items.map((p: any) => p.status).sort()).toEqual([
       'CAPTURED',
       'FAILED',
@@ -199,15 +208,15 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
       payload: { orderId: o.gatewayOrderId, paymentId: `pay_${key()}`, method: 'card' },
     };
     expectProblem(await hook(ev, 'deadbeef'), 401, 'UNAUTHORIZED');
-    expect((await ctx.prisma.payments.findUniqueOrThrow({ where: { id: o.paymentId } })).status).toBe('CREATED');
+    expect((await Payment.findOne({ where: { id: o.paymentId }, rejectOnEmpty: true })).status).toBe('CREATED');
     const ok = await hook(ev).expect(200);
     expect(ok.body).toEqual({ received: true });
     expect((await hook(ev).expect(200)).body).toMatchObject({ duplicate: true });
-    expect(await ctx.prisma.invoices.count({ where: { payment_id: o.paymentId } })).toBe(1);
-    expect(await ctx.prisma.notifications.count({ where: { user_id: a.userId, event: 'PAYMENT_SUCCESS' } })).toBe(1);
+    expect(await Invoice.count({ where: { payment_id: o.paymentId } })).toBe(1);
+    expect(await Notification.count({ where: { user_id: a.userId, event: 'PAYMENT_SUCCESS' } })).toBe(1);
     // a second event id for the same captured payment does not double-process
     await hook({ ...ev, id: `evt_${key()}` }).expect(200);
-    expect(await ctx.prisma.notifications.count({ where: { user_id: a.userId, event: 'PAYMENT_SUCCESS' } })).toBe(1);
+    expect(await Notification.count({ where: { user_id: a.userId, event: 'PAYMENT_SUCCESS' } })).toBe(1);
     await hook({ id: `evt_${key()}`, event: 'payment.captured', payload: { orderId: 'order_unknown' } }).expect(200);
     expectProblem(
       await hook({ id: 'x', event: 'refund.created', payload: { orderId: 'o' } }),
@@ -223,10 +232,7 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
 
   it('trial booking with a fee: HELD -> pay -> CONFIRMED with roster entry; AutoPay rules', async () => {
     const { batch } = await setup({ trialFeePaise: 5000, quarterlyEnabled: true, quarterlyDiscountPct: 10 });
-    const sessions = await ctx.prisma.sessions.findMany({
-      where: { batch_id: batch.id },
-      orderBy: { starts_at: 'asc' },
-    });
+    const sessions = await Session.findAll({ where: { batch_id: batch.id }, order: [['starts_at', 'ASC']] });
     const a = await adult();
     const bk = (
       await ctx
@@ -242,8 +248,8 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
     expect(o.body.amountPaise).toBe(5000);
     await dev(o.body.paymentId, 'succeed').expect(200);
     expect((await ctx.http().get(`/v1/bookings/${bk.id}`).set(a.auth)).body.status).toBe('CONFIRMED');
-    expect(await ctx.prisma.session_participants.count({ where: { booking_id: bk.id } })).toBe(1);
-    expect((await ctx.prisma.payments.findUniqueOrThrow({ where: { id: o.body.paymentId } })).purpose).toBe('TRIAL');
+    expect(await SessionParticipant.count({ where: { booking_id: bk.id } })).toBe(1);
+    expect((await Payment.findOne({ where: { id: o.body.paymentId }, rejectOnEmpty: true })).purpose).toBe('TRIAL');
     const c = await adult();
     const bk2 = (
       await ctx
@@ -308,20 +314,18 @@ describe('payments: orders, webhook truth, invoices, dev endpoints (US-PAY-01, B
     ctx.clock.freeze(new Date(Date.now() + 16 * 60_000));
     try {
       await ctx.app.get(EnrolmentsService).expireDue();
-      expect((await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: eb.id } })).status).toBe('OFFERED');
+      expect((await Enrolment.findOne({ where: { id: eb.id }, rejectOnEmpty: true })).status).toBe('OFFERED');
       await dev(o.paymentId, 'succeed').expect(200);
     } finally {
       ctx.clock.unfreeze();
     }
-    expect((await ctx.prisma.payments.findUniqueOrThrow({ where: { id: o.paymentId } })).status).toBe('CAPTURED');
-    expect((await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: ea.id } })).status).toBe('EXPIRED');
-    expect(await ctx.prisma.refunds.findFirstOrThrow({ where: { payment_id: o.paymentId } })).toMatchObject({
+    expect((await Payment.findOne({ where: { id: o.paymentId }, rejectOnEmpty: true })).status).toBe('CAPTURED');
+    expect((await Enrolment.findOne({ where: { id: ea.id }, rejectOnEmpty: true })).status).toBe('EXPIRED');
+    expect(await Refund.findOne({ where: { payment_id: o.paymentId }, rejectOnEmpty: true })).toMatchObject({
       status: 'APPROVED',
       approved_paise: 250000,
       computed_paise: 250000,
     });
-    expect(await ctx.prisma.audit_log.count({ where: { action: 'PAYMENT_UNFULFILLED', entity_id: o.paymentId } })).toBe(
-      1,
-    );
+    expect(await AuditLog.count({ where: { action: 'PAYMENT_UNFULFILLED', entity_id: o.paymentId } })).toBe(1);
   });
 });

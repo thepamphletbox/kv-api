@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/sequelize';
 import { Clock } from './clock';
-import { PrismaService } from './prisma.service';
+import { AppConfigEntry } from '../models';
 
 const TTL_MS = 5 * 60 * 1000;
 
@@ -10,7 +11,7 @@ export class AppConfig {
   private cache = new Map<string, any>();
   private loadedAt = 0;
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(AppConfigEntry) private readonly appConfigEntryModel: typeof AppConfigEntry,
     private readonly clock: Clock,
   ) {}
 
@@ -19,7 +20,7 @@ export class AppConfig {
     return this.cache.has(key) ? this.cache.get(key) : (fallback as T);
   }
   async reload() {
-    const rows = await this.prisma.app_config.findMany();
+    const rows = await this.appConfigEntryModel.findAll();
     this.cache = new Map(rows.map((r) => [r.key, r.value]));
     this.loadedAt = this.clock.now().getTime();
   }

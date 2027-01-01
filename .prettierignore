@@ -5,4 +5,4 @@ pnpm-lock.yaml
 # Copy of kv-kit's contract: must stay byte-identical (pnpm spec:sync)
 spec/api/openapi.yaml
 # Applied migrations must never change
-prisma/migrations
+src/database/migrations

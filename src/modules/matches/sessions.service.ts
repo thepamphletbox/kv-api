@@ -1,15 +1,30 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { RALLY_RULESETS } from '../../domain/match-rules';
 import { NotificationsService } from '../notifications/notifications.service';
 import { MATCH_INCLUDE, MatchViewService } from './match-view.service';
 import { MatchesService } from './matches.service';
+import {
+  Competition,
+  Follow,
+  Match,
+  MatchSidePlayer,
+  PlaySession,
+  Player,
+  SessionMember,
+  Sport,
+  Team,
+  TeamMember,
+  User,
+} from '../../models';
 
 const createSchema = z.object({
   name: z.string().trim().min(2).max(80),
@@ -33,7 +48,17 @@ const nameOf = (n: string | null | undefined) => {
 @Injectable()
 export class SessionsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Competition) private readonly competitionModel: typeof Competition,
+    @InjectModel(Follow) private readonly followModel: typeof Follow,
+    @InjectModel(Match) private readonly matchModel: typeof Match,
+    @InjectModel(MatchSidePlayer) private readonly matchSidePlayerModel: typeof MatchSidePlayer,
+    @InjectModel(PlaySession) private readonly playSessionModel: typeof PlaySession,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(SessionMember) private readonly sessionMemberModel: typeof SessionMember,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(TeamMember) private readonly teamMemberModel: typeof TeamMember,
+    @InjectModel(User) private readonly userModel: typeof User,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
     private readonly matches: MatchesService,
@@ -49,11 +74,11 @@ export class SessionsService {
   /** who may see a session: creator, anyone invited or a member, followers, or anyone if PUBLIC */
   async canSee(s: any, userId: string) {
     if (s.visibility === 'PUBLIC' || s.creator_id === userId) return true;
-    if (await this.prisma.session_members.count({ where: { session_id: s.id, user_id: userId } })) return true;
-    return !!(await this.prisma.follows.count({ where: { user_id: userId, target_type: 'SESSION', target_id: s.id } }));
+    if (await this.sessionMemberModel.count({ where: { session_id: s.id, user_id: userId } })) return true;
+    return !!(await this.followModel.count({ where: { user_id: userId, target_type: 'SESSION', target_id: s.id } }));
   }
   private async load(id: string, user: AuthUser, creatorOnly = false) {
-    const s = await this.prisma.play_sessions.findUnique({ where: { id } });
+    const s = await this.playSessionModel.findOne({ where: { id } });
     if (!s || !(await this.canSee(s, user.id))) throw new AppError('NOT_FOUND', 'Session not found', 404);
     if (creatorOnly && s.creator_id !== user.id)
       throw new AppError('FORBIDDEN', 'Only the session creator can do this', 403);
@@ -62,23 +87,26 @@ export class SessionsService {
 
   async dto(s: any, user: AuthUser) {
     const [members, followers, creator, ms, mine] = await Promise.all([
-      this.prisma.session_members.findMany({
+      this.sessionMemberModel.findAll({
         where: { session_id: s.id },
-        include: { users: true },
-        orderBy: { created_at: 'asc' },
+        include: [{ model: User, as: 'users' }],
+        order: [['created_at', 'ASC']],
       }),
-      this.prisma.follows.findMany({
+      this.followModel.findAll({
         where: { target_type: 'SESSION', target_id: s.id },
-        include: { users: true },
-        orderBy: { created_at: 'asc' },
+        include: [{ model: User, as: 'users' }],
+        order: [['created_at', 'ASC']],
       }),
-      this.prisma.users.findUnique({ where: { id: s.creator_id } }),
-      this.prisma.matches.findMany({
+      this.userModel.findOne({ where: { id: s.creator_id } }),
+      this.matchModel.findAll({
         where: { session_id: s.id },
         include: MATCH_INCLUDE,
-        orderBy: [{ queue_pos: 'asc' }, { created_at: 'asc' }],
+        order: [
+          ['queue_pos', 'ASC'],
+          ['created_at', 'ASC'],
+        ],
       }),
-      this.prisma.session_members.findUnique({ where: { session_id_user_id: { session_id: s.id, user_id: user.id } } }),
+      this.sessionMemberModel.findOne({ where: { session_id: s.id, user_id: user.id } }),
     ]);
     const isCreator = s.creator_id === user.id;
     const matches = [];
@@ -109,32 +137,35 @@ export class SessionsService {
 
   async create(user: AuthUser, raw: unknown) {
     const b = parse(createSchema, raw);
-    const sport = await this.prisma.sports.findUnique({ where: { code: b.sportCode } });
+    const sport = await this.sportModel.findOne({ where: { code: b.sportCode } });
     if (!sport) throw new AppError('NOT_FOUND', 'Sport not found', 404);
     if (!sport.scoring_enabled || (b.sportCode !== 'VOLLEYBALL' && !RALLY_RULESETS[b.sportCode]))
       throw new AppError('VALIDATION_FAILED', 'Match scoring is not available for this sport yet', 422, [
         { field: 'sportCode', message: 'unsupported sport' },
       ]);
-    const s = await this.prisma.play_sessions.create({
-      data: {
-        id: newId(),
-        creator_id: user.id,
-        name: b.name,
-        sport_code: b.sportCode,
-        venue: b.venue ?? null,
-        starts_at: b.startsAt ? new Date(b.startsAt) : null,
-        visibility: b.visibility,
-      },
+    const s = await this.playSessionModel.create({
+      id: newId(),
+      creator_id: user.id,
+      name: b.name,
+      sport_code: b.sportCode,
+      venue: b.venue ?? null,
+      starts_at: b.startsAt ? new Date(b.startsAt) : null,
+      visibility: b.visibility,
     });
     return this.dto(s, user);
   }
   async mine(user: AuthUser) {
-    const ss = await this.prisma.play_sessions.findMany({
-      where: {
-        OR: [{ creator_id: user.id }, { session_members: { some: { user_id: user.id, status: { not: 'DECLINED' } } } }],
-      },
-      orderBy: [{ starts_at: 'desc' }, { created_at: 'desc' }],
-      take: 50,
+    const joined = await this.sessionMemberModel.findAll({
+      attributes: ['session_id'],
+      where: { user_id: user.id, status: { [Op.ne]: 'DECLINED' } },
+    });
+    const ss = await this.playSessionModel.findAll({
+      where: { [Op.or]: [{ creator_id: user.id }, { id: { [Op.in]: joined.map((m) => m.session_id) } }] },
+      order: [
+        ['starts_at', 'DESC'],
+        ['created_at', 'DESC'],
+      ],
+      limit: 50,
     });
     return Promise.all(ss.map((s) => this.dto(s, user)));
   }
@@ -143,28 +174,25 @@ export class SessionsService {
   }
   async patch(user: AuthUser, id: string, raw: unknown) {
     const b = parse(patchSchema, raw);
-    await this.load(id, user, true);
-    const s = await this.prisma.play_sessions.update({
-      where: { id },
-      data: {
-        ...(b.name ? { name: b.name } : {}),
-        ...(b.venue !== undefined ? { venue: b.venue } : {}),
-        ...(b.startsAt !== undefined ? { starts_at: b.startsAt ? new Date(b.startsAt) : null } : {}),
-        ...(b.visibility ? { visibility: b.visibility } : {}),
-      },
+    const s = await this.load(id, user, true);
+    await s.update({
+      ...(b.name ? { name: b.name } : {}),
+      ...(b.venue !== undefined ? { venue: b.venue } : {}),
+      ...(b.startsAt !== undefined ? { starts_at: b.startsAt ? new Date(b.startsAt) : null } : {}),
+      ...(b.visibility ? { visibility: b.visibility } : {}),
     });
     return this.dto(s, user);
   }
   async close(user: AuthUser, id: string) {
-    await this.load(id, user, true);
-    return this.dto(await this.prisma.play_sessions.update({ where: { id }, data: { status: 'CLOSED' } }), user);
+    const s = await this.load(id, user, true);
+    return this.dto(await s.update({ status: 'CLOSED' }), user);
   }
 
   /** creator only: CLOSED to OPEN, members and history kept */
   async reopen(user: AuthUser, id: string) {
     const s = await this.load(id, user, true);
     if (s.status !== 'CLOSED') throw new AppError('CONFLICT', 'The session is already open', 409);
-    return this.dto(await this.prisma.play_sessions.update({ where: { id }, data: { status: 'OPEN' } }), user);
+    return this.dto(await s.update({ status: 'OPEN' }), user);
   }
   /** "Start again with same group": a new OPEN session with the same people, re-invited (declined members are left out) */
   async clone(user: AuthUser, id: string, raw: unknown) {
@@ -176,13 +204,13 @@ export class SessionsService {
       raw ?? {},
     );
     const s = await this.load(id, user, true);
-    const ms = await this.prisma.session_members.findMany({
-      where: { session_id: id, status: { not: 'DECLINED' }, user_id: { not: user.id } },
+    const ms = await this.sessionMemberModel.findAll({
+      where: { session_id: id, status: { [Op.ne]: 'DECLINED' }, user_id: { [Op.ne]: user.id } },
     });
     const nid = newId();
-    await this.prisma.$transaction([
-      this.prisma.play_sessions.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.playSessionModel.create(
+        {
           id: nid,
           creator_id: user.id,
           name: b.name ?? s.name,
@@ -191,18 +219,18 @@ export class SessionsService {
           starts_at: b.startsAt ? new Date(b.startsAt) : null,
           visibility: s.visibility,
         },
-      }),
-      ...ms.map((m) =>
-        this.prisma.session_members.create({
-          data: {
-            session_id: nid,
-            user_id: m.user_id,
-            role: m.role === 'SCORER' ? 'MEMBER' : m.role,
-            status: 'INVITED',
-          },
-        }),
-      ),
-    ]);
+        { transaction: tx },
+      );
+      await this.sessionMemberModel.bulkCreate(
+        ms.map((m) => ({
+          session_id: nid,
+          user_id: m.user_id,
+          role: m.role === 'SCORER' ? 'MEMBER' : m.role,
+          status: 'INVITED',
+        })),
+        { transaction: tx },
+      );
+    });
     for (const m of ms)
       await this.notify(
         m.user_id,
@@ -212,7 +240,7 @@ export class SessionsService {
         `whistleup://sessions/${nid}`,
         `${nid}:${m.user_id}`,
       );
-    return this.dto(await this.prisma.play_sessions.findUniqueOrThrow({ where: { id: nid } }), user);
+    return this.dto(await this.playSessionModel.findOne({ where: { id: nid }, rejectOnEmpty: true }), user);
   }
 
   // ---------- members ----------
@@ -222,25 +250,17 @@ export class SessionsService {
     if (s.status !== 'OPEN') throw new AppError('CONFLICT', 'The session is closed', 409);
     if (b.userId === user.id)
       throw new AppError('VALIDATION_FAILED', 'You are the creator', 400, [{ field: 'userId', message: 'creator' }]);
-    const target = await this.prisma.users.findFirst({
-      where: { id: b.userId, deleted_at: null, is_suspended: false },
-    });
+    const target = await this.userModel.findOne({ where: { id: b.userId, deleted_at: null, is_suspended: false } });
     if (!target) throw new AppError('NOT_FOUND', 'User not found', 404);
     if (
       b.role === 'SCORER' &&
-      !(await this.prisma.follows.count({ where: { user_id: b.userId, target_type: 'SESSION', target_id: id } }))
+      !(await this.followModel.count({ where: { user_id: b.userId, target_type: 'SESSION', target_id: id } }))
     )
       throw new AppError('CONFLICT', 'Only a follower of this session can be promoted to scorer', 409);
-    const ex = await this.prisma.session_members.findUnique({
-      where: { session_id_user_id: { session_id: id, user_id: b.userId } },
-    });
+    const ex = await this.sessionMemberModel.findOne({ where: { session_id: id, user_id: b.userId } });
     if (ex && ex.status !== 'DECLINED')
       throw new AppError('CONFLICT', `Already ${ex.status === 'ACCEPTED' ? 'a member' : 'invited'}`, 409);
-    await this.prisma.session_members.upsert({
-      where: { session_id_user_id: { session_id: id, user_id: b.userId } },
-      update: { role: b.role, status: 'INVITED' },
-      create: { session_id: id, user_id: b.userId, role: b.role },
-    });
+    await this.sessionMemberModel.upsert({ session_id: id, user_id: b.userId, role: b.role, status: 'INVITED' });
     await this.notify(
       b.userId,
       'SESSION_INVITE',
@@ -253,29 +273,27 @@ export class SessionsService {
   }
   async respond(user: AuthUser, id: string, userId: string, raw: unknown) {
     const b = parse(z.object({ accept: z.boolean() }), raw);
-    const m = await this.prisma.session_members.findUnique({
-      where: { session_id_user_id: { session_id: id, user_id: userId } },
-    });
+    const m = await this.sessionMemberModel.findOne({ where: { session_id: id, user_id: userId } });
     if (!m || userId !== user.id) throw new AppError('NOT_FOUND', 'No invite for you', 404);
     if (m.status !== 'INVITED') throw new AppError('CONFLICT', `The invite was already ${m.status}`, 409);
-    await this.prisma.session_members.update({
-      where: { session_id_user_id: { session_id: id, user_id: userId } },
-      data: { status: b.accept ? 'ACCEPTED' : 'DECLINED' },
-    });
-    return this.dto(await this.prisma.play_sessions.findUniqueOrThrow({ where: { id } }), user);
+    await this.sessionMemberModel.update(
+      { status: b.accept ? 'ACCEPTED' : 'DECLINED' },
+      { where: { session_id: id, user_id: userId } },
+    );
+    return this.dto(await this.playSessionModel.findOne({ where: { id }, rejectOnEmpty: true }), user);
   }
   async remove(user: AuthUser, id: string, userId: string) {
     const s = await this.load(id, user);
     if (s.creator_id !== user.id && userId !== user.id)
       throw new AppError('FORBIDDEN', 'Only the creator can remove other members', 403);
-    await this.prisma.session_members.deleteMany({ where: { session_id: id, user_id: userId } });
+    await this.sessionMemberModel.destroy({ where: { session_id: id, user_id: userId } });
     return this.dto(s, user);
   }
 
   // ---------- match queue ----------
   /** accepted members (MEMBER or SCORER) who are not playing in the match */
   async eligibleScorers(sessionId: string) {
-    const ms = await this.prisma.session_members.findMany({ where: { session_id: sessionId, status: 'ACCEPTED' } });
+    const ms = await this.sessionMemberModel.findAll({ where: { session_id: sessionId, status: 'ACCEPTED' } });
     return ms.map((m) => m.user_id);
   }
   async queue(user: AuthUser, id: string, raw: any) {
@@ -292,16 +310,17 @@ export class SessionsService {
     for (const sd of Array.isArray(raw?.sides) ? raw.sides : []) {
       // saved-team sides: every account holder in the team must belong to the session
       if (!sd?.teamId) continue;
-      const ms = await this.prisma.team_members.findMany({
-        where: { team_id: sd.teamId, teams: { deleted_at: null } },
-        include: { players: true },
+      const ms = await this.teamMemberModel.findAll({
+        where: { team_id: sd.teamId, '$teams.deleted_at$': null },
+        include: [
+          { model: Player, as: 'players' },
+          { model: Team, as: 'teams', attributes: [] },
+        ],
       });
       for (const m of ms) {
         const owner = m.players?.owner_user_id;
         if (!owner || owner === user.id) continue;
-        const mem = await this.prisma.session_members.findUnique({
-          where: { session_id_user_id: { session_id: id, user_id: owner } },
-        });
+        const mem = await this.sessionMemberModel.findOne({ where: { session_id: id, user_id: owner } });
         if (!mem || mem.status === 'DECLINED')
           throw new AppError(
             'VALIDATION_FAILED',
@@ -313,10 +332,8 @@ export class SessionsService {
     }
     raw = { ...raw, players: await this.sessionPlayers(user, s, raw?.players) };
     const m = await this.matches.create(user, { ...raw, sportCode: s.sport_code });
-    const pos =
-      ((await this.prisma.matches.aggregate({ where: { session_id: id }, _max: { queue_pos: true } }))._max.queue_pos ??
-        0) + 1;
-    await this.prisma.matches.update({ where: { id: m.id }, data: { session_id: id, queue_pos: pos } });
+    const pos = ((await this.matchModel.max<number | null, any>('queue_pos', { where: { session_id: id } })) ?? 0) + 1;
+    await this.matchModel.update({ session_id: id, queue_pos: pos }, { where: { id: m.id } });
     return this.view.dto(await this.view.load(m.id), user.id, user.roles);
   }
   /**
@@ -328,16 +345,14 @@ export class SessionsService {
     const out: any[] = [];
     for (const p of players) {
       if (p?.userId) {
-        const self = await this.prisma.players.findFirst({
+        const self = await this.playerModel.findOne({
           where: { owner_user_id: p.userId, is_self: true, deleted_at: null },
-          include: { users: true },
+          include: [{ model: User, as: 'users' }],
         });
         if (!self || self.users.deleted_at || self.users.is_suspended)
           throw new AppError('NOT_FOUND', 'Player not found', 404);
         if (self.owner_user_id !== user.id) {
-          const ex = await this.prisma.session_members.findUnique({
-            where: { session_id_user_id: { session_id: s.id, user_id: p.userId } },
-          });
+          const ex = await this.sessionMemberModel.findOne({ where: { session_id: s.id, user_id: p.userId } });
           if (!ex || ex.status === 'DECLINED') await this.invite(user, s.id, { userId: p.userId });
         }
         out.push({ sideNo: p.sideNo, ...(p.role ? { role: p.role } : {}), playerId: self.id });
@@ -354,11 +369,9 @@ export class SessionsService {
           422,
           [{ field: 'players', message: 'use playerId of a member or userId' }],
         );
-      const pl = await this.prisma.players.findFirst({ where: { id: p.playerId, deleted_at: null } });
+      const pl = await this.playerModel.findOne({ where: { id: p.playerId, deleted_at: null } });
       if (pl && pl.owner_user_id !== user.id) {
-        const mem = await this.prisma.session_members.findUnique({
-          where: { session_id_user_id: { session_id: s.id, user_id: pl.owner_user_id } },
-        });
+        const mem = await this.sessionMemberModel.findOne({ where: { session_id: s.id, user_id: pl.owner_user_id } });
         if (!mem || mem.status === 'DECLINED')
           throw new AppError(
             'VALIDATION_FAILED',
@@ -374,9 +387,9 @@ export class SessionsService {
   async reorder(user: AuthUser, id: string, raw: unknown) {
     const b = parse(z.object({ matchIds: z.array(z.string().uuid()).min(1).max(100) }), raw);
     const s = await this.load(id, user, true);
-    const open = await this.prisma.matches.findMany({
-      where: { session_id: id, status: { in: ['SCHEDULED', 'LIVE'] } },
-      select: { id: true },
+    const open = await this.matchModel.findAll({
+      attributes: ['id'],
+      where: { session_id: id, status: { [Op.in]: ['SCHEDULED', 'LIVE'] } },
     });
     const ids = new Set(open.map((m) => m.id));
     if (
@@ -390,12 +403,13 @@ export class SessionsService {
         400,
         [{ field: 'matchIds', message: 'must be the full unfinished queue' }],
       );
-    const done = await this.prisma.matches.count({
-      where: { session_id: id, status: { notIn: ['SCHEDULED', 'LIVE'] } },
+    const done = await this.matchModel.count({
+      where: { session_id: id, status: { [Op.notIn]: ['SCHEDULED', 'LIVE'] } },
     });
-    await this.prisma.$transaction(
-      b.matchIds.map((mid, i) => this.prisma.matches.update({ where: { id: mid }, data: { queue_pos: done + i + 1 } })),
-    );
+    await this.sequelize.transaction(async (tx) => {
+      for (const [i, mid] of b.matchIds.entries())
+        await this.matchModel.update({ queue_pos: done + i + 1 }, { where: { id: mid }, transaction: tx });
+    });
     return this.dto(s, user);
   }
 
@@ -403,7 +417,7 @@ export class SessionsService {
   private async follow(user: AuthUser, type: 'SESSION' | 'TOURNAMENT', id: string) {
     let name: string;
     if (type === 'SESSION') {
-      const s = await this.prisma.play_sessions.findUnique({ where: { id } });
+      const s = await this.playSessionModel.findOne({ where: { id } });
       if (!s || s.creator_id === user.id || !(await this.canSee(s, user.id)))
         throw new AppError(
           s?.creator_id === user.id ? 'CONFLICT' : 'NOT_FOUND',
@@ -412,23 +426,19 @@ export class SessionsService {
         );
       name = s.name;
     } else {
-      const c = await this.prisma.competitions.findUnique({ where: { id } });
+      const c = await this.competitionModel.findOne({ where: { id } });
       if (!c || (c.status === 'DRAFT' && c.organiser_user_id !== user.id))
         throw new AppError('NOT_FOUND', 'Tournament not found', 404);
       name = c.name;
     }
-    const f = await this.prisma.follows.upsert({
-      where: { user_id_target_type_target_id: { user_id: user.id, target_type: type, target_id: id } },
-      update: {},
-      create: { id: newId(), user_id: user.id, target_type: type, target_id: id },
-    });
+    const f = await this.addFollow(user.id, type, id);
     return { id: f.id, targetType: type, targetId: id, name, createdAt: f.created_at.toISOString() };
   }
   /** follow a player (their account): adults with a self player; a teen only by accepted teammates / session members (D-204). Managed children stay private. */
   async followUser(user: AuthUser, id: string) {
-    const t = await this.prisma.users.findFirst({
+    const t = await this.userModel.findOne({
       where: { id, deleted_at: null, is_suspended: false },
-      include: { players: { where: { is_self: true, deleted_at: null } } },
+      include: [{ model: Player, as: 'players', separate: true, where: { is_self: true, deleted_at: null } }],
     });
     const self = t?.players[0];
     const teen = t?.age_status === 'TEEN_ACTIVE';
@@ -440,11 +450,7 @@ export class SessionsService {
     )
       throw new AppError('NOT_FOUND', 'Player not found', 404);
     if (t.id === user.id) throw new AppError('CONFLICT', 'You cannot follow yourself', 409);
-    const f = await this.prisma.follows.upsert({
-      where: { user_id_target_type_target_id: { user_id: user.id, target_type: 'USER', target_id: id } },
-      update: {},
-      create: { id: newId(), user_id: user.id, target_type: 'USER', target_id: id },
-    });
+    const f = await this.addFollow(user.id, 'USER', id);
     return {
       id: f.id,
       targetType: 'USER',
@@ -453,41 +459,47 @@ export class SessionsService {
       createdAt: f.created_at.toISOString(),
     };
   }
+  /** following twice returns the first follow */
+  private async addFollow(userId: string, type: string, targetId: string) {
+    const key = { user_id: userId, target_type: type, target_id: targetId };
+    await this.followModel.bulkCreate([{ id: newId(), ...key }], { ignoreDuplicates: true });
+    return this.followModel.findOne({ where: key, rejectOnEmpty: true });
+  }
   /** the viewer shares an accepted match slot or an accepted session membership with the teen */
   private async isTeammateOf(viewerId: string, teenUserId: string) {
     const mine = (
-      await this.prisma.players.findMany({ where: { owner_user_id: viewerId, deleted_at: null }, select: { id: true } })
+      await this.playerModel.findAll({ attributes: ['id'], where: { owner_user_id: viewerId, deleted_at: null } })
     ).map((p) => p.id);
     const theirs = (
-      await this.prisma.players.findMany({
+      await this.playerModel.findAll({
+        attributes: ['id'],
         where: { owner_user_id: teenUserId, is_self: true, deleted_at: null },
-        select: { id: true },
       })
     ).map((p) => p.id);
     if (mine.length && theirs.length) {
-      const t = await this.prisma.match_side_players.findMany({
-        where: { player_id: { in: theirs }, status: 'ACCEPTED' },
-        select: { match_id: true },
+      const t = await this.matchSidePlayerModel.findAll({
+        attributes: ['match_id'],
+        where: { player_id: { [Op.in]: theirs }, status: 'ACCEPTED' },
       });
       if (
         t.length &&
-        (await this.prisma.match_side_players.count({
-          where: { match_id: { in: t.map((x) => x.match_id) }, player_id: { in: mine }, status: 'ACCEPTED' },
+        (await this.matchSidePlayerModel.count({
+          where: { match_id: { [Op.in]: t.map((x) => x.match_id) }, player_id: { [Op.in]: mine }, status: 'ACCEPTED' },
         })) > 0
       )
         return true;
     }
-    const ts = await this.prisma.session_members.findMany({
+    const ts = await this.sessionMemberModel.findAll({
+      attributes: ['session_id'],
       where: { user_id: teenUserId, status: 'ACCEPTED' },
-      select: { session_id: true },
     });
     if (!ts.length) return false;
     const ids = ts.map((x) => x.session_id);
     return (
-      (await this.prisma.session_members.count({
-        where: { user_id: viewerId, status: 'ACCEPTED', session_id: { in: ids } },
+      (await this.sessionMemberModel.count({
+        where: { user_id: viewerId, status: 'ACCEPTED', session_id: { [Op.in]: ids } },
       })) +
-        (await this.prisma.play_sessions.count({ where: { id: { in: ids }, creator_id: viewerId } })) >
+        (await this.playSessionModel.count({ where: { id: { [Op.in]: ids }, creator_id: viewerId } })) >
       0
     );
   }
@@ -498,19 +510,19 @@ export class SessionsService {
     return this.follow(u, 'TOURNAMENT', id);
   }
   async unfollow(user: AuthUser, type: 'SESSION' | 'TOURNAMENT' | 'USER', id: string) {
-    await this.prisma.follows.deleteMany({ where: { user_id: user.id, target_type: type, target_id: id } });
+    await this.followModel.destroy({ where: { user_id: user.id, target_type: type, target_id: id } });
   }
   async follows(user: AuthUser) {
-    const fs = await this.prisma.follows.findMany({ where: { user_id: user.id }, orderBy: { created_at: 'desc' } });
-    const ss = await this.prisma.play_sessions.findMany({
-      where: { id: { in: fs.filter((f) => f.target_type === 'SESSION').map((f) => f.target_id) } },
+    const fs = await this.followModel.findAll({ where: { user_id: user.id }, order: [['created_at', 'DESC']] });
+    const ss = await this.playSessionModel.findAll({
+      where: { id: { [Op.in]: fs.filter((f) => f.target_type === 'SESSION').map((f) => f.target_id) } },
     });
-    const cs = await this.prisma.competitions.findMany({
-      where: { id: { in: fs.filter((f) => f.target_type === 'TOURNAMENT').map((f) => f.target_id) } },
+    const cs = await this.competitionModel.findAll({
+      where: { id: { [Op.in]: fs.filter((f) => f.target_type === 'TOURNAMENT').map((f) => f.target_id) } },
     });
-    const us = await this.prisma.players.findMany({
+    const us = await this.playerModel.findAll({
       where: {
-        owner_user_id: { in: fs.filter((f) => f.target_type === 'USER').map((f) => f.target_id) },
+        owner_user_id: { [Op.in]: fs.filter((f) => f.target_type === 'USER').map((f) => f.target_id) },
         is_self: true,
       },
     });

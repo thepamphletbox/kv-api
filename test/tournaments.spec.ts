@@ -1,5 +1,6 @@
 import { createTestApp, login, makeAdmin, makeChild, makeParent, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { User } from '../src/models';
 
 describe('Phase 2 tournaments (P2-B) and selector (P2-C)', () => {
   let ctx: TestCtx;
@@ -404,7 +405,7 @@ describe('Phase 2 tournaments (P2-B) and selector (P2-C)', () => {
     await ctx
       .http()
       .post(
-        `${S}/admin/selectors/${(await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${other.phone}` } })).id}/verify`,
+        `${S}/admin/selectors/${(await User.findOne({ where: { phone_e164: `+91${other.phone}` }, rejectOnEmpty: true })).id}/verify`,
       )
       .set(admin.auth)
       .send({ approve: true })

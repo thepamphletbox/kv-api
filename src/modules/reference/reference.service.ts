@@ -1,14 +1,17 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { QueryTypes } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AppConfig } from '../../common/app-config.service';
 import { STORAGE, Storage } from '../../provider/storage/storage';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { AppError } from '../../common/problem';
-import { PrismaService } from '../../common/prisma.service';
 import { parse } from '../../common/validation';
 import { resolveCity } from './geo';
 import { cityDto } from '../me/presenters';
+import { City, Sport, SportCityOverride, SportRequest, SportSkill, Upload } from '../../models';
 
 const sportRequestSchema = z
   .object({
@@ -30,7 +33,12 @@ const UPLOAD_TTL_SEC = 600;
 @Injectable()
 export class ReferenceService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(City) private readonly cityModel: typeof City,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(SportCityOverride) private readonly sportCityOverrideModel: typeof SportCityOverride,
+    @InjectModel(SportRequest) private readonly sportRequestModel: typeof SportRequest,
+    @InjectModel(Upload) private readonly uploadModel: typeof Upload,
+    private readonly sequelize: Sequelize,
     private readonly cfg: AppConfig,
     private readonly clock: Clock,
     @Inject(STORAGE) private readonly storage: Storage,
@@ -42,11 +50,11 @@ export class ReferenceService {
       lat,
       lng,
     });
-    return resolveCity(this.prisma, q.lat, q.lng);
+    return resolveCity(q.lat, q.lng);
   }
 
   async cities() {
-    const rows = await this.prisma.cities.findMany({ where: { is_active: true }, orderBy: { name: 'asc' } });
+    const rows = await this.cityModel.findAll({ where: { is_active: true }, order: [['name', 'ASC']] });
     return rows.map((c) => cityDto(c));
   }
 
@@ -57,23 +65,34 @@ export class ReferenceService {
         { field: 'cityId', message: 'invalid uuid' },
       ]);
     }
-    const rows = await this.prisma.sports.findMany({
+    const rows = await this.sportModel.findAll({
       where: { enabled: true },
-      orderBy: { sort_order: 'asc' },
-      include: { sport_skills: { where: { active: true }, orderBy: { sort_order: 'asc' } } },
+      include: [
+        {
+          model: SportSkill,
+          as: 'sport_skills',
+          separate: true,
+          where: { active: true },
+          order: [['sort_order', 'ASC']],
+        },
+      ],
+      order: [['sort_order', 'ASC']],
     });
     let counts = new Map<string, number>();
     let forced = new Set<string>();
     let min = 15;
     if (cityId) {
       min = await this.cfg.get('SPORT_CITY_MIN_COACHES', 15);
-      const grouped = await this.prisma.$queryRaw<{ sport_code: string; n: bigint }[]>`
+      const grouped = await this.sequelize.query<{ sport_code: string; n: bigint }>(
+        `
         SELECT cs.sport_code, COUNT(*)::bigint AS n
         FROM coach_sports cs JOIN coaches c ON c.id = cs.coach_id JOIN users u ON u.id = c.user_id
-        WHERE cs.status = 'VERIFIED' AND u.city_id = ${cityId}::uuid AND u.deleted_at IS NULL AND NOT u.is_suspended
-        GROUP BY cs.sport_code`;
+        WHERE cs.status = 'VERIFIED' AND u.city_id = $1::uuid AND u.deleted_at IS NULL AND NOT u.is_suspended
+        GROUP BY cs.sport_code`,
+        { bind: [cityId], type: QueryTypes.SELECT },
+      );
       counts = new Map(grouped.map((g) => [g.sport_code, Number(g.n)]));
-      const ov = await this.prisma.sport_city_overrides.findMany({ where: { city_id: cityId, force_enabled: true } });
+      const ov = await this.sportCityOverrideModel.findAll({ where: { city_id: cityId, force_enabled: true } });
       forced = new Set(ov.map((o) => o.sport_code));
     }
     return rows.map((s) => ({
@@ -110,13 +129,13 @@ export class ReferenceService {
 
   async createSportRequest(userId: string, body: unknown) {
     const b = parse(sportRequestSchema, body);
-    if (b.sportCode && !(await this.prisma.sports.findUnique({ where: { code: b.sportCode } }))) {
+    if (b.sportCode && !(await this.sportModel.findOne({ where: { code: b.sportCode } }))) {
       throw new AppError('VALIDATION_FAILED', 'Unknown sport', 422, [{ field: 'sportCode', message: 'unknown sport' }]);
     }
-    if (b.cityId && !(await this.prisma.cities.findUnique({ where: { id: b.cityId } }))) {
+    if (b.cityId && !(await this.cityModel.findOne({ where: { id: b.cityId } }))) {
       throw new AppError('VALIDATION_FAILED', 'Unknown city', 422, [{ field: 'cityId', message: 'unknown city' }]);
     }
-    const dup = await this.prisma.sport_requests.findFirst({
+    const dup = await this.sportRequestModel.findOne({
       where: {
         user_id: userId,
         sport_code: b.sportCode ?? null,
@@ -126,8 +145,12 @@ export class ReferenceService {
     });
     if (dup) return { id: dup.id };
     const id = newId();
-    await this.prisma.sport_requests.create({
-      data: { id, user_id: userId, sport_code: b.sportCode, sport_name: b.sportName, city_id: b.cityId },
+    await this.sportRequestModel.create({
+      id,
+      user_id: userId,
+      sport_code: b.sportCode,
+      sport_name: b.sportName,
+      city_id: b.cityId,
     });
     return { id };
   }
@@ -141,8 +164,12 @@ export class ReferenceService {
     }
     const key = `${b.purpose.toLowerCase()}/${userId}/${newId()}.${EXT[b.contentType]}`;
     const signed = await this.storage.presignPut(key, b.contentType, b.sizeBytes, UPLOAD_TTL_SEC);
-    await this.prisma.uploads.create({
-      data: { key, owner_user_id: userId, purpose: b.purpose, content_type: b.contentType, size_bytes: b.sizeBytes },
+    await this.uploadModel.create({
+      key,
+      owner_user_id: userId,
+      purpose: b.purpose,
+      content_type: b.contentType,
+      size_bytes: b.sizeBytes,
     });
     return { key, uploadUrl: signed.uploadUrl, headers: signed.headers, expiresAt: signed.expiresAt.toISOString() };
   }

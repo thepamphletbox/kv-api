@@ -6,7 +6,7 @@ import { contextLogger } from '../common/logger';
  * Job telemetry for the worker. All of it is a no-op until the SDK is started
  * (src/telemetry/instrumentation.ts), apart from the log lines.
  *
- * - A CONSUMER span per job (`job <queue>/<name>`), so the Prisma and Redis
+ * - A CONSUMER span per job (`job <queue>/<name>`), so the Postgres and Redis
  *   spans a job makes sit under one trace.
  * - whistleup.job.duration (s): histogram by queue, job name and outcome (ok/error).
  * - whistleup.queue.jobs: jobs per queue and state (waiting, active, delayed, failed).

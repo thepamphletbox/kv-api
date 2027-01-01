@@ -2,6 +2,7 @@ import { batchBody, createTestApp, istInstant, login, makeVenueCoach, TestCtx, v
 import { expectContract, expectProblem } from './support/contract';
 import { newId } from '../src/common/ids';
 import { EnrolmentsService } from '../src/modules/enrolments/enrolments.service';
+import { City, Enrolment, Favourite, Notification, User } from '../src/models';
 
 describe('student side: my sessions, home, favourites and seat alerts (US-SESS-01, US-DISC-02, S27)', () => {
   let ctx: TestCtx;
@@ -162,15 +163,13 @@ describe('student side: my sessions, home, favourites and seat alerts (US-SESS-0
   it('/me/home: next session, sports, recommended coaches, renewals; empty state', async () => {
     // a private inactive city keeps this test away from the shared launch cities (no BR-01 hiding for inactive cities)
     const geo = { lat: 40 + Math.random() * 3, lng: 90 + Math.random() * 3 };
-    const city = await ctx.prisma.cities.create({
-      data: {
-        id: newId(),
-        name: `Testville ${Date.now()}`,
-        state: 'Test',
-        lat: geo.lat,
-        lng: geo.lng,
-        is_active: false,
-      },
+    const city = await City.create({
+      id: newId(),
+      name: `Testville ${Date.now()}`,
+      state: 'Test',
+      lat: geo.lat,
+      lng: geo.lng,
+      is_active: false,
     });
     const { coach, batch } = await setup({ feePaise: 0 }, geo);
     const fresh = await adult();
@@ -184,7 +183,7 @@ describe('student side: my sessions, home, favourites and seat alerts (US-SESS-0
       renewalsDue: [],
     });
     const a = await adult();
-    await ctx.prisma.users.update({ where: { id: a.userId }, data: { city_id: city.id } });
+    await User.update({ city_id: city.id }, { where: { id: a.userId } });
     const eid = await enrolActive(a, batch.id);
     await ctx
       .http()
@@ -199,7 +198,7 @@ describe('student side: my sessions, home, favourites and seat alerts (US-SESS-0
     expect(home.body.recommended.map((c: any) => c.coachId)).toEqual([coach.coachId]); // top 5 near the user's city
     expect(home.body.recommended.every((c: any) => c.sportCode === 'VOLLEYBALL')).toBe(true);
     expect(home.body.renewalsDue).toEqual([]);
-    await ctx.prisma.enrolments.update({ where: { id: eid }, data: { status: 'RENEWAL_DUE' } });
+    await Enrolment.update({ status: 'RENEWAL_DUE' }, { where: { id: eid } });
     const due = await ctx.http().get('/v1/me/home').set(a.auth).expect(200);
     expect(due.body.renewalsDue.map((e: any) => e.id)).toEqual([eid]);
     expectContract(due, '/me/home', 'get');
@@ -249,17 +248,17 @@ describe('student side: my sessions, home, favourites and seat alerts (US-SESS-0
       .send({ seatAlertBatchId: batch.id })
       .expect(204);
     expect(
-      (await ctx.prisma.favourites.findFirstOrThrow({ where: { user_id: a.userId, coach_id: coach.coachId } }))
+      (await Favourite.findOne({ where: { user_id: a.userId, coach_id: coach.coachId }, rejectOnEmpty: true }))
         .seat_alert_batch_id,
     ).toBe(batch.id);
     await ctx.http().put(`/v1/me/favourites/${coach.coachId}`).set(a.auth).send({}).expect(204); // omitted keeps the alert
     expect(
-      (await ctx.prisma.favourites.findFirstOrThrow({ where: { user_id: a.userId, coach_id: coach.coachId } }))
+      (await Favourite.findOne({ where: { user_id: a.userId, coach_id: coach.coachId }, rejectOnEmpty: true }))
         .seat_alert_batch_id,
     ).toBe(batch.id);
     // B leaves at cycle end -> seat opens -> A is told once, alert cleared
     await ctx.http().post(`/v1/enrolments/${eb}/cancel`).set(b.auth).expect(200);
-    const cycleEnd = (await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: eb } })).cycle_end!;
+    const cycleEnd = (await Enrolment.findOne({ where: { id: eb }, rejectOnEmpty: true })).cycle_end!;
     ctx.clock.freeze(new Date(cycleEnd.getTime() + 2 * 86_400_000));
     try {
       await enr.expireDue();
@@ -267,9 +266,9 @@ describe('student side: my sessions, home, favourites and seat alerts (US-SESS-0
     } finally {
       ctx.clock.unfreeze();
     }
-    expect(await ctx.prisma.notifications.count({ where: { user_id: a.userId, event: 'SEAT_OPENED' } })).toBe(1);
+    expect(await Notification.count({ where: { user_id: a.userId, event: 'SEAT_OPENED' } })).toBe(1);
     expect(
-      (await ctx.prisma.favourites.findFirstOrThrow({ where: { user_id: a.userId, coach_id: coach.coachId } }))
+      (await Favourite.findOne({ where: { user_id: a.userId, coach_id: coach.coachId }, rejectOnEmpty: true }))
         .seat_alert_batch_id,
     ).toBeNull();
 

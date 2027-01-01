@@ -1,4 +1,6 @@
 import { batchBody, createTestApp, login, makeVenueCoach, TestCtx, verifyCoach } from './support/app';
+import { Coach, Enrolment } from '../src/models';
+import { fn, col } from 'sequelize';
 
 /**
  * Local load test (PRD s11: reads p95 < 300 ms, search p95 < 800 ms). Runs the real Nest app in-process against the
@@ -42,7 +44,7 @@ run('performance (p95 targets) and concurrent enrolment', () => {
   it('search < 800 ms p95, reads < 300 ms p95, 100 concurrent enrolments never oversell', async () => {
     const coach = await makeVenueCoach(ctx, 'Load Coach', { lat: 23.2599, lng: 77.4126 });
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const batch = (
       await ctx
         .http()
@@ -129,7 +131,7 @@ run('performance (p95 targets) and concurrent enrolment', () => {
         [201],
       ),
     );
-    // eslint-disable-next-line no-console
+
     console.log(
       JSON.stringify(
         Object.fromEntries(
@@ -144,11 +146,16 @@ run('performance (p95 targets) and concurrent enrolment', () => {
     );
     expect(report.search.p95).toBeLessThan(800);
     for (const k of ['coachProfile', 'batchSessions', 'me', 'home']) expect(report[k].p95).toBeLessThan(300);
-    const rows = await ctx.prisma.enrolments.groupBy({ by: ['status'], where: { batch_id: batch.id }, _count: true });
+    const rows = (await Enrolment.findAll({
+      attributes: ['status', [fn('COUNT', col('*')), 'n']],
+      where: { batch_id: batch.id },
+      group: ['status'],
+      raw: true,
+    })) as unknown as { status: string; n: number }[];
     const active = rows
       .filter((r) => ['ACTIVE', 'PENDING_PAYMENT', 'OFFERED'].includes(r.status))
-      .reduce((a, r) => a + r._count, 0);
+      .reduce((a, r) => a + r.n, 0);
     expect(active).toBeLessThanOrEqual(30); // capacity holds under 100 concurrent requests
-    expect(rows.find((r) => r.status === 'WAITLISTED')?._count ?? 0).toBeGreaterThanOrEqual(70);
+    expect(rows.find((r) => r.status === 'WAITLISTED')?.n ?? 0).toBeGreaterThanOrEqual(70);
   }, 240000);
 });

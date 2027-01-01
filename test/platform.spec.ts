@@ -39,12 +39,9 @@ describe('seed:admin (D-23)', () => {
   it('is idempotent and the admin can log in with the mock OTP', async () => {
     const ctx = await createTestApp();
     try {
-      const { PrismaClient } = await import('@prisma/client');
       const { seedAdmin, ADMIN_PHONE } = await import('../seed/lib/admin');
-      const p = new PrismaClient();
-      const a = await seedAdmin(p);
-      const b = await seedAdmin(p);
-      await p.$disconnect();
+      const a = await seedAdmin();
+      const b = await seedAdmin();
       expect(a).toBe(b);
       await ctx.redis.client.del(`rl:otp-send:${ADMIN_PHONE}`, `rl:otp-send:+91${ADMIN_PHONE}`); // the fixed demo phone is shared across runs
       await ctx.http().post('/v1/auth/otp').send({ phone: ADMIN_PHONE }).expect(202);

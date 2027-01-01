@@ -1,12 +1,14 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { PUSH_SENDER, PushSender } from '../../provider/push/push.sender';
 import { SMS_SENDER, SmsSender } from '../../provider/sms/sms.sender';
 import { WHATSAPP_SENDER, WhatsAppSender } from '../../provider/whatsapp/whatsapp.sender';
 import { AppConfig } from '../../common/app-config.service';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { RedisService } from '../../common/redis.service';
 import { buildPage, parsePage } from '../../common/pagination';
 
@@ -14,6 +16,17 @@ import { parse } from '../../common/validation';
 import { istDateOf, istToUtc, addDays } from '../../domain/time';
 import { QueueService } from '../../jobs/queues';
 import { CATEGORIES, Channel, TEMPLATES } from './templates';
+import {
+  Batch,
+  Device,
+  Notification,
+  NotificationPref,
+  Player,
+  Session,
+  SessionParticipant,
+  User,
+  Venue,
+} from '../../models';
 
 export const NOTIFICATIONS_QUEUE = 'notifications';
 const QUIET_DEFAULT = { start: '21:30', end: '07:30' };
@@ -85,7 +98,12 @@ export function quietHoursEnd(at: Date, q: { start: string; end: string }): Date
 @Injectable()
 export class NotificationsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Device) private readonly deviceModel: typeof Device,
+    @InjectModel(Notification) private readonly notificationModel: typeof Notification,
+    @InjectModel(NotificationPref) private readonly notificationPrefModel: typeof NotificationPref,
+    @InjectModel(Session) private readonly sessionModel: typeof Session,
+    @InjectModel(User) private readonly userModel: typeof User,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly cfg: AppConfig,
     private readonly redis: RedisService,
@@ -105,9 +123,9 @@ export class NotificationsService {
     const title = n.title ?? rendered?.title ?? n.event;
     const body = n.body ?? rendered?.body ?? '';
     const wanted: Channel[] = tpl?.channels ?? ['INBOX'];
-    const user = await this.prisma.users.findUnique({
+    const user = await this.userModel.findOne({
+      attributes: ['whatsapp_opt_in', 'deleted_at'],
       where: { id: n.userId },
-      select: { whatsapp_opt_in: true, deleted_at: true },
     });
     if (!user || user.deleted_at) return { sent: [], deferred: [], skipped: true };
 
@@ -129,17 +147,15 @@ export class NotificationsService {
     }
 
     if (immediate.includes('INBOX')) {
-      await this.prisma.notifications.create({
-        data: {
-          id: newId(),
-          user_id: n.userId,
-          event: n.event,
-          title,
-          body,
-          deep_link: n.deepLink ?? null,
-          channels: channels,
-          created_at: now,
-        },
+      await this.notificationModel.create({
+        id: newId(),
+        user_id: n.userId,
+        event: n.event,
+        title,
+        body,
+        deep_link: n.deepLink ?? null,
+        channels: channels,
+        created_at: now,
       });
     }
     const payload: DeferredDelivery = {
@@ -173,13 +189,13 @@ export class NotificationsService {
   async deliver(d: DeferredDelivery) {
     if (!d.channels.length) return;
     if (d.channels.includes('PUSH')) {
-      const tokens = (
-        await this.prisma.devices.findMany({ where: { user_id: d.userId }, select: { push_token: true } })
-      ).map((x) => x.push_token);
+      const tokens = (await this.deviceModel.findAll({ attributes: ['push_token'], where: { user_id: d.userId } })).map(
+        (x) => x.push_token,
+      );
       if (tokens.length) await this.push.send(tokens, { title: d.title, body: d.body, deepLink: d.deepLink });
     }
     if (d.channels.includes('SMS') || d.channels.includes('WHATSAPP')) {
-      const u = await this.prisma.users.findUnique({ where: { id: d.userId }, select: { phone_e164: true } });
+      const u = await this.userModel.findOne({ attributes: ['phone_e164'], where: { id: d.userId } });
       if (u && d.channels.includes('SMS'))
         await this.sms.send({
           phoneE164: u.phone_e164,
@@ -197,7 +213,7 @@ export class NotificationsService {
 
   // ---------- preferences ----------
   private async prefsMap(userId: string): Promise<Record<string, boolean>> {
-    const rows = await this.prisma.notification_prefs.findMany({ where: { user_id: userId } });
+    const rows = await this.notificationPrefModel.findAll({ where: { user_id: userId } });
     return { ...PREF_DEFAULTS, ...Object.fromEntries(rows.map((r) => [r.category, r.enabled])) };
   }
   async getPrefs(userId: string) {
@@ -206,34 +222,36 @@ export class NotificationsService {
   }
   async setPrefs(userId: string, body: unknown) {
     const items = parse(prefsSchema, body);
-    await this.prisma.$transaction(
-      items.map((i) =>
-        this.prisma.notification_prefs.upsert({
-          where: { user_id_category: { user_id: userId, category: i.category } },
-          update: { enabled: i.enabled },
-          create: { user_id: userId, category: i.category, enabled: i.enabled },
-        }),
-      ),
-    );
+    await this.sequelize.transaction(async (tx) => {
+      // one by one: the same category may be listed twice, the last one wins
+      for (const i of items)
+        await this.notificationPrefModel.upsert(
+          { user_id: userId, category: i.category, enabled: i.enabled },
+          { transaction: tx },
+        );
+    });
   }
 
   // ---------- inbox ----------
   async list(userId: string, query: Record<string, any>) {
     const { limit, cursor } = parsePage(query);
-    const rows = await this.prisma.notifications.findMany({
+    const rows = await this.notificationModel.findAll({
       where: {
         user_id: userId,
         ...(cursor
           ? {
-              OR: [
-                { created_at: { lt: new Date(cursor.t) } },
-                { created_at: new Date(cursor.t), id: { lt: String(cursor.id) } },
+              [Op.or]: [
+                { created_at: { [Op.lt]: new Date(cursor.t) } },
+                { created_at: new Date(cursor.t), id: { [Op.lt]: String(cursor.id) } },
               ],
             }
           : {}),
       },
-      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
-      take: limit + 1,
+      order: [
+        ['created_at', 'DESC'],
+        ['id', 'DESC'],
+      ],
+      limit: limit + 1,
     });
     const page = buildPage(rows, limit, (r) => ({ t: r.created_at.toISOString(), id: r.id }));
     return {
@@ -250,23 +268,25 @@ export class NotificationsService {
     };
   }
   async readAll(userId: string) {
-    await this.prisma.notifications.updateMany({
-      where: { user_id: userId, read_at: null },
-      data: { read_at: this.clock.now() },
-    });
+    await this.notificationModel.update({ read_at: this.clock.now() }, { where: { user_id: userId, read_at: null } });
   }
 
   // ---------- session reminders (job: every 5 min) ----------
   /** 2 h before each SCHEDULED session, once per recipient (parent for children). Quiet hours defer, dropping if the session has started by then. */
   async sendSessionReminders(): Promise<{ sessions: number; sent: number }> {
     const now = this.clock.now();
-    const sessions = await this.prisma.sessions.findMany({
-      where: { status: 'SCHEDULED', starts_at: { gt: now, lte: new Date(now.getTime() + 2 * 3600_000) } },
-      include: {
-        venues: { select: { name: true } },
-        batches: { select: { title: true } },
-        session_participants: { include: { players: { select: { owner_user_id: true } } } },
-      },
+    const sessions = await this.sessionModel.findAll({
+      where: { status: 'SCHEDULED', starts_at: { [Op.gt]: now, [Op.lte]: new Date(now.getTime() + 2 * 3600_000) } },
+      include: [
+        { model: Venue, as: 'venues', attributes: ['name'] },
+        { model: Batch, as: 'batches', attributes: ['title'] },
+        {
+          model: SessionParticipant,
+          as: 'session_participants',
+          separate: true,
+          include: [{ model: Player, as: 'players', attributes: ['owner_user_id'] }],
+        },
+      ],
     });
     let sent = 0;
     for (const s of sessions) {

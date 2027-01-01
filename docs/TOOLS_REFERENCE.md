@@ -8,7 +8,7 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | --- | --- | --- |
 | Node.js | 26.13.1 (`.nvmrc`, `engines`, Docker `node:26.13.1-alpine`, CI) | https://nodejs.org/docs/latest-v26.x/api/ |
 | TypeScript | 6.0 (`npm:@typescript/typescript6`, as in pb-api), `strict: true`, `types: [node, jest]` | https://www.typescriptlang.org/docs/ |
-| pnpm | 10.34.9 (`packageManager`; `.npmrc` as pb-api: copy imports, 7-day minimum release age; only Prisma may run install scripts) | https://pnpm.io/ |
+| pnpm | 10.34.9 (`packageManager`; `.npmrc` as pb-api: copy imports, 7-day minimum release age; no install scripts) | https://pnpm.io/ |
 | ts-node | 10.9 (seeds) | https://typestrong.org/ts-node/ |
 
 ## Framework
@@ -33,8 +33,8 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | Tool | Version | Used for | Docs |
 | --- | --- | --- | --- |
 | PostgreSQL + PostGIS | 18 + 3 (CI image: 3.6) | Main store | https://www.postgresql.org/docs/18/ |
-| Prisma (client and CLI) | 6.19 | ORM, `migrate deploy`, `db pull` | https://www.prisma.io/docs |
-| pg | 8.23 | Test setup (create and drop the test DB) | https://node-postgres.com/ |
+| Sequelize, sequelize-typescript, @nestjs/sequelize | 6.37, 2.1, 12.0 | ORM and models; migrations run through `src/database/scripts/`, without sequelize-cli | https://sequelize.org/docs/v6/ |
+| pg | 8.23 | Postgres driver; also creates the test databases | https://node-postgres.com/ |
 
 ## Cache, queues and jobs
 
@@ -61,7 +61,6 @@ The libraries and tools kv-api uses, with versions from `package.json` and links
 | Tool | Version | Used for | Docs |
 | --- | --- | --- | --- |
 | OpenTelemetry Node SDK, auto-instrumentations | 0.302, 0.84 | Traces, logs and metrics over OTLP | https://opentelemetry.io/docs/languages/js/ |
-| @prisma/instrumentation | 6.19 | Prisma query spans | https://www.prisma.io/docs/orm/prisma-client/observability-and-logging/opentelemetry-tracing |
 | Winston + @opentelemetry/winston-transport | 3.19, 0.35 | Structured logs, exported over OTLP | https://github.com/winstonjs/winston |
 | @opentelemetry/sdk-trace, exporter-trace-otlp-proto / -http | 3.1, 0.302 | Trace exporters built from `OTEL_*` variables, behind the redacting processor | https://opentelemetry.io/docs/languages/js/exporters/ |
 | grafana/otel-lgtm | latest (dev container) | Local Grafana, Tempo, Loki, Prometheus | https://github.com/grafana/docker-otel-lgtm |
@@ -119,8 +118,7 @@ Names follow pb-api where the job is the same.
 | `format`, `format:check` | Prettier write; Prettier check (CI and pre-push) |
 | `test`, `test:watch`, `test:cov` | All tests; watch mode; all tests with coverage and the threshold (CI). One file: `pnpm test test/payments.spec.ts` |
 | `test:unit`, `test:e2e` | `src/` specs only; `test/` specs only |
-| `migration:create`, `migration:run`, `migration:status` | New numbered migration; apply pending; list status (prisma/README.md) |
-| `db:pull`, `prisma:generate` | Pull the schema into `schema.prisma`; regenerate the client |
+| `migration:create`, `migration:run`, `migration:status`, `migration:revert` | New migration; apply pending; list status; undo the latest, local only (src/database/README.md) |
 | `spec:sync` | Copies `../kv-kit/spec/api/openapi.yaml` into `spec/api/` |
 | `seed:all` | Everything, in order: `seed:ref`, `seed:admin`, `seed:demo`, `seed:phase2`, `seed:volleyball` (about 2.5 min fresh; re-runs skip existing data) |
 | `seed:run` | Base data only: `seed:ref` then `seed:admin` (dev container setup) |

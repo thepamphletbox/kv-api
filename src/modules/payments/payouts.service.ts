@@ -1,5 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, QueryTypes } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { PAYMENT_GATEWAY, PaymentGateway, WebhookHeaders } from '../../provider/payment/payment-gateway';
 import { MockPaymentGateway } from '../../provider/payment/mock';
 import { contextLogger } from '../../common/logger';
@@ -8,7 +11,6 @@ import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { buildPage, PageParams } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { RedisService } from '../../common/redis.service';
 import { parse } from '../../common/validation';
@@ -17,6 +19,7 @@ import { addDays, istDateOf, isoWeekday, istToUtc } from '../../domain/time';
 import { NotificationsService } from '../notifications/notifications.service';
 import { simplePdf } from './pdf';
 import { statementLink, statementLinkValid } from './statement-link';
+import { Academy, AuditLog, Coach, Payout } from '../../models';
 
 const approveSchema = z.object({ payoutIds: z.array(z.string().uuid()).min(1).max(500) });
 const rs = (n: number) =>
@@ -46,7 +49,11 @@ export const payoutDto = (r: any, now: Date, payeeName?: string) => ({
 @Injectable()
 export class PayoutsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Academy) private readonly academyModel: typeof Academy,
+    @InjectModel(AuditLog) private readonly auditLogModel: typeof AuditLog,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(Payout) private readonly payoutModel: typeof Payout,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly config: AppConfig,
     private readonly notifications: NotificationsService,
@@ -66,20 +73,30 @@ export class PayoutsService {
       this.config.get<number>('PAYOUT_MIN_PAISE', 10000),
     ]);
     const coachFilter = opts.coachId ?? null;
-    const pays = await this.prisma.$queryRaw<
-      { id: string; coach_id: string; amount_paise: number; commission_paise: number; captured_at: Date }[]
-    >`
+    const pays = await this.sequelize.query<{
+      id: string;
+      coach_id: string;
+      amount_paise: number;
+      commission_paise: number;
+      captured_at: Date;
+    }>(
+      `
       SELECT p.id::text, p.coach_id::text, p.amount_paise, p.commission_paise, p.captured_at FROM payments p
-      WHERE p.captured_at IS NOT NULL AND p.captured_at < ${cutoff} AND (${coachFilter}::uuid IS NULL OR p.coach_id = ${coachFilter}::uuid)
-        AND NOT EXISTS (SELECT 1 FROM payout_items i WHERE i.payment_id = p.id)`;
-    const refs = await this.prisma.$queryRaw<{ id: string; coach_id: string; approved_paise: number }[]>`
+      WHERE p.captured_at IS NOT NULL AND p.captured_at < $1 AND ($2::uuid IS NULL OR p.coach_id = $3::uuid)
+        AND NOT EXISTS (SELECT 1 FROM payout_items i WHERE i.payment_id = p.id)`,
+      { bind: [cutoff, coachFilter, coachFilter], type: QueryTypes.SELECT },
+    );
+    const refs = await this.sequelize.query<{ id: string; coach_id: string; approved_paise: number }>(
+      `
       SELECT r.id::text, p.coach_id::text, r.approved_paise FROM refunds r JOIN payments p ON p.id = r.payment_id
-      WHERE r.status = 'PROCESSED' AND r.approved_paise > 0 AND r.updated_at < ${cutoff} AND (${coachFilter}::uuid IS NULL OR p.coach_id = ${coachFilter}::uuid)
-        AND NOT EXISTS (SELECT 1 FROM payout_items i WHERE i.refund_id = r.id)`;
+      WHERE r.status = 'PROCESSED' AND r.approved_paise > 0 AND r.updated_at < $1 AND ($2::uuid IS NULL OR p.coach_id = $3::uuid)
+        AND NOT EXISTS (SELECT 1 FROM payout_items i WHERE i.refund_id = r.id)`,
+      { bind: [cutoff, coachFilter, coachFilter], type: QueryTypes.SELECT },
+    );
     const coachIds = [...new Set([...pays.map((p) => p.coach_id), ...refs.map((r) => r.coach_id)])];
-    const coaches = await this.prisma.coaches.findMany({
-      where: { id: { in: coachIds } },
-      include: { academies: true },
+    const coaches = await this.coachModel.findAll({
+      where: { id: { [Op.in]: coachIds } },
+      include: [{ model: Academy, as: 'academies' }],
     });
     // payee = the academy when it takes payouts for its coaches (BE-42), else the coach
     const payeeOf = (coachId: string) => {
@@ -127,9 +144,9 @@ export class PayoutsService {
       const first = g.pays.length
         ? istDateOf(new Date(Math.min(...g.pays.map((p) => p.captured_at.getTime()))))
         : monday;
-      await this.prisma.$transaction(async (tx) => {
-        await tx.payouts.create({
-          data: {
+      await this.sequelize.transaction(async (tx) => {
+        await this.payoutModel.create(
+          {
             id,
             coach_id: g.coachId,
             academy_id: g.academyId,
@@ -145,11 +162,18 @@ export class PayoutsService {
             scheduled_for: new Date(`${today}T00:00:00Z`),
             created_at: now,
           },
-        });
+          { transaction: tx },
+        );
         for (const p of g.pays)
-          await tx.$executeRaw`INSERT INTO payout_items (payout_id, payment_id, amount_paise) VALUES (${id}::uuid, ${p.id}::uuid, ${p.amount_paise})`;
+          await this.sequelize.query(
+            'INSERT INTO payout_items (payout_id, payment_id, amount_paise) VALUES ($1::uuid, $2::uuid, $3)',
+            { bind: [id, p.id, p.amount_paise], transaction: tx },
+          );
         for (const r of g.refs)
-          await tx.$executeRaw`INSERT INTO payout_items (payout_id, refund_id, amount_paise) VALUES (${id}::uuid, ${r.id}::uuid, ${-r.approved_paise})`;
+          await this.sequelize.query(
+            'INSERT INTO payout_items (payout_id, refund_id, amount_paise) VALUES ($1::uuid, $2::uuid, $3)',
+            { bind: [id, r.id, -r.approved_paise], transaction: tx },
+          );
       });
       created++;
     }
@@ -161,8 +185,8 @@ export class PayoutsService {
     const coachIds = rows.map((r) => r.coach_id).filter(Boolean);
     const acIds = rows.map((r) => r.academy_id).filter(Boolean);
     const [cs, as] = await Promise.all([
-      this.prisma.coaches.findMany({ where: { id: { in: coachIds } }, select: { id: true, display_name: true } }),
-      this.prisma.academies.findMany({ where: { id: { in: acIds } }, select: { id: true, name: true } }),
+      this.coachModel.findAll({ attributes: ['id', 'display_name'], where: { id: { [Op.in]: coachIds } } }),
+      this.academyModel.findAll({ attributes: ['id', 'name'], where: { id: { [Op.in]: acIds } } }),
     ]);
     return (r: any) =>
       (r.academy_id
@@ -176,16 +200,24 @@ export class PayoutsService {
     if (q.scheduledFor && !/^\d{4}-\d{2}-\d{2}$/.test(q.scheduledFor))
       throw new AppError('VALIDATION_FAILED', 'Invalid date', 400, [{ field: 'scheduledFor', message: 'YYYY-MM-DD' }]);
     const c = page.cursor;
-    const rows = await this.prisma.payouts.findMany({
+    const rows = await this.payoutModel.findAll({
       where: {
         ...(q.status ? { status: q.status } : {}),
         ...(q.scheduledFor ? { scheduled_for: new Date(`${q.scheduledFor}T00:00:00Z`) } : {}),
         ...(c
-          ? { OR: [{ scheduled_for: { lt: new Date(c.d) } }, { scheduled_for: new Date(c.d), id: { lt: c.id } }] }
+          ? {
+              [Op.or]: [
+                { scheduled_for: { [Op.lt]: new Date(c.d) } },
+                { scheduled_for: new Date(c.d), id: { [Op.lt]: c.id } },
+              ],
+            }
           : {}),
       },
-      orderBy: [{ scheduled_for: 'desc' }, { id: 'desc' }],
-      take: page.limit + 1,
+      order: [
+        ['scheduled_for', 'DESC'],
+        ['id', 'DESC'],
+      ],
+      limit: page.limit + 1,
     });
     const p = buildPage(rows, page.limit, (r) => ({ d: r.scheduled_for.toISOString(), id: r.id }));
     const name = await this.names(p.items);
@@ -196,7 +228,7 @@ export class PayoutsService {
   /** PENDING (or FAILED, as a retry) payouts go to the gateway and wait in PROCESSING for the settlement webhook */
   async approve(admin: AuthUser, raw: unknown) {
     const { payoutIds } = parse(approveSchema, raw);
-    const rows = await this.prisma.payouts.findMany({ where: { id: { in: payoutIds } } });
+    const rows = await this.payoutModel.findAll({ where: { id: { [Op.in]: payoutIds } } });
     if (rows.length !== new Set(payoutIds).size) throw new AppError('NOT_FOUND', 'Some payouts do not exist', 404);
     const bad = rows.filter((r) => !['PENDING', 'FAILED'].includes(r.status));
     if (bad.length)
@@ -209,36 +241,34 @@ export class PayoutsService {
     let sent = 0;
     let failed = 0;
     for (const r of rows) {
-      const coach = await this.prisma.coaches.findFirst({
+      const coach = await this.coachModel.findOne({
         where: r.academy_id
-          ? { academy_id: r.academy_id, payout_verified: true, payout_ref: { not: null } }
-          : { id: r.coach_id!, payout_verified: true, payout_ref: { not: null } },
+          ? { academy_id: r.academy_id, payout_verified: true, payout_ref: { [Op.ne]: null } }
+          : { id: r.coach_id!, payout_verified: true, payout_ref: { [Op.ne]: null } },
       });
       if (!coach)
         throw new AppError('VALIDATION_FAILED', 'Payout account is not verified', 422, [
           { field: 'payoutIds', message: `${r.id}: no verified payout account` },
         ]);
-      await this.prisma.payouts.update({ where: { id: r.id }, data: { status: 'APPROVED' } });
+      await this.payoutModel.update({ status: 'APPROVED' }, { where: { id: r.id } });
       try {
         const out = await this.gateway.payout(coach.payout_ref!, r.net_paise, r.id);
-        await this.prisma.payouts.update({
-          where: { id: r.id },
-          data: { status: 'PROCESSING', gateway_payout_id: out.payoutId },
-        });
+        await this.payoutModel.update(
+          { status: 'PROCESSING', gateway_payout_id: out.payoutId },
+          { where: { id: r.id } },
+        );
         sent++;
       } catch {
-        await this.prisma.payouts.update({ where: { id: r.id }, data: { status: 'FAILED' } });
+        await this.payoutModel.update({ status: 'FAILED' }, { where: { id: r.id } });
         failed++;
       }
-      await this.prisma.audit_log.create({
-        data: {
-          actor_user_id: admin.id,
-          action: 'PAYOUT_APPROVED',
-          entity_type: 'payout',
-          entity_id: r.id,
-          after: { netPaise: r.net_paise } as any,
-          created_at: now,
-        },
+      await this.auditLogModel.create({
+        actor_user_id: admin.id,
+        action: 'PAYOUT_APPROVED',
+        entity_type: 'payout',
+        entity_id: r.id,
+        after: { netPaise: r.net_paise } as any,
+        created_at: now,
       });
     }
     return { sent, failed };
@@ -260,7 +290,7 @@ export class PayoutsService {
   }
 
   private async settle(gatewayPayoutId: string, ok: boolean, reason?: string) {
-    const p = await this.prisma.payouts.findFirst({ where: { gateway_payout_id: gatewayPayoutId } });
+    const p = await this.payoutModel.findOne({ where: { gateway_payout_id: gatewayPayoutId } });
     if (!p) return;
     if (p.status === 'PAID') {
       // A transfer reversed after it was paid needs a person: the money came back to our account
@@ -268,15 +298,14 @@ export class PayoutsService {
       return;
     }
     const now = this.clock.now();
-    await this.prisma.payouts.update({
+    await this.payoutModel.update(ok ? { status: 'PAID', paid_at: now } : { status: 'FAILED' }, {
       where: { id: p.id },
-      data: ok ? { status: 'PAID', paid_at: now } : { status: 'FAILED' },
     });
-    const members = await this.prisma.coaches.findMany({
+    const members = await this.coachModel.findAll({
+      attributes: ['user_id'],
       where: p.academy_id ? { academy_id: p.academy_id } : { id: p.coach_id! },
-      select: { user_id: true },
     });
-    const academy = p.academy_id ? await this.prisma.academies.findUnique({ where: { id: p.academy_id } }) : null;
+    const academy = p.academy_id ? await this.academyModel.findOne({ where: { id: p.academy_id } }) : null;
     const targets = new Set([
       ...(academy ? [academy.admin_user_id] : []),
       ...(p.academy_id ? [] : members.map((m) => m.user_id)),
@@ -306,7 +335,7 @@ export class PayoutsService {
 
   /** Dev/mock only: settle a PROCESSING payout through the same signed webhook a gateway would send. */
   async devSettle(payoutId: string, ok: boolean) {
-    const p = await this.prisma.payouts.findUnique({ where: { id: payoutId } });
+    const p = await this.payoutModel.findOne({ where: { id: payoutId } });
     if (!p?.gateway_payout_id) throw new AppError('NOT_FOUND', 'Payout is not being processed', 404);
     const body = Buffer.from(
       JSON.stringify({
@@ -323,13 +352,16 @@ export class PayoutsService {
   async statementPdf(id: string, exp: string, sig: string): Promise<Buffer> {
     if (!statementLinkValid(id, exp, sig, this.clock.now().getTime()))
       throw new AppError('FORBIDDEN', 'Link expired or invalid', 403);
-    const p = await this.prisma.payouts.findUnique({ where: { id } });
+    const p = await this.payoutModel.findOne({ where: { id } });
     if (!p) throw new AppError('NOT_FOUND', 'Payout not found', 404);
     const name = (await this.names([p]))(p);
-    const items = await this.prisma.$queryRaw<{ kind: string; amount_paise: number; at: Date }[]>`
+    const items = await this.sequelize.query<{ kind: string; amount_paise: number; at: Date }>(
+      `
       SELECT CASE WHEN i.refund_id IS NULL THEN 'Payment' ELSE 'Refund' END AS kind, i.amount_paise, COALESCE(pay.captured_at, r.updated_at) AS at
       FROM payout_items i LEFT JOIN payments pay ON pay.id = i.payment_id LEFT JOIN refunds r ON r.id = i.refund_id
-      WHERE i.payout_id = ${id}::uuid ORDER BY at LIMIT 28`;
+      WHERE i.payout_id = $1::uuid ORDER BY at LIMIT 28`,
+      { bind: [id], type: QueryTypes.SELECT },
+    );
     const d = (x: Date) => x.toISOString().slice(0, 10);
     return simplePdf([
       { text: 'WhistleUp', size: 20, bold: true },

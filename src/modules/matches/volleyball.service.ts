@@ -1,10 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import {
@@ -23,6 +25,20 @@ import { dateStr } from '../me/presenters';
 import { NotificationsService } from '../notifications/notifications.service';
 import { MatchViewService } from './match-view.service';
 import { TeamsService } from './teams.service';
+import {
+  Consent,
+  Match,
+  MatchSetLineup,
+  MatchSide,
+  MatchSidePlayer,
+  ParentLink,
+  Player,
+  RallyEvent,
+  Sport,
+  Team,
+  TeamMember,
+  User,
+} from '../../models';
 
 const bad = (field: string, message: string, status = 422) =>
   new AppError('VALIDATION_FAILED', message, status, [{ field, message }]);
@@ -131,7 +147,18 @@ export const vbColumns = (v: VbResolved) => ({
 @Injectable()
 export class VolleyballService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Consent) private readonly consentModel: typeof Consent,
+    @InjectModel(Match) private readonly matchModel: typeof Match,
+    @InjectModel(MatchSetLineup) private readonly matchSetLineupModel: typeof MatchSetLineup,
+    @InjectModel(MatchSide) private readonly matchSideModel: typeof MatchSide,
+    @InjectModel(MatchSidePlayer) private readonly matchSidePlayerModel: typeof MatchSidePlayer,
+    @InjectModel(ParentLink) private readonly parentLinkModel: typeof ParentLink,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(RallyEvent) private readonly rallyEventModel: typeof RallyEvent,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(Team) private readonly teamModel: typeof Team,
+    @InjectModel(User) private readonly userModel: typeof User,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
     private readonly notifications: NotificationsService,
@@ -144,11 +171,10 @@ export class VolleyballService {
   private async ensureConsent(player: { id: string; dob: Date }, ownerId: string) {
     if (!this.isMinor(player)) return;
     // a teen's consent is granted by the linked parent (D-203); a managed child's by the owning parent
-    const teenOwner =
-      (await this.prisma.parent_links.count({ where: { teen_user_id: ownerId, status: 'ACTIVE' } })) > 0;
-    const c = await this.prisma.consents.findFirst({
+    const teenOwner = (await this.parentLinkModel.count({ where: { teen_user_id: ownerId, status: 'ACTIVE' } })) > 0;
+    const c = await this.consentModel.findOne({
       where: { player_id: player.id, type: 'DATA_PROCESSING', ...(teenOwner ? {} : { parent_user_id: ownerId }) },
-      orderBy: { created_at: 'desc' },
+      order: [['created_at', 'DESC']],
     });
     if (!c?.granted)
       throw new AppError('CONSENT_REQUIRED', 'Parent consent is needed before a minor can play a match', 422);
@@ -157,13 +183,13 @@ export class VolleyballService {
   /** VB-BE-03: a friendly volleyball match between two teams */
   async create(user: AuthUser, raw: unknown) {
     const b = parse(createSchema, raw);
-    const sport = await this.prisma.sports.findUnique({ where: { code: 'VOLLEYBALL' } });
+    const sport = await this.sportModel.findOne({ where: { code: 'VOLLEYBALL' } });
     if (!sport?.scoring_enabled) throw bad('sportCode', 'Match scoring is not available for this sport yet');
     const { value: v, errors } = resolveSetup(b.volleyball);
     if (errors.length) throw new AppError('VALIDATION_FAILED', errors[0].message, 422, errors);
     const mine = b.myPlayerId
-      ? await this.prisma.players.findFirst({ where: { id: b.myPlayerId, owner_user_id: user.id, deleted_at: null } })
-      : await this.prisma.players.findFirst({ where: { owner_user_id: user.id, is_self: true, deleted_at: null } });
+      ? await this.playerModel.findOne({ where: { id: b.myPlayerId, owner_user_id: user.id, deleted_at: null } })
+      : await this.playerModel.findOne({ where: { owner_user_id: user.id, is_self: true, deleted_at: null } });
     if (!mine)
       throw new AppError(
         b.myPlayerId ? 'NOT_FOUND' : 'VALIDATION_FAILED',
@@ -181,9 +207,9 @@ export class VolleyballService {
       if (sd.saveAsTeam) throw bad('sides', 'A side with a saved team cannot also be saved as a new team');
       if (b.players.some((p) => p.sideNo === sd.sideNo))
         throw bad('players', `Side ${sd.sideNo} uses a saved team: do not list players for it`);
-      const t = await this.prisma.teams.findFirst({
+      const t = await this.teamModel.findOne({
         where: { id: sd.teamId, deleted_at: null, sport_code: 'VOLLEYBALL' },
-        include: { team_members: { orderBy: { sort_order: 'asc' } } },
+        include: [{ model: TeamMember, as: 'team_members', separate: true, order: [['sort_order', 'ASC']] }],
       });
       if (!t) throw new AppError('NOT_FOUND', 'Team not found', 404);
       teamOf.set(sd.sideNo, t);
@@ -218,9 +244,9 @@ export class VolleyballService {
     if (new Set(ids).size !== ids.length) throw bad('players', 'A player appears twice', 400);
     const phones = entries.map((e) => e.invitePhone).filter(Boolean) as string[];
     if (new Set(phones).size !== phones.length) throw bad('players', 'A phone is invited twice', 400);
-    const me = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
+    const me = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
     if (phones.includes(me.phone_e164.replace(/^\+91/, ''))) throw bad('players', 'You cannot invite yourself', 400);
-    const found = await this.prisma.players.findMany({ where: { id: { in: ids }, deleted_at: null } });
+    const found = await this.playerModel.findAll({ where: { id: { [Op.in]: ids }, deleted_at: null } });
     if (found.length !== ids.length) throw new AppError('NOT_FOUND', 'Player not found', 404);
     const byId = new Map(found.map((p) => [p.id, p]));
 
@@ -279,7 +305,7 @@ export class VolleyballService {
     let scorerUserId: string | null = null;
     if (b.scorerMode === 'USER') {
       if (!b.scorerUserId) throw bad('scorerUserId', 'scorerUserId is required', 400);
-      const u = await this.prisma.users.findUnique({ where: { id: b.scorerUserId } });
+      const u = await this.userModel.findOne({ where: { id: b.scorerUserId } });
       if (!u || u.deleted_at || u.is_suspended) throw new AppError('NOT_FOUND', 'Scorer not found', 404);
       const owners = rows.filter((r) => r.player_id).map((r) => byId.get(r.player_id)!.owner_user_id);
       if (owners.includes(b.scorerUserId) || (b.scorerUserId === user.id && owners.includes(user.id)))
@@ -308,9 +334,9 @@ export class VolleyballService {
       names[sd.sideNo] ??= t.name;
     }
     const id = newId();
-    await this.prisma.$transaction(async (tx) => {
-      await tx.matches.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.matchModel.create(
+        {
           id,
           kind: 'FRIENDLY',
           visibility: b.visibility ?? 'FOLLOWERS',
@@ -327,19 +353,24 @@ export class VolleyballService {
           locale: b.locale,
           ...vbColumns(v),
         },
-      });
-      await tx.match_sides.createMany({
-        data: [
+        { transaction: tx },
+      );
+      await this.matchSideModel.bulkCreate(
+        [
           { match_id: id, side_no: 1, team_name: names[1], team_id: teamIds[1] },
           { match_id: id, side_no: 2, team_name: names[2], team_id: teamIds[2] },
         ],
-      });
-      await tx.match_side_players.createMany({ data: rows.map((r) => ({ match_id: id, ...r })) });
+        { transaction: tx },
+      );
+      await this.matchSidePlayerModel.bulkCreate(
+        rows.map((r) => ({ match_id: id, ...r })),
+        { transaction: tx },
+      );
     });
     for (const r of rows.filter((x) => x.status === 'INVITED')) {
       const target = r.player_id
         ? byId.get(r.player_id)!.owner_user_id
-        : (await this.prisma.users.findUnique({ where: { phone_e164: r.invite_phone } }))?.id;
+        : (await this.userModel.findOne({ where: { phone_e164: r.invite_phone } }))?.id;
       if (target)
         await this.notifications
           .notify({
@@ -380,7 +411,7 @@ export class VolleyballService {
         throw new AppError('CONFLICT', 'Remove the libero before turning the libero off', 409);
       Object.assign(data, vbColumns(v));
       if (v.mode === 'FIXED' && m.vb_mode === 'ROTATION')
-        await this.prisma.match_set_lineups.deleteMany({ where: { match_id: m.id } });
+        await this.matchSetLineupModel.destroy({ where: { match_id: m.id } });
     }
     return data;
   }
@@ -390,11 +421,7 @@ export class VolleyballService {
       [1, names.side1],
       [2, names.side2],
     ] as const)
-      if (n !== undefined)
-        await this.prisma.match_sides.update({
-          where: { match_id_side_no: { match_id: id, side_no: k } },
-          data: { team_name: n },
-        });
+      if (n !== undefined) await this.matchSideModel.update({ team_name: n }, { where: { match_id: id, side_no: k } });
   }
 
   /** VB-BE-04: PUT /matches/{id}/lineup, who stands where at the start of a set (6-a-side ROTATION) */
@@ -425,21 +452,25 @@ export class VolleyballService {
     }
     if (
       m.status === 'LIVE' &&
-      (await this.prisma.rally_events.count({ where: { match_id: id, game_no: b.setNo, undone_at: null } }))
+      (await this.rallyEventModel.count({ where: { match_id: id, game_no: b.setNo, undone_at: null } }))
     )
       throw new AppError('CONFLICT', 'That set has already started: the lineup is locked', 409);
-    await this.prisma.$transaction([
-      this.prisma.match_set_lineups.deleteMany({ where: { match_id: id, set_no: b.setNo, side_no: b.side } }),
-      this.prisma.match_set_lineups.createMany({
-        data: picked.map((p) => ({
+    await this.sequelize.transaction(async (tx) => {
+      await this.matchSetLineupModel.destroy({
+        where: { match_id: id, set_no: b.setNo, side_no: b.side },
+        transaction: tx,
+      });
+      await this.matchSetLineupModel.bulkCreate(
+        picked.map((p) => ({
           match_id: id,
           set_no: b.setNo,
           side_no: b.side,
           position: p.position,
           side_player_id: p.slot.id,
         })),
-      }),
-    ]);
+        { transaction: tx },
+      );
+    });
     return this.view.dto(await this.view.load(id), user.id, user.roles);
   }
 
@@ -458,9 +489,15 @@ export class VolleyballService {
       if (!s) throw bad('positions', `Slot ${p.slotNo} is not on side ${p.sideNo}`);
       const e = positionError(s.role, p.position);
       if (e) throw bad('positions', e);
-      return this.prisma.match_side_players.update({ where: { id: s.id }, data: { playing_position: p.position } });
+      return { id: s.id as string, position: p.position };
     });
-    await this.prisma.$transaction(upd);
+    await this.sequelize.transaction(async (tx) => {
+      for (const u of upd)
+        await this.matchSidePlayerModel.update(
+          { playing_position: u.position },
+          { where: { id: u.id }, transaction: tx },
+        );
+    });
     return this.view.dto(await this.view.load(id), user.id, user.roles);
   }
 }

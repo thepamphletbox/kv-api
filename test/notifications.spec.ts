@@ -3,6 +3,7 @@ import { batchBody, createTestApp, login, makeChild, makeParent, makeVenueCoach,
 import { expectContract, expectProblem } from './support/contract';
 import { MockPushSender, MockSmsSender, MockWhatsAppSender } from '../src/provider/mock-senders';
 import { NOTIFICATIONS_QUEUE, NotificationsService } from '../src/modules/notifications/notifications.service';
+import { Session, SessionParticipant, User } from '../src/models';
 
 describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §10, BE-28)', () => {
   let ctx: TestCtx;
@@ -32,7 +33,7 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
   }; // 23:00 IST tomorrow
   async function userWithDevice() {
     const s = await login(ctx);
-    const u = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${s.phone}` } });
+    const u = await User.findOne({ where: { phone_e164: `+91${s.phone}` }, rejectOnEmpty: true });
     const token = `tok-${u.id}`;
     await ctx.http().post('/v1/me/devices').set(s.auth).send({ platform: 'android', pushToken: token }).expect(204);
     return { ...s, userId: u.id, token };
@@ -118,7 +119,7 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
     const t = await svc.notify({ userId: u.userId, event: 'COACH_REJECTED', title: 'Rejected', body: 'r' }); // category null: always delivered
     expect(t.sent).toContain('PUSH');
     const off = await login(ctx); // marketing default off -> nothing at all
-    const offUser = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${off.phone}` } });
+    const offUser = await User.findOne({ where: { phone_e164: `+91${off.phone}` }, rejectOnEmpty: true });
     (TEMPLATES as any).PROMO_TEST = { channels: ['PUSH', 'INBOX'], category: 'MARKETING' };
     const m = await svc.notify({ userId: offUser.id, event: 'PROMO_TEST', title: 'Promo', body: 'p' });
     expect(m.skipped).toBe(true);
@@ -217,22 +218,21 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
         .set(coach.auth)
         .send(batchBody(coach.venueId, { startDate: new Date(Date.now() - 86_400_000).toISOString().slice(0, 10) }))
     ).body;
-    const soon = await ctx.prisma.sessions.findFirstOrThrow({
+    const soon = await Session.findOne({
       where: { batch_id: b.id },
-      orderBy: { starts_at: 'asc' },
+      order: [['starts_at', 'ASC']],
+      rejectOnEmpty: true,
     });
     // move one session to 90 minutes from the frozen "now" and one far away
     const now = ctx.clock.now();
-    await ctx.prisma.sessions.update({
-      where: { id: soon.id },
-      data: { starts_at: new Date(now.getTime() + 90 * 60_000), ends_at: new Date(now.getTime() + 180 * 60_000) },
-    });
-    await ctx.prisma.session_participants.createMany({
-      data: [
-        { session_id: soon.id, player_id: kid1.id },
-        { session_id: soon.id, player_id: kid2.id },
-      ],
-    });
+    await Session.update(
+      { starts_at: new Date(now.getTime() + 90 * 60_000), ends_at: new Date(now.getTime() + 180 * 60_000) },
+      { where: { id: soon.id } },
+    );
+    await SessionParticipant.bulkCreate([
+      { session_id: soon.id, player_id: kid1.id },
+      { session_id: soon.id, player_id: kid2.id },
+    ]);
     const before = push.outbox.length;
     const r1 = await svc.sendSessionReminders();
     expect(r1.sent).toBe(1); // one parent, two kids
@@ -241,7 +241,7 @@ describe('notifications: channels, prefs, quiet hours, inbox, reminders (PRD §1
     const r2 = await svc.sendSessionReminders();
     expect(r2.sent).toBe(0); // idempotent
     // cancelled sessions are not reminded
-    await ctx.prisma.sessions.update({ where: { id: soon.id }, data: { status: 'CANCELLED' } });
+    await Session.update({ status: 'CANCELLED' }, { where: { id: soon.id } });
     await ctx.app
       .get((await import('../src/common/redis.service')).RedisService)
       .client.del(`notif:dedupe:reminder:${soon.id}:${parent.userId}`);

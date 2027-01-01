@@ -22,11 +22,10 @@
     "test:cov": "jest --runInBand --coverage",
     "test:unit": "jest --runInBand --testPathPatterns 'src/'",
     "test:e2e": "jest --runInBand --testPathPatterns 'test/'",
-    "migration:run": "prisma migrate deploy",
-    "migration:status": "prisma migrate status",
-    "migration:create": "node scripts/new-migration.js",
-    "db:pull": "prisma db pull",
-    "prisma:generate": "prisma generate",
+    "migration:run": "node src/database/scripts/run-migrations.js",
+    "migration:revert": "node src/database/scripts/rollback-migrations.js",
+    "migration:status": "node src/database/scripts/migration-status.js",
+    "migration:create": "node scripts/generate-migration.js",
     "spec:sync": "cp ../kv-kit/spec/api/openapi.yaml spec/api/openapi.yaml",
     "seed:run": "pnpm seed:ref && pnpm seed:admin",
     "seed:all": "pnpm seed:ref && pnpm seed:admin && pnpm seed:demo && pnpm seed:phase2 && pnpm seed:volleyball",
@@ -45,6 +44,7 @@
     "@nestjs/config": "^12.1.1",
     "@nestjs/core": "^12.6.3",
     "@nestjs/platform-express": "^12.6.3",
+    "@nestjs/sequelize": "^12.0.2",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/auto-instrumentations-node": "^0.84.1",
     "@opentelemetry/exporter-trace-otlp-http": "^0.302.0",
@@ -54,17 +54,17 @@
     "@opentelemetry/sdk-trace": "^3.1.2",
     "@opentelemetry/semantic-conventions": "^1.45.0",
     "@opentelemetry/winston-transport": "^0.35.0",
-    "@prisma/client": "^6.19.3",
-    "@prisma/instrumentation": "~6.19.3",
     "ajv": "^8.20.0",
     "ajv-formats": "^3.0.1",
     "bullmq": "^6.7.10",
     "dotenv": "^18.0.10",
     "ioredis": "^6.2.0",
     "jsonwebtoken": "^9.0.3",
-    "prisma": "^6.19.3",
+    "pg": "^8.23.1",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",
+    "sequelize": "^6.37.8",
+    "sequelize-typescript": "^2.1.6",
     "winston": "^3.19.0",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
@@ -86,7 +86,6 @@
     "husky": "^9.1.7",
     "jest": "^30.5.2",
     "lint-staged": "^17.7.0",
-    "pg": "^8.23.1",
     "prettier": "^3.10.3",
     "supertest": "^7.3.2",
     "ts-jest": "^29.4.15",
@@ -107,12 +106,5 @@
       "prettier --write"
     ]
   },
-  "packageManager": "pnpm@10.34.9",
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "@prisma/client",
-      "@prisma/engines",
-      "prisma"
-    ]
-  }
+  "packageManager": "pnpm@10.34.9"
 }

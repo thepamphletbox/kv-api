@@ -1,10 +1,11 @@
+import { Transaction } from 'sequelize';
 import { newId } from '../../common/ids';
 import { computeAwards, deriveVbStats, VbPlayerStat } from '../../domain/vb-awards';
 import { loadVb } from './vb-live';
 
 type Side = 1 | 2;
 /** Volleyball submit data (V4/V5): who played, per-player match stats for rating/career, and the DETAILED rally stats and awards. */
-export async function vbSettle(tx: any, m: any, winner: Side) {
+export async function vbSettle(tx: Transaction, m: any, winner: Side) {
   const l = await loadVb(tx, m);
   const sp = (side: number, slot: number) =>
     m.match_side_players.find((s: any) => s.side_no === side && s.slot_no === slot);

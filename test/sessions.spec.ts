@@ -1,5 +1,6 @@
 import { createTestApp, login, makeAdmin, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { User } from '../src/models';
 
 describe('Play sessions, follows, scorer nomination and handover (P2 section 12)', () => {
   let ctx: TestCtx;
@@ -302,7 +303,7 @@ describe('Play sessions, follows, scorer nomination and handover (P2 section 12)
   it('follow a tournament', async () => {
     const org = await mk('Org');
     const f = await mk('Fan');
-    await ctx.prisma.users.update({ where: { id: org.userId }, data: { kyc_status: 'PASSED' } });
+    await User.update({ kyc_status: 'PASSED' }, { where: { id: org.userId } });
     const c = await ctx
       .http()
       .post(`${S}/competitions`)

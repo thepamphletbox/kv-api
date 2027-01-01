@@ -1,6 +1,8 @@
+import { Op } from 'sequelize';
 import { createTestApp, login, makeAdmin, makeCoach, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
 import { newId } from '../src/common/ids';
+import { AuditLog, City, SportRequest, User } from '../src/models';
 
 describe('admin users and sport demand (A02, A05)', () => {
   let ctx: TestCtx;
@@ -15,7 +17,7 @@ describe('admin users and sport demand (A02, A05)', () => {
     const admin = await makeAdmin(ctx);
     const nm = `Zorblax${Date.now()}`;
     const c = await makeCoach(ctx, nm);
-    await ctx.prisma.users.update({ where: { id: c.userId }, data: { name: nm } });
+    await User.update({ name: nm }, { where: { id: c.userId } });
     const r = await ctx.http().get(`/v1/admin/users?q=${nm}`).set(admin.auth).expect(200);
     expectContract(r, '/admin/users', 'get');
     expect(r.body).toEqual([
@@ -57,9 +59,7 @@ describe('admin users and sport demand (A02, A05)', () => {
       .expect(204);
     await ctx.http().get('/v1/me').set(u.auth).expect(200);
     expect(
-      await ctx.prisma.audit_log.count({
-        where: { entity_id: id, action: { in: ['USER_SUSPENDED', 'USER_UNSUSPENDED'] } },
-      }),
+      await AuditLog.count({ where: { entity_id: id, action: { [Op.in]: ['USER_SUSPENDED', 'USER_UNSUSPENDED'] } } }),
     ).toBe(2);
     expectProblem(
       await ctx.http().post(`/v1/admin/users/${id}/suspend`).set(admin.auth).send({ suspended: true }),
@@ -81,12 +81,12 @@ describe('admin users and sport demand (A02, A05)', () => {
 
   it('sport requests are grouped by sport and city', async () => {
     const admin = await makeAdmin(ctx);
-    const city = (await ctx.prisma.cities.findFirstOrThrow()).id;
+    const city = (await City.findOne({ rejectOnEmpty: true })).id;
     const name = `Padel${Date.now()}`;
     const u = await login(ctx);
     const uid = (await ctx.http().get('/v1/me').set(u.auth)).body.id;
     for (let i = 0; i < 3; i++)
-      await ctx.prisma.sport_requests.create({ data: { id: newId(), user_id: uid, sport_name: name, city_id: city } });
+      await SportRequest.create({ id: newId(), user_id: uid, sport_name: name, city_id: city });
     const r = await ctx.http().get('/v1/admin/sport-requests').set(admin.auth).expect(200);
     expectContract(r, '/admin/sport-requests', 'get');
     expect(r.body).toContainEqual({ sport: name, cityId: city, count: 3 });

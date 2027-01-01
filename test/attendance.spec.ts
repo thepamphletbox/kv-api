@@ -1,3 +1,4 @@
+import { Op } from 'sequelize';
 import {
   batchBody,
   createTestApp,
@@ -13,6 +14,7 @@ import {
 import { expectContract, expectProblem } from './support/contract';
 import { NotificationsService } from '../src/modules/notifications/notifications.service';
 import { AttendanceService } from '../src/modules/attendance/attendance.service';
+import { Attendance, AuditLog, Booking, Coach, Enrolment, Session, Slot } from '../src/models';
 
 describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent notify (BR-46), session cancel (BR-17)', () => {
   let ctx: TestCtx;
@@ -30,7 +32,7 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
   async function setup() {
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const batch = (
       await ctx
         .http()
@@ -62,9 +64,10 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
         .expect(201);
     await enrol(adult, adult.playerId);
     await enrol(parent, kid.id);
-    const session = await ctx.prisma.sessions.findFirstOrThrow({
+    const session = await Session.findOne({
       where: { batch_id: batch.id, status: 'SCHEDULED' },
-      orderBy: { starts_at: 'asc' },
+      order: [['starts_at', 'ASC']],
+      rejectOnEmpty: true,
     });
     return { coach, batch, adult, parent, kid, session };
   }
@@ -123,9 +126,10 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
           selfPlayer: { firstName: 'Tina', lastName: 'Trial', dob: '1994-01-01', gender: 'FEMALE' },
         })
         .expect(201);
-      const later = await ctx.prisma.sessions.findFirstOrThrow({
-        where: { batch_id: batch.id, starts_at: { gt: session.starts_at } },
-        orderBy: { starts_at: 'asc' },
+      const later = await Session.findOne({
+        where: { batch_id: batch.id, starts_at: { [Op.gt]: session.starts_at } },
+        order: [['starts_at', 'ASC']],
+        rejectOnEmpty: true,
       });
       await ctx
         .http()
@@ -141,8 +145,9 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
       await mark(coach, later.id, [{ playerId: tm.body.players[0].id, status: 'PRESENT' }]).expect(200);
       expect(
         (
-          await ctx.prisma.bookings.findFirstOrThrow({
+          await Booking.findOne({
             where: { session_id: later.id, player_id: tm.body.players[0].id },
+            rejectOnEmpty: true,
           })
         ).status,
       ).toBe('COMPLETED');
@@ -187,7 +192,7 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
       expect(await notes(parent.userId, 'ATTENDANCE_MARKED')).toBe(1); // EXCUSED is not announced
       await mark(coach, session.id, [{ playerId: kid.id, status: 'PRESENT' }]).expect(200);
       expect(await notes(parent.userId, 'ATTENDANCE_MARKED')).toBe(2);
-      expect(await ctx.prisma.attendance.count({ where: { session_id: session.id } })).toBe(2);
+      expect(await Attendance.count({ where: { session_id: session.id } })).toBe(2);
       expectProblem(
         await mark(coach, session.id, [{ playerId: '0190a000-0000-7000-8000-000000000001', status: 'PRESENT' }]),
         422,
@@ -225,7 +230,7 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
       await mark(coach, session.id, [{ playerId: adult.playerId, status: 'PRESENT' }]).expect(200);
       ctx.clock.freeze(new Date(session.ends_at.getTime() + 23 * 3_600_000));
       await mark(coach, session.id, [{ playerId: adult.playerId, status: 'ABSENT' }]).expect(200);
-      expect((await ctx.prisma.sessions.findUniqueOrThrow({ where: { id: session.id } })).status).toBe('COMPLETED');
+      expect((await Session.findOne({ where: { id: session.id }, rejectOnEmpty: true })).status).toBe('COMPLETED');
       ctx.clock.freeze(new Date(session.ends_at.getTime() + 25 * 3_600_000));
       expectProblem(
         await mark(coach, session.id, [{ playerId: adult.playerId, status: 'PRESENT' }]),
@@ -237,9 +242,7 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
         status: 'PRESENT',
         source: 'ADMIN',
       });
-      expect(
-        await ctx.prisma.audit_log.count({ where: { action: 'ATTENDANCE_ADMIN_EDIT', entity_id: session.id } }),
-      ).toBe(1);
+      expect(await AuditLog.count({ where: { action: 'ATTENDANCE_ADMIN_EDIT', entity_id: session.id } })).toBe(1);
     } finally {
       ctx.clock.unfreeze();
     }
@@ -266,11 +269,8 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
       expectContract(ok, '/sessions/checkin', 'post');
       expect(ok.body).toMatchObject({ sessionId: session.id, playerId: kid.id, status: 'PRESENT' });
       expect(
-        (
-          await ctx.prisma.attendance.findUniqueOrThrow({
-            where: { session_id_player_id: { session_id: session.id, player_id: kid.id } },
-          })
-        ).source,
+        (await Attendance.findOne({ where: { session_id: session.id, player_id: kid.id }, rejectOnEmpty: true }))
+          .source,
       ).toBe('QR');
       await checkin(parent, q.body.token, kid.id).expect(200); // scanning twice is harmless
       expect((await ctx.http().get(`/v1/sessions/${session.id}/qr`).set(coach.auth)).body).toMatchObject({
@@ -346,9 +346,10 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
     } finally {
       ctx.clock.unfreeze();
     }
-    const next = await ctx.prisma.sessions.findFirstOrThrow({
+    const next = await Session.findOne({
       where: { batch_id: session.batch_id!, status: 'SCHEDULED' },
-      orderBy: { starts_at: 'asc' },
+      order: [['starts_at', 'ASC']],
+      rejectOnEmpty: true,
     });
     freezeAt(next.starts_at, 5);
     try {
@@ -404,15 +405,15 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
       .set(coach.auth)
       .send({ reason: 'Injury' })
       .expect(200);
-    expect((await ctx.prisma.bookings.findUniqueOrThrow({ where: { id: bk.id } })).status).toBe('CANCELLED_BY_COACH');
-    expect((await ctx.prisma.slots.findUniqueOrThrow({ where: { id: slot.id } })).status).toBe('CANCELLED');
-    expect((await ctx.prisma.sessions.findUniqueOrThrow({ where: { id: bk.session.id } })).status).toBe('CANCELLED');
+    expect((await Booking.findOne({ where: { id: bk.id }, rejectOnEmpty: true })).status).toBe('CANCELLED_BY_COACH');
+    expect((await Slot.findOne({ where: { id: slot.id }, rejectOnEmpty: true })).status).toBe('CANCELLED');
+    expect((await Session.findOne({ where: { id: bk.session.id }, rejectOnEmpty: true })).status).toBe('CANCELLED');
   });
 
   it('D-60: a PACKAGE enrolment uses one session per PRESENT, gives it back on correction, QR counts too, MONTHLY is untouched', async () => {
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const batch = (
       await ctx
         .http()
@@ -451,12 +452,12 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
         .expect(201)
     ).body;
     const left = async () =>
-      (await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: enr.id } })).sessions_remaining;
+      (await Enrolment.findOne({ where: { id: enr.id }, rejectOnEmpty: true })).sessions_remaining;
     expect(await left()).toBe(5);
-    const [s1, s2] = await ctx.prisma.sessions.findMany({
+    const [s1, s2] = await Session.findAll({
       where: { batch_id: batch.id, status: 'SCHEDULED' },
-      orderBy: { starts_at: 'asc' },
-      take: 2,
+      order: [['starts_at', 'ASC']],
+      limit: 2,
     });
     try {
       freezeAt(s1.starts_at, -10);
@@ -495,8 +496,9 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
     freezeAt(m.session.starts_at, -10);
     try {
       await mark(m.coach, m.session.id, [{ playerId: m.adult.playerId, status: 'PRESENT' }]).expect(200);
-      const e = await ctx.prisma.enrolments.findFirstOrThrow({
+      const e = await Enrolment.findOne({
         where: { batch_id: m.batch.id, player_id: m.adult.playerId },
+        rejectOnEmpty: true,
       });
       expect(e.sessions_remaining).toBeNull();
     } finally {
@@ -509,7 +511,7 @@ describe('attendance: roster, bulk marking (BR-44), QR check-in (BR-45), parent 
     ctx.clock.freeze(new Date(session.ends_at.getTime() + 60_000));
     try {
       expect(await ctx.app.get(AttendanceService).completeEnded({ batchId: batch.id })).toBeGreaterThanOrEqual(1);
-      expect((await ctx.prisma.sessions.findUniqueOrThrow({ where: { id: session.id } })).status).toBe('COMPLETED');
+      expect((await Session.findOne({ where: { id: session.id }, rejectOnEmpty: true })).status).toBe('COMPLETED');
     } finally {
       ctx.clock.unfreeze();
     }

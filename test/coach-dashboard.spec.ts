@@ -9,6 +9,7 @@ import {
   verifyCoach,
 } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { Attendance, Coach, Payment, Payout, Refund, Session, SportSkill } from '../src/models';
 
 describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH-01/02/03, US-ASSESS-02)', () => {
   let ctx: TestCtx;
@@ -16,9 +17,9 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
   let skills: { code: string; optional: boolean }[] = [];
   beforeAll(async () => {
     ctx = await createTestApp();
-    skills = await ctx.prisma.sport_skills.findMany({
+    skills = await SportSkill.findAll({
+      attributes: ['code', 'optional'],
       where: { sport_code: 'VOLLEYBALL', active: true },
-      select: { code: true, optional: true },
     });
   });
   afterAll(async () => {
@@ -31,7 +32,7 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
   async function setup(extra: any = {}) {
     const coach = await makeVenueCoach(ctx, 'Ravi Kumar');
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const batch = (
       await ctx
         .http()
@@ -85,49 +86,50 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
     const s = await student();
     const p = await pay(s, batch.id, s.playerId);
     // The clock is frozen at the first session, which can fall in the next month: date everything from it
-    const first = await ctx.prisma.sessions.findFirstOrThrow({
+    const first = await Session.findOne({
       where: { batch_id: batch.id },
-      orderBy: { starts_at: 'asc' },
+      order: [['starts_at', 'ASC']],
+      rejectOnEmpty: true,
     });
-    await ctx.prisma.payments.update({ where: { id: p.paymentId }, data: { captured_at: first.starts_at } });
+    await Payment.update({ captured_at: first.starts_at }, { where: { id: p.paymentId } });
     // last month: one payment of 100000 (same coach) so this month is +150%
     const prev = new Date(first.starts_at);
     prev.setUTCMonth(prev.getUTCMonth() - 1, 15);
-    await ctx.prisma.payments.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12).padStart(12, '0'),
-        payer_user_id: s.userId,
-        purpose: 'ENROLMENT',
-        enrolment_id: p.enrolment.id,
-        coach_id: coach.coachId,
-        amount_paise: 100000,
-        status: 'CAPTURED',
-        gateway: 'mock',
-        idempotency_key: key(),
-        captured_at: prev,
-      },
+    await Payment.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12).padStart(12, '0'),
+      payer_user_id: s.userId,
+      purpose: 'ENROLMENT',
+      enrolment_id: p.enrolment.id,
+      coach_id: coach.coachId,
+      amount_paise: 100000,
+      status: 'CAPTURED',
+      gateway: 'mock',
+      idempotency_key: key(),
+      captured_at: prev,
     });
     // a chat enquiry and a scheduled payout
     await ctx.http().post('/v1/chat/threads').set(s.auth).send({ coachId: coach.coachId }).expect(201);
     const sched = new Date(first.starts_at.getTime() + 5 * 86_400_000).toISOString().slice(0, 10);
-    await ctx.prisma.payouts.create({
-      data: {
-        id: '0190a000-0000-7000-8001-' + String(Date.now()).slice(-12).padStart(12, '0'),
-        coach_id: coach.coachId,
-        period_start: new Date('2026-11-01'),
-        period_end: new Date('2026-11-30'),
-        gross_paise: 1,
-        commission_paise: 0,
-        gst_on_commission_paise: 0,
-        refunds_paise: 0,
-        net_paise: 321000,
-        scheduled_for: new Date(`${sched}T00:00:00Z`),
-      },
+    await Payout.create({
+      id: '0190a000-0000-7000-8001-' + String(Date.now()).slice(-12).padStart(12, '0'),
+      coach_id: coach.coachId,
+      period_start: new Date('2026-11-01'),
+      period_end: new Date('2026-11-30'),
+      gross_paise: 1,
+      commission_paise: 0,
+      gst_on_commission_paise: 0,
+      refunds_paise: 0,
+      net_paise: 321000,
+      scheduled_for: new Date(`${sched}T00:00:00Z`),
     });
     ctx.clock.freeze(new Date(first.starts_at.getTime() + 10 * 60_000));
     try {
-      await ctx.prisma.attendance.create({
-        data: { session_id: first.id, player_id: s.playerId, status: 'PRESENT', source: 'QR', marked_at: new Date() },
+      await Attendance.create({
+        session_id: first.id,
+        player_id: s.playerId,
+        status: 'PRESENT',
+        source: 'QR',
+        marked_at: new Date(),
       });
       const r = await ctx.http().get('/v1/coach/dashboard').set(coach.auth).expect(200);
       expectContract(r, '/coach/dashboard', 'get');
@@ -167,20 +169,18 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
 
   it('earnings: gross, 10% commission (after the free window), GST, refunds, net; payouts list', async () => {
     const { coach, batch } = await setup();
-    await ctx.prisma.coaches.update({
-      where: { id: coach.coachId },
-      data: { first_verified_at: new Date(Date.now() - 120 * 86_400_000) },
-    });
+    await Coach.update(
+      { first_verified_at: new Date(Date.now() - 120 * 86_400_000) },
+      { where: { id: coach.coachId } },
+    );
     const s = await student();
     const p = await pay(s, batch.id, s.playerId);
-    await ctx.prisma.refunds.create({
-      data: {
-        id: '0190a000-0000-7000-8002-' + String(Date.now()).slice(-12).padStart(12, '0'),
-        payment_id: p.paymentId,
-        computed_paise: 50000,
-        approved_paise: 50000,
-        status: 'PROCESSED',
-      },
+    await Refund.create({
+      id: '0190a000-0000-7000-8002-' + String(Date.now()).slice(-12).padStart(12, '0'),
+      payment_id: p.paymentId,
+      computed_paise: 50000,
+      approved_paise: 50000,
+      status: 'PROCESSED',
     });
     const r = await ctx.http().get(`/v1/coach/earnings?month=${istMonth()}`).set(coach.auth).expect(200);
     expectContract(r, '/coach/earnings', 'get');
@@ -206,24 +206,22 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
     expect(f.body.commissionFreeUntil).toMatch(/^\d{4}-\d{2}-\d{2}$/);
     // payouts
     const mk = (i: number, status: any, key_: string | null) =>
-      ctx.prisma.payouts.create({
-        data: {
-          id: `0190a000-0000-7000-8003-${String(Date.now() + i)
-            .slice(-12)
-            .padStart(12, '0')}`,
-          coach_id: coach.coachId,
-          period_start: new Date(`2026-0${i}-01`),
-          period_end: new Date(`2026-0${i}-28`),
-          gross_paise: 100,
-          commission_paise: 10,
-          gst_on_commission_paise: 2,
-          refunds_paise: 0,
-          net_paise: 88 * i,
-          status,
-          statement_key: key_,
-          scheduled_for: new Date(`2026-0${i}-28T00:00:00Z`),
-          paid_at: status === 'PAID' ? new Date(`2026-0${i}-28T05:00:00Z`) : null,
-        },
+      Payout.create({
+        id: `0190a000-0000-7000-8003-${String(Date.now() + i)
+          .slice(-12)
+          .padStart(12, '0')}`,
+        coach_id: coach.coachId,
+        period_start: new Date(`2026-0${i}-01`),
+        period_end: new Date(`2026-0${i}-28`),
+        gross_paise: 100,
+        commission_paise: 10,
+        gst_on_commission_paise: 2,
+        refunds_paise: 0,
+        net_paise: 88 * i,
+        status,
+        statement_key: key_,
+        scheduled_for: new Date(`2026-0${i}-28T00:00:00Z`),
+        paid_at: status === 'PAID' ? new Date(`2026-0${i}-28T05:00:00Z`) : null,
       });
     await mk(1, 'PAID', 'statements/s1.pdf');
     await mk(2, 'PENDING', null);
@@ -256,10 +254,7 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
     await enrol(parent, batch.id, kid.id);
     // a trial player on a later session
     const t = await student('Tina');
-    const sessions = await ctx.prisma.sessions.findMany({
-      where: { batch_id: batch.id },
-      orderBy: { starts_at: 'asc' },
-    });
+    const sessions = await Session.findAll({ where: { batch_id: batch.id }, order: [['starts_at', 'ASC']] });
     await ctx
       .http()
       .post('/v1/bookings')
@@ -270,24 +265,22 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
     // attendance in the past (clock moved ahead): adult 1 present 1 absent = 50%
     ctx.clock.freeze(new Date(sessions[3].ends_at.getTime() + 3_600_000));
     try {
-      await ctx.prisma.attendance.createMany({
-        data: [
-          {
-            session_id: sessions[0].id,
-            player_id: adult.playerId,
-            status: 'PRESENT',
-            source: 'COACH',
-            marked_at: new Date(),
-          },
-          {
-            session_id: sessions[1].id,
-            player_id: adult.playerId,
-            status: 'ABSENT',
-            source: 'COACH',
-            marked_at: new Date(),
-          },
-        ],
-      });
+      await Attendance.bulkCreate([
+        {
+          session_id: sessions[0].id,
+          player_id: adult.playerId,
+          status: 'PRESENT',
+          source: 'COACH',
+          marked_at: new Date(),
+        },
+        {
+          session_id: sessions[1].id,
+          player_id: adult.playerId,
+          status: 'ABSENT',
+          source: 'COACH',
+          marked_at: new Date(),
+        },
+      ]);
       const all = await ctx.http().get('/v1/coach/students?limit=2').set(coach.auth).expect(200);
       expectContract(all, '/coach/students', 'get');
       expect(all.body.items).toHaveLength(2);
@@ -331,15 +324,15 @@ describe('coach dashboard, students, assessments due, earnings, payouts (US-DASH
       expectProblem(await ctx.http().get('/v1/coach/students').set(adult.auth), 403, 'FORBIDDEN');
       // assessments due: needs >=4 attended sessions and no assessment this month
       expect((await ctx.http().get('/v1/coach/assessments-due').set(coach.auth).expect(200)).body).toHaveLength(0);
-      await ctx.prisma.attendance.createMany({
-        data: sessions.slice(2, 5).map((x) => ({
+      await Attendance.bulkCreate(
+        sessions.slice(2, 5).map((x) => ({
           session_id: x.id,
           player_id: adult.playerId,
           status: 'PRESENT' as const,
           source: 'COACH' as const,
           marked_at: new Date(),
         })),
-      });
+      );
       const due = await ctx.http().get('/v1/coach/assessments-due').set(coach.auth).expect(200);
       expectContract(due, '/coach/assessments-due', 'get');
       expect(due.body.map((x: any) => x.player.displayName)).toEqual(['Sneha M']);

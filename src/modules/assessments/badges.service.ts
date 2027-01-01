@@ -1,13 +1,22 @@
 import { Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, QueryTypes } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { Clock } from '../../common/clock';
-import { PrismaService } from '../../common/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { Assessment, AssessmentScore, Attendance, Badge, Player, PlayerBadge, Session } from '../../models';
+import { insertNew } from '../../database/insert-new';
 
 /** BR-48 badges: STREAK_10, FIRST_ASSESSMENT, SKILL_UP, SKILL_8 and per-sport skill thresholds (rule.type = SKILL_MIN). */
 @Injectable()
 export class BadgesService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Assessment) private readonly assessmentModel: typeof Assessment,
+    @InjectModel(Attendance) private readonly attendanceModel: typeof Attendance,
+    @InjectModel(Badge) private readonly badgeModel: typeof Badge,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(PlayerBadge) private readonly playerBadgeModel: typeof PlayerBadge,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly notifications: NotificationsService,
   ) {}
@@ -26,17 +35,25 @@ export class BadgesService {
 
   async evaluate(playerId: string, sportCode: string): Promise<string[]> {
     const [all, owned, assessments, att] = await Promise.all([
-      this.prisma.badges.findMany({ where: { OR: [{ sport_code: null }, { sport_code: sportCode }] } }),
-      this.prisma.player_badges.findMany({ where: { player_id: playerId }, select: { badge_code: true } }),
-      this.prisma.assessments.findMany({
+      this.badgeModel.findAll({ where: { [Op.or]: [{ sport_code: null }, { sport_code: sportCode }] } }),
+      this.playerBadgeModel.findAll({ attributes: ['badge_code'], where: { player_id: playerId } }),
+      this.assessmentModel.findAll({
         where: { player_id: playerId, sport_code: sportCode },
-        orderBy: [{ period_month: 'asc' }, { updated_at: 'asc' }],
-        include: { assessment_scores: true },
+        include: [{ model: AssessmentScore, as: 'assessment_scores', separate: true }],
+        order: [
+          ['period_month', 'ASC'],
+          ['updated_at', 'ASC'],
+        ],
       }),
-      this.prisma.attendance.findMany({
-        where: { player_id: playerId, sessions: { sport_code: sportCode, status: { not: 'CANCELLED' } } },
-        orderBy: { sessions: { starts_at: 'asc' } },
-        select: { status: true },
+      this.attendanceModel.findAll({
+        attributes: ['status'],
+        where: {
+          player_id: playerId,
+          '$sessions.sport_code$': sportCode,
+          '$sessions.status$': { [Op.ne]: 'CANCELLED' },
+        },
+        include: [{ model: Session, as: 'sessions', attributes: [] }],
+        order: [[{ model: Session, as: 'sessions' }, 'starts_at', 'ASC']],
       }),
     ]);
     const have = new Set(owned.map((o) => o.badge_code));
@@ -62,14 +79,13 @@ export class BadgesService {
     const fresh = [...earned].filter((c) => known.has(c) && !have.has(c));
     if (!fresh.length) return [];
     const now = this.clock.now();
-    const owner = (await this.prisma.players.findUnique({ where: { id: playerId } }))?.owner_user_id;
+    const owner = (await this.playerModel.findOne({ where: { id: playerId } }))?.owner_user_id;
     const created: string[] = [];
     for (const code of fresh) {
-      const r = await this.prisma.player_badges.createMany({
-        data: [{ player_id: playerId, badge_code: code, sport_code: sportCode, awarded_at: now }],
-        skipDuplicates: true,
-      });
-      if (r.count && owner) {
+      const added = await insertNew(this.playerBadgeModel, [
+        { player_id: playerId, badge_code: code, sport_code: sportCode, awarded_at: now },
+      ]);
+      if (added && owner) {
         created.push(code);
         const label = all.find((b) => b.code === code)!.label;
         await this.notifications
@@ -89,9 +105,12 @@ export class BadgesService {
   /** nightly job: streaks need no assessment, so sweep every player with attendance in the last 40 days */
   async nightly() {
     const since = new Date(this.clock.now().getTime() - 40 * 86_400_000);
-    const rows = await this.prisma.$queryRaw<{ player_id: string; sport_code: string }[]>`
+    const rows = await this.sequelize.query<{ player_id: string; sport_code: string }>(
+      `
       SELECT DISTINCT a.player_id, s.sport_code FROM attendance a JOIN sessions s ON s.id = a.session_id
-      WHERE a.status = 'PRESENT' AND s.starts_at >= ${since}`;
+      WHERE a.status = 'PRESENT' AND s.starts_at >= $1`,
+      { bind: [since], type: QueryTypes.SELECT },
+    );
     let n = 0;
     for (const r of rows) n += (await this.evaluate(r.player_id, r.sport_code)).length;
     return n;

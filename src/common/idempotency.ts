@@ -2,9 +2,11 @@ import { CallHandler, ExecutionContext, Injectable, NestInterceptor, SetMetadata
 import { Reflector } from '@nestjs/core';
 import { createHash } from 'crypto';
 import { Observable, from, mergeMap, catchError, throwError, of } from 'rxjs';
+import { InjectModel } from '@nestjs/sequelize';
 import { Clock } from './clock';
 import { AppError } from './problem';
-import { PrismaService } from './prisma.service';
+import { IdempotencyKey } from '../models';
+import { insertNew } from '../database/insert-new';
 
 export const IDEMPOTENT = 'idempotent';
 /** Mark a POST that creates money movements, bookings, attendance or assessments. Header `Idempotency-Key` is then required. */
@@ -31,7 +33,7 @@ function stableStringify(v: any): string {
 export class IdempotencyInterceptor implements NestInterceptor {
   constructor(
     private readonly reflector: Reflector,
-    private readonly prisma: PrismaService,
+    @InjectModel(IdempotencyKey) private readonly idempotencyKeyModel: typeof IdempotencyKey,
     private readonly clock: Clock,
   ) {}
 
@@ -63,7 +65,7 @@ export class IdempotencyInterceptor implements NestInterceptor {
         return next.handle().pipe(
           mergeMap((body) => from(this.store(key, res.statusCode, body).then(() => body))),
           catchError((err) =>
-            from(this.prisma.idempotency_keys.deleteMany({ where: { key } }).catch(() => undefined)).pipe(
+            from(this.idempotencyKeyModel.destroy({ where: { key } }).catch(() => undefined)).pipe(
               mergeMap(() => throwError(() => err)),
             ),
           ),
@@ -75,15 +77,14 @@ export class IdempotencyInterceptor implements NestInterceptor {
   /** Returns a stored response to replay, or null when this request now owns the key. */
   private async claim(key: string, userId: string, hash: string): Promise<{ status: number; body: any } | null> {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const inserted = await this.prisma.idempotency_keys.createMany({
-        data: [{ key, user_id: userId, request_hash: hash, created_at: this.clock.now() }],
-        skipDuplicates: true,
-      });
-      if (inserted.count === 1) return null;
-      const row = await this.prisma.idempotency_keys.findUnique({ where: { key } });
+      const inserted = await insertNew(this.idempotencyKeyModel, [
+        { key, user_id: userId, request_hash: hash, created_at: this.clock.now() },
+      ]);
+      if (inserted === 1) return null;
+      const row = await this.idempotencyKeyModel.findOne({ where: { key } });
       if (!row) continue; // released between calls
       if (this.clock.now().getTime() - row.created_at.getTime() > TTL_MS) {
-        await this.prisma.idempotency_keys.deleteMany({ where: { key, created_at: row.created_at } });
+        await this.idempotencyKeyModel.destroy({ where: { key, created_at: row.created_at } });
         continue;
       }
       if (row.request_hash !== hash)
@@ -96,9 +97,9 @@ export class IdempotencyInterceptor implements NestInterceptor {
   }
 
   private async store(key: string, status: number, body: any) {
-    await this.prisma.idempotency_keys.update({
-      where: { key },
-      data: { response_status: status, response_body: body === undefined ? {} : body },
-    });
+    await this.idempotencyKeyModel.update(
+      { response_status: status, response_body: body === undefined ? {} : body },
+      { where: { key } },
+    );
   }
 }

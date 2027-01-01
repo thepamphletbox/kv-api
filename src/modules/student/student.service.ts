@@ -1,16 +1,38 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, fn, col } from 'sequelize';
 import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { buildPage, parsePage } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { seatsLeft } from '../../domain/seats';
 import { EnrolmentsService } from '../enrolments/enrolments.service';
 import { SearchService } from '../search/search.service';
 import { dateStr } from '../me/presenters';
+import {
+  Assessment,
+  AssessmentScore,
+  Attendance,
+  Batch,
+  Booking,
+  City,
+  Coach,
+  CoachScore,
+  CoachSport,
+  Enrolment,
+  Favourite,
+  Player,
+  PlayerSport,
+  Review,
+  Session,
+  SessionParticipant,
+  SportSkill,
+  User,
+  Venue,
+} from '../../models';
 
 const LIVE = ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'OFFERED'] as const;
 const sessionsQuery = z.object({ tab: z.enum(['UPCOMING', 'PAST']), playerId: z.string().uuid().optional() });
@@ -26,7 +48,18 @@ const initials = (n: string) =>
 @Injectable()
 export class StudentService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Assessment) private readonly assessmentModel: typeof Assessment,
+    @InjectModel(Batch) private readonly batchModel: typeof Batch,
+    @InjectModel(City) private readonly cityModel: typeof City,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(CoachScore) private readonly coachScoreModel: typeof CoachScore,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Favourite) private readonly favouriteModel: typeof Favourite,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(Review) private readonly reviewModel: typeof Review,
+    @InjectModel(SessionParticipant) private readonly sessionParticipantModel: typeof SessionParticipant,
+    @InjectModel(SportSkill) private readonly sportSkillModel: typeof SportSkill,
+    @InjectModel(User) private readonly userModel: typeof User,
     private readonly clock: Clock,
     private readonly search: SearchService,
     private readonly enrolments: EnrolmentsService,
@@ -46,9 +79,9 @@ export class StudentService {
   async sessions(user: AuthUser, query: Record<string, any>) {
     const q = parse(sessionsQuery, query);
     const { limit, cursor } = parsePage(query);
-    const mine = await this.prisma.players.findMany({
+    const mine = await this.playerModel.findAll({
+      attributes: ['id'],
       where: { owner_user_id: user.id, deleted_at: null },
-      select: { id: true },
     });
     const ids = mine.map((p) => p.id);
     if (q.playerId && !ids.includes(q.playerId)) throw new AppError('NOT_FOUND', 'Player not found', 404);
@@ -57,35 +90,44 @@ export class StudentService {
     const keyset = cursor?.t
       ? upcoming
         ? {
-            OR: [
-              { sessions: { starts_at: { gt: new Date(cursor.t) } } },
-              { sessions: { starts_at: new Date(cursor.t) }, session_id: { gt: String(cursor.s) } },
+            [Op.or]: [
+              { '$sessions.starts_at$': { [Op.gt]: new Date(cursor.t) } },
+              { '$sessions.starts_at$': new Date(cursor.t), session_id: { [Op.gt]: String(cursor.s) } },
             ],
           }
         : {
-            OR: [
-              { sessions: { starts_at: { lt: new Date(cursor.t) } } },
-              { sessions: { starts_at: new Date(cursor.t) }, session_id: { lt: String(cursor.s) } },
+            [Op.or]: [
+              { '$sessions.starts_at$': { [Op.lt]: new Date(cursor.t) } },
+              { '$sessions.starts_at$': new Date(cursor.t), session_id: { [Op.lt]: String(cursor.s) } },
             ],
           }
       : {};
-    const rows = await this.prisma.session_participants.findMany({
+    const rows = await this.sessionParticipantModel.findAll({
       where: {
-        player_id: q.playerId ?? { in: ids },
-        sessions: upcoming ? { ends_at: { gt: now } } : { ends_at: { lte: now } },
+        player_id: q.playerId ?? { [Op.in]: ids },
+        ...(upcoming ? { '$sessions.ends_at$': { [Op.gt]: now } } : { '$sessions.ends_at$': { [Op.lte]: now } }),
         ...keyset,
-      } as any,
-      include: {
-        players: true,
-        bookings: true,
-        sessions: { include: { venues: true, batches: true, coaches: true, attendance: true } },
       },
-      orderBy: [
-        { sessions: { starts_at: upcoming ? 'asc' : 'desc' } },
-        { session_id: upcoming ? 'asc' : 'desc' },
-        { player_id: 'asc' },
+      include: [
+        { model: Player, as: 'players' },
+        { model: Booking, as: 'bookings' },
+        {
+          model: Session,
+          as: 'sessions',
+          include: [
+            { model: Venue, as: 'venues' },
+            { model: Batch, as: 'batches' },
+            { model: Coach, as: 'coaches' },
+            { model: Attendance, as: 'attendance', separate: true },
+          ],
+        },
       ],
-      take: limit + 1,
+      order: [
+        [{ model: Session, as: 'sessions' }, 'starts_at', upcoming ? 'asc' : 'desc'],
+        ['session_id', upcoming ? 'asc' : 'desc'],
+        ['player_id', 'ASC'],
+      ],
+      limit: limit + 1,
     });
     const page = buildPage(rows, limit, (r) => ({ t: r.sessions.starts_at.toISOString(), s: r.session_id }));
     return { items: await Promise.all(page.items.map((r) => this.sessionItem(r, now))), nextCursor: page.nextCursor };
@@ -123,27 +165,47 @@ export class StudentService {
   // ---------- /me/home ----------
   async home(user: AuthUser) {
     const now = this.clock.now();
-    const players = await this.prisma.players.findMany({
+    const players = await this.playerModel.findAll({
       where: { owner_user_id: user.id, deleted_at: null },
-      include: { player_sports: true },
-      orderBy: [{ is_self: 'desc' }, { created_at: 'asc' }],
+      include: [{ model: PlayerSport, as: 'player_sports', separate: true }],
+      order: [
+        ['is_self', 'DESC'],
+        ['created_at', 'ASC'],
+      ],
     });
     const ids = players.map((p) => p.id);
     const next = ids.length
-      ? await this.prisma.session_participants.findFirst({
-          where: { player_id: { in: ids }, sessions: { ends_at: { gt: now }, status: 'SCHEDULED' } },
-          include: {
-            players: true,
-            bookings: true,
-            sessions: { include: { venues: true, batches: true, coaches: true, attendance: true } },
+      ? await this.sessionParticipantModel.findOne({
+          where: {
+            player_id: { [Op.in]: ids },
+            '$sessions.ends_at$': { [Op.gt]: now },
+            '$sessions.status$': 'SCHEDULED',
           },
-          orderBy: [{ sessions: { starts_at: 'asc' } }, { session_id: 'asc' }],
+          include: [
+            { model: Player, as: 'players' },
+            { model: Booking, as: 'bookings' },
+            {
+              model: Session,
+              as: 'sessions',
+              include: [
+                { model: Venue, as: 'venues' },
+                { model: Batch, as: 'batches' },
+                { model: Coach, as: 'coaches' },
+                { model: Attendance, as: 'attendance', separate: true },
+              ],
+            },
+          ],
+          order: [
+            [{ model: Session, as: 'sessions' }, 'starts_at', 'ASC'],
+            ['session_id', 'ASC'],
+          ],
         })
       : null;
     const enrolSports = ids.length
-      ? await this.prisma.enrolments.findMany({
-          where: { player_id: { in: ids }, status: { in: [...LIVE] } },
-          select: { batches: { select: { sport_code: true } } },
+      ? await this.enrolmentModel.findAll({
+          attributes: [],
+          where: { player_id: { [Op.in]: ids }, status: { [Op.in]: [...LIVE] } },
+          include: [{ model: Batch, as: 'batches', attributes: ['sport_code'] }],
         })
       : [];
     const sports = [
@@ -153,17 +215,20 @@ export class StudentService {
       ]),
     ];
     const assess = ids.length
-      ? await this.prisma.assessments.findFirst({
-          where: { player_id: { in: ids } },
-          orderBy: { created_at: 'desc' },
-          include: { assessment_scores: true, coaches: true },
+      ? await this.assessmentModel.findOne({
+          where: { player_id: { [Op.in]: ids } },
+          include: [
+            { model: AssessmentScore, as: 'assessment_scores', separate: true },
+            { model: Coach, as: 'coaches' },
+          ],
+          order: [['created_at', 'DESC']],
         })
       : null;
     const renewals = ids.length
-      ? await this.prisma.enrolments.findMany({
-          where: { player_id: { in: ids }, status: 'RENEWAL_DUE' },
-          select: { id: true },
-          orderBy: { cycle_end: 'asc' },
+      ? await this.enrolmentModel.findAll({
+          attributes: ['id'],
+          where: { player_id: { [Op.in]: ids }, status: 'RENEWAL_DUE' },
+          order: [['cycle_end', 'ASC']],
         })
       : [];
     return {
@@ -176,17 +241,17 @@ export class StudentService {
   }
 
   private async assessmentDto(a: any) {
-    const skills = await this.prisma.sport_skills.findMany({ where: { sport_code: a.sport_code } });
+    const skills = await this.sportSkillModel.findAll({ where: { sport_code: a.sport_code } });
     const label = new Map(skills.map((k) => [k.code, k.label]));
-    const prev = await this.prisma.assessments.findFirst({
+    const prev = await this.assessmentModel.findOne({
       where: {
         player_id: a.player_id,
         sport_code: a.sport_code,
         coach_id: a.coach_id,
-        period_month: { lt: a.period_month },
+        period_month: { [Op.lt]: a.period_month },
       },
-      orderBy: { period_month: 'desc' },
-      include: { assessment_scores: true },
+      include: [{ model: AssessmentScore, as: 'assessment_scores', separate: true }],
+      order: [['period_month', 'DESC']],
     });
     return {
       id: a.id,
@@ -210,11 +275,11 @@ export class StudentService {
   }
 
   private async cityOf(userId: string) {
-    const u = await this.prisma.users.findUnique({ where: { id: userId }, include: { cities: true } });
+    const u = await this.userModel.findOne({ where: { id: userId }, include: [{ model: City, as: 'cities' }] });
     return (
       u?.cities ??
-      (await this.prisma.cities.findFirst({ where: { is_active: true, name: 'Kochi' } })) ??
-      (await this.prisma.cities.findFirst({ where: { is_active: true }, orderBy: { name: 'asc' } }))
+      (await this.cityModel.findOne({ where: { is_active: true, name: 'Kochi' } })) ??
+      (await this.cityModel.findOne({ where: { is_active: true }, order: [['name', 'ASC']] }))
     ); // Kochi is the default city
   }
 
@@ -231,10 +296,7 @@ export class StudentService {
 
   // ---------- favourites ----------
   async listFavourites(user: AuthUser) {
-    const favs = await this.prisma.favourites.findMany({
-      where: { user_id: user.id },
-      orderBy: { created_at: 'desc' },
-    });
+    const favs = await this.favouriteModel.findAll({ where: { user_id: user.id }, order: [['created_at', 'DESC']] });
     if (!favs.length) return [];
     const city = await this.cityOf(user.id);
     const coachIds = favs.map((f) => f.coach_id);
@@ -256,22 +318,27 @@ export class StudentService {
 
   /** A saved coach with nothing bookable right now (or outside the radius) still shows as a card. */
   private async fallbackCard(coachId: string) {
-    const c = await this.prisma.coaches.findUniqueOrThrow({
+    const c = await this.coachModel.findOne({
       where: { id: coachId },
-      include: { coach_sports: true, venues: { include: { cities: true }, take: 3 } },
+      include: [
+        { model: CoachSport, as: 'coach_sports', separate: true },
+        { model: Venue, as: 'venues', separate: true, include: [{ model: City, as: 'cities' }], limit: 3 },
+      ],
+      rejectOnEmpty: true,
     });
     const sport = c.coach_sports.find((s) => s.status === 'VERIFIED') ?? c.coach_sports[0];
     const rating = sport
-      ? await this.prisma.reviews.aggregate({
+      ? ((await this.reviewModel.findOne({
+          attributes: [
+            [fn('AVG', col('stars')), 'avg'],
+            [fn('COUNT', col('*')), 'n'],
+          ],
           where: { coach_id: coachId, sport_code: sport.sport_code, status: 'PUBLISHED' },
-          _avg: { stars: true },
-          _count: true,
-        })
+          raw: true,
+        })) as unknown as { avg: number | null; n: number })
       : null;
     const score = sport
-      ? await this.prisma.coach_scores.findUnique({
-          where: { coach_id_sport_code: { coach_id: coachId, sport_code: sport.sport_code } },
-        })
+      ? await this.coachScoreModel.findOne({ where: { coach_id: coachId, sport_code: sport.sport_code } })
       : null;
     const v = c.venues[0];
     return {
@@ -285,8 +352,8 @@ export class StudentService {
       yearsCoaching: sport?.years_coaching ?? 0,
       area: v ? (v.area ? `${v.area}, ${v.cities.name}` : v.cities.name) : '',
       distanceKm: 0,
-      ratingAvg: rating?._avg.stars != null ? Math.round(Number(rating._avg.stars) * 10) / 10 : null,
-      reviewCount: rating?._count ?? 0,
+      ratingAvg: rating?.avg != null ? Math.round(rating.avg * 10) / 10 : null,
+      reviewCount: rating?.n ?? 0,
       coachScore: score?.score ?? null,
       fromFeePaise: 0,
       feeUnit: 'MONTH',
@@ -298,18 +365,18 @@ export class StudentService {
 
   async saveFavourite(user: AuthUser, coachId: string, body: unknown) {
     const b = parse(favBody, body ?? {}) ?? {};
-    const coach = await this.prisma.coaches.findUnique({ where: { id: coachId } });
+    const coach = await this.coachModel.findOne({ where: { id: coachId } });
     if (!coach) throw new AppError('NOT_FOUND', 'Coach not found', 404);
     const alert: string | null | undefined = b.seatAlertBatchId;
     if (alert) {
-      const batch = await this.prisma.batches.findUnique({ where: { id: alert } });
+      const batch = await this.batchModel.findOne({ where: { id: alert } });
       if (!batch || batch.coach_id !== coachId || batch.status !== 'ACTIVE')
         throw new AppError('VALIDATION_FAILED', 'Batch not found for this coach', 422, [
           { field: 'seatAlertBatchId', message: 'unknown or inactive batch for this coach' },
         ]);
-      const rows = await this.prisma.enrolments.findMany({
-        where: { batch_id: alert, status: { in: [...LIVE] } },
-        select: { status: true, hold_expires_at: true },
+      const rows = await this.enrolmentModel.findAll({
+        attributes: ['status', 'hold_expires_at'],
+        where: { batch_id: alert, status: { [Op.in]: [...LIVE] } },
       });
       if (
         seatsLeft(
@@ -323,14 +390,15 @@ export class StudentService {
         ]);
       }
     }
-    await this.prisma.favourites.upsert({
-      where: { user_id_coach_id: { user_id: user.id, coach_id: coachId } },
-      update: alert === undefined ? {} : { seat_alert_batch_id: alert },
-      create: { user_id: user.id, coach_id: coachId, seat_alert_batch_id: alert ?? null, created_at: this.clock.now() },
-    });
+    await this.favouriteModel.bulkCreate(
+      [{ user_id: user.id, coach_id: coachId, seat_alert_batch_id: alert ?? null, created_at: this.clock.now() }],
+      alert === undefined
+        ? { ignoreDuplicates: true }
+        : { updateOnDuplicate: ['seat_alert_batch_id'], conflictAttributes: ['user_id', 'coach_id'] },
+    );
   }
 
   async removeFavourite(user: AuthUser, coachId: string) {
-    await this.prisma.favourites.deleteMany({ where: { user_id: user.id, coach_id: coachId } });
+    await this.favouriteModel.destroy({ where: { user_id: user.id, coach_id: coachId } });
   }
 }

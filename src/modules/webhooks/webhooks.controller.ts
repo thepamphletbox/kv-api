@@ -1,15 +1,16 @@
 import { Controller, ForbiddenException, Headers, HttpCode, NotFoundException, Param, Post, Req } from '@nestjs/common';
+import { InjectModel } from '@nestjs/sequelize';
 import { Public } from '../../common/auth';
 import { env } from '../../common/env';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { KycService } from './kyc.service';
+import { User } from '../../models';
 
 @Controller()
 export class WebhooksController {
   constructor(
     private readonly kyc: KycService,
-    private readonly prisma: PrismaService,
+    @InjectModel(User) private readonly userModel: typeof User,
   ) {}
 
   @Public()
@@ -27,7 +28,7 @@ export class WebhooksController {
   async devKyc(@Param('ref') ref: string, @Param('result') result: string) {
     if (env.isProd || env.adapterMode !== 'mock') throw new NotFoundException();
     if (result !== 'pass' && result !== 'fail') throw new ForbiddenException('result must be pass|fail');
-    if (!(await this.prisma.users.findFirst({ where: { kyc_ref: ref } })))
+    if (!(await this.userModel.findOne({ where: { kyc_ref: ref } })))
       throw new AppError('NOT_FOUND', 'Unknown KYC ref', 404);
     await this.kyc.apply(ref, result === 'pass' ? 'PASSED' : 'FAILED');
     return { ok: true };

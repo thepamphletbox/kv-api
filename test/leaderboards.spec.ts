@@ -11,6 +11,7 @@ import {
 import { expectContract, expectProblem } from './support/contract';
 import { newId } from '../src/common/ids';
 import { LeaderboardsService } from '../src/modules/scores/leaderboards.service';
+import { Academy, City, Coach, CoachScore, Enrolment, Player, PlayerRating, Review, User, Venue } from '../src/models';
 
 describe('leaderboards: live boards, privacy, snapshots and rank change (BR-21, BR-23, BR-24)', () => {
   let ctx: TestCtx;
@@ -23,14 +24,12 @@ describe('leaderboards: live boards, privacy, snapshots and rank change (BR-21, 
   });
   const key = () => `lb-key-${Date.now()}-${n++}`;
   const newCity = (tag: string) =>
-    ctx.prisma.cities.create({
-      data: {
-        id: newId(),
-        name: `LB ${tag} ${Date.now()}${n++}`,
-        state: `LBState ${tag} ${Date.now()}${n++}`,
-        lat: 10,
-        lng: 76,
-      },
+    City.create({
+      id: newId(),
+      name: `LB ${tag} ${Date.now()}${n++}`,
+      state: `LBState ${tag} ${Date.now()}${n++}`,
+      lat: 10,
+      lng: 76,
     });
   const board = (who: any, qs: string) => ctx.http().get(`/v1/leaderboards?${qs}`).set(who.auth);
 
@@ -43,8 +42,8 @@ describe('leaderboards: live boards, privacy, snapshots and rank change (BR-21, 
       .send({ role: 'STUDENT', selfPlayer: { firstName: first, lastName: 'Rao', dob, gender } })
       .expect(201);
     const pid = me.body.players[0].id as string;
-    await ctx.prisma.players.update({ where: { id: pid }, data: { city_id: city.id } });
-    await ctx.prisma.player_ratings.create({ data: { player_id: pid, sport_code: 'VOLLEYBALL', rating } });
+    await Player.update({ city_id: city.id }, { where: { id: pid } });
+    await PlayerRating.create({ player_id: pid, sport_code: 'VOLLEYBALL', rating });
     return { ...s, playerId: pid };
   }
 
@@ -66,8 +65,8 @@ describe('leaderboards: live boards, privacy, snapshots and rank change (BR-21, 
       [kidPrivate, 1400],
       [kidPublic, 1100],
     ] as const) {
-      await ctx.prisma.players.update({ where: { id: k.id }, data: { city_id: city.id } });
-      await ctx.prisma.player_ratings.create({ data: { player_id: k.id, sport_code: 'VOLLEYBALL', rating: r } });
+      await Player.update({ city_id: city.id }, { where: { id: k.id } });
+      await PlayerRating.create({ player_id: k.id, sport_code: 'VOLLEYBALL', rating: r });
     }
     const q = `type=PROGRESS&sportCode=VOLLEYBALL&scope=CITY&cityId=${city.id}`;
     const r = await board(a, q).expect(200);
@@ -104,7 +103,7 @@ describe('leaderboards: live boards, privacy, snapshots and rank change (BR-21, 
       (
         await board(
           a,
-          `type=PROGRESS&sportCode=VOLLEYBALL&scope=STATE&state=${encodeURIComponent((await ctx.prisma.cities.findUniqueOrThrow({ where: { id: city.id } })).state)}`,
+          `type=PROGRESS&sportCode=VOLLEYBALL&scope=STATE&state=${encodeURIComponent((await City.findOne({ where: { id: city.id }, rejectOnEmpty: true })).state)}`,
         )
       ).body.items,
     ).toHaveLength(5);
@@ -112,10 +111,7 @@ describe('leaderboards: live boards, privacy, snapshots and rank change (BR-21, 
     // snapshot, then b overtakes a: rankChange compares with the snapshot
     expect((await board(a, q)).body.items.every((x: any) => x.rankChange === 0 && x.ratingChange === null)).toBe(true); // no snapshot yet (CC-30)
     expect(await ctx.app.get(LeaderboardsService).snapshotAll({ sportCode: 'VOLLEYBALL' })).toBeGreaterThan(0);
-    await ctx.prisma.player_ratings.update({
-      where: { player_id_sport_code: { player_id: b.playerId, sport_code: 'VOLLEYBALL' } },
-      data: { rating: 1350 },
-    });
+    await PlayerRating.update({ rating: 1350 }, { where: { player_id: b.playerId, sport_code: 'VOLLEYBALL' } });
     const after = (await board(a, q)).body;
     expect(after.items.map((x: any) => [x.rank, x.rankChange])).toEqual([
       [1, 0],
@@ -154,21 +150,19 @@ describe('leaderboards: live boards, privacy, snapshots and rank change (BR-21, 
     const viewer = await login(ctx);
     const mkCoach = async (score: number, students: number, reviews: number, verified = true) => {
       const c = await makeVenueCoach(ctx, `Coach ${score}`);
-      await ctx.prisma.venues.update({ where: { id: c.venueId }, data: { city_id: city.id } });
+      await Venue.update({ city_id: city.id }, { where: { id: c.venueId } });
       if (verified) await verifyCoach(ctx, c.coachId);
-      await ctx.prisma.coach_scores.create({
-        data: {
-          coach_id: c.coachId,
-          sport_code: 'VOLLEYBALL',
-          score,
-          r_reviews: 0.5,
-          r_retention: 0.5,
-          r_improvement: 0.5,
-          r_verification: 0.5,
-          r_responsiveness: 0.5,
-          review_count: reviews,
-          active_students: students,
-        },
+      await CoachScore.create({
+        coach_id: c.coachId,
+        sport_code: 'VOLLEYBALL',
+        score,
+        r_reviews: 0.5,
+        r_retention: 0.5,
+        r_improvement: 0.5,
+        r_verification: 0.5,
+        r_responsiveness: 0.5,
+        review_count: reviews,
+        active_students: students,
       });
       const batch = (
         await ctx
@@ -179,41 +173,35 @@ describe('leaderboards: live boards, privacy, snapshots and rank change (BR-21, 
           .expect(201)
       ).body;
       const owner = await login(ctx);
-      const ownerId = (await ctx.prisma.users.findFirstOrThrow({ where: { phone_e164: `+91${owner.phone}` } })).id;
+      const ownerId = (await User.findOne({ where: { phone_e164: `+91${owner.phone}` }, rejectOnEmpty: true })).id;
       for (let i = 0; i < Math.max(students, reviews); i++) {
-        const pl = await ctx.prisma.players.create({
-          data: {
-            id: newId(),
-            owner_user_id: ownerId,
-            is_self: false,
-            first_name: 'K',
-            last_name: `S${i}`,
-            dob: new Date('2000-01-01'),
-            gender: 'MALE',
-          },
+        const pl = await Player.create({
+          id: newId(),
+          owner_user_id: ownerId,
+          is_self: false,
+          first_name: 'K',
+          last_name: `S${i}`,
+          dob: new Date('2000-01-01'),
+          gender: 'MALE',
         });
-        const enr = await ctx.prisma.enrolments.create({
-          data: {
-            id: newId(),
-            batch_id: batch.id,
-            player_id: pl.id,
-            enrolled_by_user_id: ownerId,
-            status: i < students ? 'ACTIVE' : 'CANCELLED',
-            plan: 'MONTHLY',
-          },
+        const enr = await Enrolment.create({
+          id: newId(),
+          batch_id: batch.id,
+          player_id: pl.id,
+          enrolled_by_user_id: ownerId,
+          status: i < students ? 'ACTIVE' : 'CANCELLED',
+          plan: 'MONTHLY',
         });
         if (i < reviews)
-          await ctx.prisma.reviews.create({
-            data: {
-              id: newId(),
-              coach_id: c.coachId,
-              sport_code: 'VOLLEYBALL',
-              player_id: pl.id,
-              author_user_id: ownerId,
-              enrolment_id: enr.id,
-              stars: 5,
-              editable_until: new Date(),
-            },
+          await Review.create({
+            id: newId(),
+            coach_id: c.coachId,
+            sport_code: 'VOLLEYBALL',
+            player_id: pl.id,
+            author_user_id: ownerId,
+            enrolment_id: enr.id,
+            stars: 5,
+            editable_until: new Date(),
           });
       }
       return c;
@@ -234,15 +222,13 @@ describe('leaderboards: live boards, privacy, snapshots and rank change (BR-21, 
     expect((await board(viewer, `type=COACH&sportCode=VOLLEYBALL&scope=CITY&cityId=${city.id}`)).body.me).toBeNull();
     // academy of both coaches: mean score, needs 2 coaches
     const owner = await login(ctx);
-    const ownerId = (await ctx.prisma.users.findFirstOrThrow({ where: { phone_e164: `+91${owner.phone}` } })).id;
-    const ac = await ctx.prisma.academies.create({
-      data: { id: newId(), name: 'Hoop Academy', admin_user_id: ownerId, city_id: city.id },
-    });
-    await ctx.prisma.coaches.update({ where: { id: top.coachId }, data: { academy_id: ac.id } });
+    const ownerId = (await User.findOne({ where: { phone_e164: `+91${owner.phone}` }, rejectOnEmpty: true })).id;
+    const ac = await Academy.create({ id: newId(), name: 'Hoop Academy', admin_user_id: ownerId, city_id: city.id });
+    await Coach.update({ academy_id: ac.id }, { where: { id: top.coachId } });
     expect(
       (await board(viewer, `type=ACADEMY&sportCode=VOLLEYBALL&scope=CITY&cityId=${city.id}`)).body.items,
     ).toHaveLength(0);
-    await ctx.prisma.coaches.update({ where: { id: mid.coachId }, data: { academy_id: ac.id } });
+    await Coach.update({ academy_id: ac.id }, { where: { id: mid.coachId } });
     const a = await board(owner, `type=ACADEMY&sportCode=VOLLEYBALL&scope=CITY&cityId=${city.id}`).expect(200);
     expect(a.body.items).toEqual([
       expect.objectContaining({ rank: 1, displayName: 'Hoop Academy', score: 850, subtitle: '2 coaches', isMe: true }),
