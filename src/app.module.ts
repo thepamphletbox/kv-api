@@ -7,7 +7,6 @@ import { RateLimitGuard } from './common/rate-limit';
 import { Clock } from './common/clock';
 import { IdempotencyInterceptor } from './common/idempotency';
 import { ProblemFilter } from './common/problem';
-import { PrismaService } from './common/prisma.service';
 import { RedisService } from './common/redis.service';
 import { QueueService } from './jobs/queues';
 import { TelemetryLifecycle } from './telemetry/telemetry.lifecycle';
@@ -40,16 +39,18 @@ import { HealthController } from './modules/health/health.controller';
 import { MeModule } from './modules/me/me.module';
 import { TeensModule } from './modules/teens/teens.module';
 import { ReferenceModule } from './modules/reference/reference.module';
+import { DatabaseModule } from './database/database.module';
 
 @Global()
 @Module({
-  providers: [PrismaService, RedisService, Clock, AppConfig, QueueService, TelemetryLifecycle],
-  exports: [PrismaService, RedisService, Clock, AppConfig, QueueService],
+  providers: [RedisService, Clock, AppConfig, QueueService, TelemetryLifecycle],
+  exports: [RedisService, Clock, AppConfig, QueueService],
 })
 class CoreModule {}
 
 @Module({
   imports: [
+    DatabaseModule,
     CoreModule,
     ProviderModule,
     NotificationsModule,

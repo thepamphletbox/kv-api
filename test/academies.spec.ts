@@ -2,6 +2,7 @@ import { batchBody, createTestApp, firstCity, login, makeVenueCoach, TestCtx, ve
 import { expectContract, expectProblem } from './support/contract';
 import { newId } from '../src/common/ids';
 import { PayoutsService } from '../src/modules/payments/payouts.service';
+import { Academy, AcademyInvite, Coach, Enrolment, Notification, Payout, User } from '../src/models';
 
 describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy earnings and payouts', () => {
   let ctx: TestCtx;
@@ -15,7 +16,7 @@ describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy 
   });
   const key = () => `ac-key-${Date.now()}-${n++}`;
   const phoneOf = async (userId: string) =>
-    (await ctx.prisma.users.findUniqueOrThrow({ where: { id: userId } })).phone_e164.replace('+91', '');
+    (await User.findOne({ where: { id: userId }, rejectOnEmpty: true })).phone_e164.replace('+91', '');
 
   async function academy(name = 'Smash Academy') {
     const admin = await login(ctx);
@@ -36,7 +37,7 @@ describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy 
         (
           await login(
             ctx,
-            await phoneOf((await ctx.prisma.academies.findUniqueOrThrow({ where: { id: a.id } })).admin_user_id),
+            await phoneOf((await Academy.findOne({ where: { id: a.id }, rejectOnEmpty: true })).admin_user_id),
           )
         ).auth,
       )
@@ -98,7 +99,7 @@ describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy 
     expect(
       (await ctx.http().post(`/v1/academies/${a.id}/invites`).set(admin.auth).send({ phone }).expect(201)).body.id,
     ).toBe(inv.body.id); // same pending invite
-    expect(await ctx.prisma.notifications.count({ where: { user_id: coach.userId, event: 'ACADEMY_INVITE' } })).toBe(1);
+    expect(await Notification.count({ where: { user_id: coach.userId, event: 'ACADEMY_INVITE' } })).toBe(1);
     const list = await ctx.http().get('/v1/coach/academy-invites').set(coach.auth).expect(200);
     expectContract(list, '/coach/academy-invites', 'get');
     expect(list.body[0]).toMatchObject({ id: inv.body.id, academy: { id: a.id, name: 'Smash Academy' } });
@@ -133,7 +134,7 @@ describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy 
     );
     // shared venue: the admin adds a venue to the academy and the member can run a batch there
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const v = await ctx
       .http()
       .post('/v1/venues')
@@ -163,12 +164,10 @@ describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy 
       'CONFLICT',
     );
     await ctx.http().post(`/v1/coach/academy-invites/${inv2.body.id}/decline`).set(coach.auth).expect(204);
-    expect((await ctx.prisma.academy_invites.findUniqueOrThrow({ where: { id: inv2.body.id } })).status).toBe(
-      'DECLINED',
-    );
+    expect((await AcademyInvite.findOne({ where: { id: inv2.body.id }, rejectOnEmpty: true })).status).toBe('DECLINED');
     // leaving and removal
     await ctx.http().delete(`/v1/academies/${a.id}/coaches/${coach.coachId}`).set(coach.auth).expect(204);
-    expect((await ctx.prisma.coaches.findUniqueOrThrow({ where: { id: coach.coachId } })).academy_id).toBeNull();
+    expect((await Coach.findOne({ where: { id: coach.coachId }, rejectOnEmpty: true })).academy_id).toBeNull();
     expectProblem(
       await ctx.http().delete(`/v1/academies/${a.id}/coaches/${coach.coachId}`).set(admin.auth),
       404,
@@ -191,7 +190,7 @@ describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy 
     expect(inv).toHaveLength(1);
     await ctx.http().post(`/v1/coach/academy-invites/${inv[0].id}/accept`).set(newcomer.auth).expect(204);
     await ctx.http().delete(`/v1/academies/${a.id}/coaches/${created.body.id}`).set(admin.auth).expect(204);
-    expect((await ctx.prisma.coaches.findUniqueOrThrow({ where: { id: created.body.id } })).academy_id).toBeNull();
+    expect((await Coach.findOne({ where: { id: created.body.id }, rejectOnEmpty: true })).academy_id).toBeNull();
   });
 
   it('academy earnings and payouts to the academy account', async () => {
@@ -199,16 +198,16 @@ describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy 
     await ctx.http().patch(`/v1/academies/${a.id}`).set(admin.auth).send({ payoutToAcademy: true }).expect(200);
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({
-      where: { id: coach.coachId },
-      data: {
+    await Coach.update(
+      {
         academy_id: a.id,
         police_verified: true,
         first_verified_at: new Date(Date.now() - 120 * 86_400_000),
         payout_verified: true,
         payout_ref: `fa_mock_${newId()}`,
       },
-    });
+      { where: { id: coach.coachId } },
+    );
     const batch = (
       await ctx
         .http()
@@ -267,7 +266,7 @@ describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy 
     ctx.clock.freeze(new Date(Date.now() + 10 * 86_400_000));
     try {
       expect(await ctx.app.get(PayoutsService).build({ coachId: coach.coachId })).toBe(1);
-      const p = await ctx.prisma.payouts.findFirstOrThrow({ where: { academy_id: a.id } });
+      const p = await Payout.findOne({ where: { academy_id: a.id }, rejectOnEmpty: true });
       expect(p).toMatchObject({ coach_id: null, net_paise: 220500 });
       const list = await ctx
         .http()
@@ -283,10 +282,7 @@ describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy 
     const { admin, academy: a } = await academy();
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({
-      where: { id: coach.coachId },
-      data: { academy_id: a.id, police_verified: true },
-    });
+    await Coach.update({ academy_id: a.id, police_verified: true }, { where: { id: coach.coachId } });
     const v = (
       await ctx
         .http()
@@ -334,7 +330,7 @@ describe('academy (US-ACAD-01): setup, invites by phone, shared venues, academy 
       .set('Idempotency-Key', key())
       .send({ batchId: b1.id, playerId: me.body.players[0].id, plan: 'MONTHLY' })
       .expect(201);
-    await ctx.prisma.enrolments.updateMany({ where: { batch_id: b1.id }, data: { status: 'ACTIVE' } });
+    await Enrolment.update({ status: 'ACTIVE' }, { where: { batch_id: b1.id } });
     await ctx.http().post(`/v1/academies/${a.id}/invites`).set(admin.auth).send({ phone: '9811122233' }).expect(201);
 
     const vs = await ctx.http().get(`/v1/academies/${a.id}/venues`).set(admin.auth).expect(200);

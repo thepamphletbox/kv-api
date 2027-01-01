@@ -30,7 +30,8 @@ Cross-cutting pieces shared by every module. Guards, the filter and the intercep
 | `hooks.ts` | In-process events: `batch.closed`, `booking.cancelled`, `account.deletion_requested`, `consent.withdrawn`; a failing handler is logged, never thrown |
 | `request-id.ts` | `X-Request-Id` (also on the trace span) and the one-line access log; invite tokens redacted |
 | `logger.ts` | Winston logger: `logger`, `contextLogger('Name')`, and `WinstonNestLogger` for Nest's `Logger`. JSON in production, trace ids on every line, OTLP export |
-| `prisma.service.ts`, `redis.service.ts` | Database and Redis clients; `redis.hit()` for counters |
+| `redis.service.ts` | Redis client; `redis.hit()` for counters |
+| `sql-redact.ts` | `stripSqlLiterals`: SQL without its values, for logs and traces |
 | `spec-paths.ts` | Finds `openapi.yaml` for the docs route and tests |
 
 ## Example

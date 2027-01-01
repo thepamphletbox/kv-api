@@ -1,10 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, Transaction, fn, col, Includeable } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { PageParams } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { knockout, rankTable, roundName, roundRobin } from '../../domain/fixtures';
@@ -16,6 +18,26 @@ import { dateStr } from '../me/presenters';
 import { NotificationsService } from '../notifications/notifications.service';
 import { MatchViewService, MATCH_INCLUDE } from './match-view.service';
 import { vbColumns } from './volleyball.service';
+import {
+  City,
+  Competition,
+  CompetitionCategory,
+  CompetitionEntry,
+  CompetitionEntryPlayer,
+  Consent,
+  FixtureRound,
+  Match,
+  MatchGame,
+  MatchSide,
+  MatchSidePlayer,
+  Player,
+  PlayerCareerStats,
+  Sport,
+  Team,
+  TeamMember,
+  User,
+  VbMatchStats,
+} from '../../models';
 
 const CATS = ['SINGLES', 'DOUBLES', 'MIXED_DOUBLES'] as const;
 const FORMATS = ['SINGLE_GAME', 'BEST_OF_3', 'BEST_OF_5'] as const;
@@ -68,12 +90,26 @@ const fixtureSchema = z.object({
   category: z.enum([...CATS, 'TEAM']),
   fixtureType: z.enum(['KNOCKOUT', 'ROUND_ROBIN', 'POOLS_KO']).optional(),
 });
-const SLOT_ORDER = { orderBy: { slot_no: 'asc' as const } };
 
 @Injectable()
 export class CompetitionsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Competition) private readonly competitionModel: typeof Competition,
+    @InjectModel(CompetitionCategory) private readonly competitionCategoryModel: typeof CompetitionCategory,
+    @InjectModel(CompetitionEntry) private readonly competitionEntryModel: typeof CompetitionEntry,
+    @InjectModel(CompetitionEntryPlayer) private readonly competitionEntryPlayerModel: typeof CompetitionEntryPlayer,
+    @InjectModel(Consent) private readonly consentModel: typeof Consent,
+    @InjectModel(FixtureRound) private readonly fixtureRoundModel: typeof FixtureRound,
+    @InjectModel(Match) private readonly matchModel: typeof Match,
+    @InjectModel(MatchSide) private readonly matchSideModel: typeof MatchSide,
+    @InjectModel(MatchSidePlayer) private readonly matchSidePlayerModel: typeof MatchSidePlayer,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(PlayerCareerStats) private readonly playerCareerStatsModel: typeof PlayerCareerStats,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(Team) private readonly teamModel: typeof Team,
+    @InjectModel(User) private readonly userModel: typeof User,
+    @InjectModel(VbMatchStats) private readonly vbMatchStatsModel: typeof VbMatchStats,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
     private readonly notifications: NotificationsService,
@@ -84,17 +120,20 @@ export class CompetitionsService {
   }
   private async consent(p: { id: string; dob: Date }, ownerId: string) {
     if (!this.isMinor(p)) return;
-    const c = await this.prisma.consents.findFirst({
+    const c = await this.consentModel.findOne({
       where: { player_id: p.id, type: 'DATA_PROCESSING', parent_user_id: ownerId },
-      orderBy: { created_at: 'desc' },
+      order: [['created_at', 'DESC']],
     });
     if (!c?.granted)
       throw new AppError('CONSENT_REQUIRED', 'Parent consent is needed before a minor can enter a tournament', 422);
   }
   private async load(id: string, user: AuthUser) {
-    const c = await this.prisma.competitions.findUnique({
+    const c = await this.competitionModel.findOne({
       where: { id },
-      include: { competition_categories: true, users: true },
+      include: [
+        { model: CompetitionCategory, as: 'competition_categories', separate: true },
+        { model: User, as: 'users' },
+      ],
     });
     const admin = user.roles.includes('PLATFORM_ADMIN');
     if (!c || (c.status === 'DRAFT' && c.organiser_user_id !== user.id && !admin))
@@ -107,11 +146,12 @@ export class CompetitionsService {
   }
 
   private async dto(c: any, user: AuthUser) {
-    const counts = await this.prisma.competition_entries.groupBy({
-      by: ['category'],
-      where: { competition_id: c.id, status: { not: 'WITHDRAWN' } },
-      _count: true,
-    });
+    const counts = (await this.competitionEntryModel.findAll({
+      attributes: ['category', [fn('COUNT', col('*')), 'n']],
+      where: { competition_id: c.id, status: { [Op.ne]: 'WITHDRAWN' } },
+      group: ['category'],
+      raw: true,
+    })) as unknown as { category: string; n: number }[];
     const nm = c.users?.name as string | null;
     return {
       id: c.id,
@@ -132,7 +172,7 @@ export class CompetitionsService {
         pointsPerGame: k.points_per_game,
         deuce: k.deuce,
         maxEntries: k.max_entries,
-        entriesCount: counts.find((x) => x.category === k.category)?._count ?? 0,
+        entriesCount: counts.find((x) => x.category === k.category)?.n ?? 0,
         fixtureGenerated: k.fixture_generated,
         ...(k.category === 'TEAM'
           ? { volleyball: k.vb_settings, poolCount: k.pool_count, advancePerPool: k.advance_per_pool }
@@ -145,12 +185,12 @@ export class CompetitionsService {
 
   async create(user: AuthUser, raw: unknown) {
     const b = parse(createSchema, raw);
-    const me = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
+    const me = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
     const allowed =
       user.roles.some((r) => ['COACH', 'ACADEMY_ADMIN', 'PLATFORM_ADMIN'].includes(r)) || me.kyc_status === 'PASSED';
     if (!allowed)
       throw new AppError('FORBIDDEN', 'Only coaches, academies and verified players can organise tournaments', 403);
-    if (!(await this.prisma.sports.findUnique({ where: { code: b.sportCode } })))
+    if (!(await this.sportModel.findOne({ where: { code: b.sportCode } })))
       throw new AppError('NOT_FOUND', 'Sport not found', 404);
     if (!RALLY_RULESETS[b.sportCode] && b.sportCode !== 'VOLLEYBALL')
       throw new AppError('VALIDATION_FAILED', 'Match scoring is not available for this sport yet', 422, [
@@ -197,9 +237,9 @@ export class CompetitionsService {
         { field: 'endsOn', message: 'before startsOn' },
       ]);
     const id = newId();
-    await this.prisma.$transaction(async (tx) => {
-      await tx.competitions.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.competitionModel.create(
+        {
           id,
           organiser_user_id: user.id,
           name: b.name,
@@ -211,9 +251,10 @@ export class CompetitionsService {
           ends_on: b.endsOn ? new Date(b.endsOn) : null,
           fun_commentary: b.funCommentary,
         },
-      });
-      await tx.competition_categories.createMany({
-        data: b.categories.map((c) => ({
+        { transaction: tx },
+      );
+      await this.competitionCategoryModel.bulkCreate(
+        b.categories.map((c) => ({
           id: newId(),
           competition_id: id,
           category: c.category,
@@ -232,7 +273,8 @@ export class CompetitionsService {
               }
             : {}),
         })),
-      });
+        { transaction: tx },
+      );
     });
     return this.dto(await this.load(id, user), user);
   }
@@ -241,34 +283,47 @@ export class CompetitionsService {
     const off = page.cursor?.o ? Number(page.cursor.o) : 0;
     const admin = user.roles.includes('PLATFORM_ADMIN');
     const mine = q.mine === 'true';
-    const rows = await this.prisma.competitions.findMany({
+    const entered = mine
+      ? (
+          await this.competitionEntryModel.findAll({
+            attributes: ['competition_id'],
+            where: { status: { [Op.ne]: 'WITHDRAWN' }, '$competition_entry_players.players.owner_user_id$': user.id },
+            include: [
+              {
+                model: CompetitionEntryPlayer,
+                as: 'competition_entry_players',
+                attributes: [],
+                include: [{ model: Player, as: 'players', attributes: [] }],
+              },
+            ],
+            raw: true,
+          })
+        ).map((x) => x.competition_id)
+      : [];
+    const rows = await this.competitionModel.findAll({
       where: {
         ...(q.sportCode ? { sport_code: String(q.sportCode) } : {}),
         ...(q.status ? { status: String(q.status) } : {}),
         ...(q.cityId ? { city_id: String(q.cityId) } : {}),
-        AND: [
-          admin ? {} : { OR: [{ status: { not: 'DRAFT' } }, { organiser_user_id: user.id }] },
+        [Op.and]: [
+          admin ? {} : { [Op.or]: [{ status: { [Op.ne]: 'DRAFT' } }, { organiser_user_id: user.id }] },
           mine
             ? {
-                OR: [
-                  { organiser_user_id: user.id },
-                  {
-                    competition_entries: {
-                      some: {
-                        status: { not: 'WITHDRAWN' },
-                        competition_entry_players: { some: { players: { owner_user_id: user.id } } },
-                      },
-                    },
-                  },
-                ],
+                [Op.or]: [{ organiser_user_id: user.id }, { id: { [Op.in]: entered } }],
               }
             : {},
         ],
       },
-      include: { competition_categories: true, users: true },
-      orderBy: [{ starts_on: 'asc' }, { created_at: 'desc' }],
-      skip: off,
-      take: page.limit + 1,
+      include: [
+        { model: CompetitionCategory, as: 'competition_categories', separate: true },
+        { model: User, as: 'users' },
+      ],
+      order: [
+        ['starts_on', 'ASC'],
+        ['created_at', 'DESC'],
+      ],
+      limit: page.limit + 1,
+      offset: off,
     });
     const items = [];
     for (const c of rows.slice(0, page.limit)) items.push(await this.dto(c, user));
@@ -304,28 +359,32 @@ export class CompetitionsService {
       data.status = b.status;
     }
     if (b.scorerUserIds) {
-      const found = await this.prisma.users.count({
-        where: { id: { in: b.scorerUserIds }, deleted_at: null, is_suspended: false },
+      const found = await this.userModel.count({
+        where: { id: { [Op.in]: b.scorerUserIds }, deleted_at: null, is_suspended: false },
       });
       if (found !== new Set(b.scorerUserIds).size) throw new AppError('NOT_FOUND', 'A scorer was not found', 404);
       data.scorer_user_ids = [...new Set(b.scorerUserIds)];
     }
-    await this.prisma.$transaction(async (tx) => {
-      await tx.competitions.update({ where: { id }, data: { ...data, updated_at: this.clock.now() } });
+    await this.sequelize.transaction(async (tx) => {
+      await this.competitionModel.update({ ...data, updated_at: this.clock.now() }, { where: { id }, transaction: tx });
       if (b.funCommentary !== undefined)
-        await tx.matches.updateMany({
-          where: { competition_id: id, status: 'SCHEDULED' },
-          data: { fun_commentary: b.funCommentary },
-        });
+        await this.matchModel.update(
+          { fun_commentary: b.funCommentary },
+          { where: { competition_id: id, status: 'SCHEDULED' }, transaction: tx },
+        );
       if (data.scorer_user_ids) {
-        await tx.matches.updateMany({
+        await this.matchModel.update(
+          { scorer_user_id: null },
+          { where: { competition_id: id, status: 'SCHEDULED' }, transaction: tx },
+        );
+        const ms = await this.matchModel.findAll({
+          attributes: ['id'],
           where: { competition_id: id, status: 'SCHEDULED' },
-          data: { scorer_user_id: null },
-        });
-        const ms = await tx.matches.findMany({
-          where: { competition_id: id, status: 'SCHEDULED' },
-          select: { id: true },
-          orderBy: [{ round_id: 'asc' }, { position: 'asc' }],
+          order: [
+            ['round_id', 'ASC'],
+            ['position', 'ASC'],
+          ],
+          transaction: tx,
         });
         for (const m of ms) await this.assignScorer(tx, id, m.id);
       }
@@ -360,21 +419,40 @@ export class CompetitionsService {
       }),
     };
   }
-  private readonly entryInclude = {
-    teams: true,
-    competition_entry_players: { ...SLOT_ORDER, include: { players: { include: { cities: true } } } },
-  };
+  /** entries of the tournament that any of these players is on */
+  private async entriesOf(competitionId: string, playerIds: string[]) {
+    const rows = await this.competitionEntryPlayerModel.findAll({
+      attributes: ['entry_id'],
+      where: { player_id: { [Op.in]: playerIds }, '$competition_entries.competition_id$': competitionId },
+      include: [{ model: CompetitionEntry, as: 'competition_entries', attributes: [] }],
+    });
+    return rows.map((r) => r.entry_id);
+  }
+
+  private readonly entryInclude: Includeable[] = [
+    { model: Team, as: 'teams' },
+    {
+      model: CompetitionEntryPlayer,
+      as: 'competition_entry_players',
+      separate: true,
+      include: [{ model: Player, as: 'players', include: [{ model: City, as: 'cities' }] }],
+      order: [['slot_no', 'ASC']],
+    },
+  ];
 
   async entries(user: AuthUser, id: string, q: Record<string, any>) {
     await this.load(id, user);
-    const rows = await this.prisma.competition_entries.findMany({
+    const rows = await this.competitionEntryModel.findAll({
       where: {
         competition_id: id,
-        status: { not: 'WITHDRAWN' },
+        status: { [Op.ne]: 'WITHDRAWN' },
         ...(q.category ? { category: String(q.category) } : {}),
       },
       include: this.entryInclude,
-      orderBy: [{ seed: 'asc' }, { created_at: 'asc' }],
+      order: [
+        ['seed', 'ASC'],
+        ['created_at', 'ASC'],
+      ],
     });
     return Promise.all(rows.map((e) => this.entryDto(e, user)));
   }
@@ -390,9 +468,17 @@ export class CompetitionsService {
         { field: 'category', message: 'not offered' },
       ]);
     if (cat.fixture_generated) throw new AppError('CONFLICT', 'The fixture is already generated', 409);
-    const t = await this.prisma.teams.findFirst({
+    const t = await this.teamModel.findOne({
       where: { id: b.teamId, deleted_at: null, sport_code: 'VOLLEYBALL' },
-      include: { team_members: { orderBy: { sort_order: 'asc' }, include: { players: true } } },
+      include: [
+        {
+          model: TeamMember,
+          as: 'team_members',
+          separate: true,
+          include: [{ model: Player, as: 'players' }],
+          order: [['sort_order', 'ASC']],
+        },
+      ],
     });
     if (!t) throw new AppError('NOT_FOUND', 'Team not found', 404);
     if (t.owner_user_id !== user.id) throw new AppError('FORBIDDEN', 'Only the team manager can enter the team', 403);
@@ -413,27 +499,27 @@ export class CompetitionsService {
     for (const m of members) await this.consent(m.players!, t.owner_user_id);
     const ids = members.map((m) => m.player_id!);
     if (
-      await this.prisma.competition_entries.count({
+      await this.competitionEntryModel.count({
         where: {
           competition_id: id,
           category: 'TEAM',
-          status: { not: 'WITHDRAWN' },
-          OR: [{ team_id: t.id }, { competition_entry_players: { some: { player_id: { in: ids } } } }],
+          status: { [Op.ne]: 'WITHDRAWN' },
+          [Op.or]: [{ team_id: t.id }, { id: { [Op.in]: await this.entriesOf(id, ids) } }],
         },
       })
     )
       throw new AppError('CONFLICT', 'The team or one of its players is already entered', 409);
     if (
       cat.max_entries &&
-      (await this.prisma.competition_entries.count({
-        where: { competition_id: id, category: 'TEAM', status: { not: 'WITHDRAWN' } },
+      (await this.competitionEntryModel.count({
+        where: { competition_id: id, category: 'TEAM', status: { [Op.ne]: 'WITHDRAWN' } },
       })) >= cat.max_entries
     )
       throw new AppError('CONFLICT', 'This category is full', 409);
     const eid = newId();
-    await this.prisma.$transaction(async (tx) => {
-      await tx.competition_entries.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.competitionEntryModel.create(
+        {
           id: eid,
           competition_id: id,
           category: 'TEAM',
@@ -441,9 +527,10 @@ export class CompetitionsService {
           created_by_user_id: user.id,
           team_id: t.id,
         },
-      });
-      await tx.competition_entry_players.createMany({
-        data: members.map((m, i) => ({
+        { transaction: tx },
+      );
+      await this.competitionEntryPlayerModel.bulkCreate(
+        members.map((m, i) => ({
           entry_id: eid,
           slot_no: i + 1,
           player_id: m.player_id!,
@@ -451,10 +538,11 @@ export class CompetitionsService {
           role: m.role,
           playing_position: m.playing_position,
         })),
-      });
+        { transaction: tx },
+      );
     });
     return this.entryDto(
-      await this.prisma.competition_entries.findUniqueOrThrow({ where: { id: eid }, include: this.entryInclude }),
+      await this.competitionEntryModel.findOne({ where: { id: eid }, include: this.entryInclude, rejectOnEmpty: true }),
       user,
     );
   }
@@ -478,12 +566,10 @@ export class CompetitionsService {
         400,
         [{ field: 'partnerPlayerId', message: doubles ? 'required' : 'not allowed' }],
       );
-    const me = await this.prisma.players.findFirst({
-      where: { id: b.playerId, owner_user_id: user.id, deleted_at: null },
-    });
+    const me = await this.playerModel.findOne({ where: { id: b.playerId, owner_user_id: user.id, deleted_at: null } });
     if (!me) throw new AppError('NOT_FOUND', 'Player not found', 404);
     const partner = b.partnerPlayerId
-      ? await this.prisma.players.findFirst({ where: { id: b.partnerPlayerId, deleted_at: null } })
+      ? await this.playerModel.findOne({ where: { id: b.partnerPlayerId, deleted_at: null } })
       : null;
     if (b.partnerPlayerId && !partner) throw new AppError('NOT_FOUND', 'Partner not found', 404);
     if (partner && partner.id === me.id)
@@ -500,20 +586,20 @@ export class CompetitionsService {
     await this.consent(me, user.id);
     const ids = [me.id, ...(partner ? [partner.id] : [])];
     if (
-      await this.prisma.competition_entries.count({
+      await this.competitionEntryModel.count({
         where: {
           competition_id: id,
           category: b.category,
-          status: { not: 'WITHDRAWN' },
-          competition_entry_players: { some: { player_id: { in: ids } } },
+          status: { [Op.ne]: 'WITHDRAWN' },
+          id: { [Op.in]: await this.entriesOf(id, ids) },
         },
       })
     )
       throw new AppError('CONFLICT', 'A player is already entered in this category', 409);
     if (
       cat.max_entries &&
-      (await this.prisma.competition_entries.count({
-        where: { competition_id: id, category: b.category, status: { not: 'WITHDRAWN' } },
+      (await this.competitionEntryModel.count({
+        where: { competition_id: id, category: b.category, status: { [Op.ne]: 'WITHDRAWN' } },
       })) >= cat.max_entries
     )
       throw new AppError('CONFLICT', 'This category is full', 409);
@@ -525,17 +611,20 @@ export class CompetitionsService {
       else status = this.isMinor(partner) ? 'PENDING_PARENT' : 'PENDING_PARTNER';
     }
     const eid = newId();
-    await this.prisma.$transaction(async (tx) => {
-      await tx.competition_entries.create({
-        data: { id: eid, competition_id: id, category: b.category, status, created_by_user_id: user.id },
-      });
-      await tx.competition_entry_players.create({
-        data: { entry_id: eid, slot_no: 1, player_id: me.id, accepted: true },
-      });
+    await this.sequelize.transaction(async (tx) => {
+      await this.competitionEntryModel.create(
+        { id: eid, competition_id: id, category: b.category, status, created_by_user_id: user.id },
+        { transaction: tx },
+      );
+      await this.competitionEntryPlayerModel.create(
+        { entry_id: eid, slot_no: 1, player_id: me.id, accepted: true },
+        { transaction: tx },
+      );
       if (partner)
-        await tx.competition_entry_players.create({
-          data: { entry_id: eid, slot_no: 2, player_id: partner.id, accepted: partnerOwned },
-        });
+        await this.competitionEntryPlayerModel.create(
+          { entry_id: eid, slot_no: 2, player_id: partner.id, accepted: partnerOwned },
+          { transaction: tx },
+        );
     });
     if (partner && !partnerOwned)
       await this.notifications
@@ -549,13 +638,13 @@ export class CompetitionsService {
         })
         .catch(() => undefined);
     return this.entryDto(
-      await this.prisma.competition_entries.findUniqueOrThrow({ where: { id: eid }, include: this.entryInclude }),
+      await this.competitionEntryModel.findOne({ where: { id: eid }, include: this.entryInclude, rejectOnEmpty: true }),
       user,
     );
   }
 
   async acceptEntry(user: AuthUser, id: string, entryId: string) {
-    const e = await this.prisma.competition_entries.findFirst({
+    const e = await this.competitionEntryModel.findOne({
       where: { id: entryId, competition_id: id },
       include: this.entryInclude,
     });
@@ -565,23 +654,27 @@ export class CompetitionsService {
     if (e.status === 'WITHDRAWN') throw new AppError('CONFLICT', 'The entry was withdrawn', 409);
     if (e.status === 'CONFIRMED') return this.entryDto(e, user);
     await this.consent(slot.players, user.id);
-    await this.prisma.$transaction([
-      this.prisma.competition_entry_players.update({
-        where: { entry_id_slot_no: { entry_id: entryId, slot_no: 2 } },
-        data: { accepted: true },
-      }),
-      this.prisma.competition_entries.update({ where: { id: entryId }, data: { status: 'CONFIRMED' } }),
-    ]);
+    await this.sequelize.transaction(async (tx) => {
+      await this.competitionEntryPlayerModel.update(
+        { accepted: true },
+        { where: { entry_id: entryId, slot_no: 2 }, transaction: tx },
+      );
+      await this.competitionEntryModel.update({ status: 'CONFIRMED' }, { where: { id: entryId }, transaction: tx });
+    });
     return this.entryDto(
-      await this.prisma.competition_entries.findUniqueOrThrow({ where: { id: entryId }, include: this.entryInclude }),
+      await this.competitionEntryModel.findOne({
+        where: { id: entryId },
+        include: this.entryInclude,
+        rejectOnEmpty: true,
+      }),
       user,
     );
   }
 
   async withdraw(user: AuthUser, id: string, entryId: string) {
     const c = await this.load(id, user);
-    const e = await this.prisma.competition_entries.findFirst({
-      where: { id: entryId, competition_id: id, status: { not: 'WITHDRAWN' } },
+    const e = await this.competitionEntryModel.findOne({
+      where: { id: entryId, competition_id: id, status: { [Op.ne]: 'WITHDRAWN' } },
       include: this.entryInclude,
     });
     if (!e) throw new AppError('NOT_FOUND', 'Entry not found', 404);
@@ -591,47 +684,65 @@ export class CompetitionsService {
       throw new AppError('FORBIDDEN', 'Not your entry', 403);
     if (c.competition_categories.find((k: any) => k.category === e.category)?.fixture_generated)
       throw new AppError('CONFLICT', 'The fixture is generated: ask the organiser', 409);
-    await this.prisma.competition_entries.update({ where: { id: entryId }, data: { status: 'WITHDRAWN' } });
+    await this.competitionEntryModel.update({ status: 'WITHDRAWN' }, { where: { id: entryId } });
   }
 
   // ---------- fixtures ----------
   /** pick the least-loaded scorer who does not play in the match */
-  async assignScorer(tx: any, competitionId: string, matchId: string) {
-    const c = await tx.competitions.findUniqueOrThrow({ where: { id: competitionId } });
-    if (!c.scorer_user_ids.length) return;
-    const slots = await tx.match_side_players.findMany({ where: { match_id: matchId }, include: { players: true } });
-    const owners = new Set(slots.map((s: any) => s.players?.owner_user_id));
-    const load = await tx.matches.groupBy({
-      by: ['scorer_user_id'],
-      where: { competition_id: competitionId, scorer_user_id: { in: c.scorer_user_ids } },
-      _count: true,
+  async assignScorer(tx: Transaction, competitionId: string, matchId: string) {
+    const c = await this.competitionModel.findOne({
+      where: { id: competitionId },
+      transaction: tx,
+      rejectOnEmpty: true,
     });
+    if (!c.scorer_user_ids.length) return;
+    const slots = await this.matchSidePlayerModel.findAll({
+      where: { match_id: matchId },
+      include: [{ model: Player, as: 'players' }],
+      transaction: tx,
+    });
+    const owners = new Set(slots.map((s: any) => s.players?.owner_user_id));
+    const load = (await this.matchModel.findAll({
+      attributes: ['scorer_user_id', [fn('COUNT', col('*')), 'n']],
+      where: { competition_id: competitionId, scorer_user_id: { [Op.in]: c.scorer_user_ids } },
+      group: ['scorer_user_id'],
+      raw: true,
+      transaction: tx,
+    })) as unknown as { scorer_user_id: string; n: number }[];
     const cand = c.scorer_user_ids
       .filter((u: string) => !owners.has(u))
       .sort(
         (a: string, b: string) =>
-          (load.find((x: any) => x.scorer_user_id === a)?._count ?? 0) -
-          (load.find((x: any) => x.scorer_user_id === b)?._count ?? 0),
+          (load.find((x) => x.scorer_user_id === a)?.n ?? 0) - (load.find((x) => x.scorer_user_id === b)?.n ?? 0),
       );
-    await tx.matches.update({ where: { id: matchId }, data: { scorer_user_id: cand[0] ?? null } });
+    await this.matchModel.update({ scorer_user_id: cand[0] ?? null }, { where: { id: matchId }, transaction: tx });
   }
 
-  private async fillSide(tx: any, matchId: string, sideNo: 1 | 2, entryId: string) {
-    const players = await tx.competition_entry_players.findMany({
+  private async fillSide(tx: Transaction, matchId: string, sideNo: 1 | 2, entryId: string) {
+    const players = await this.competitionEntryPlayerModel.findAll({
       where: { entry_id: entryId },
-      include: { players: true },
-      orderBy: { slot_no: 'asc' },
+      include: [{ model: Player, as: 'players' }],
+      order: [['slot_no', 'ASC']],
+      transaction: tx,
     });
-    await tx.matches.update({ where: { id: matchId }, data: { [sideNo === 1 ? 'entry1_id' : 'entry2_id']: entryId } });
-    const entry = await tx.competition_entries.findUniqueOrThrow({ where: { id: entryId }, include: { teams: true } });
+    await this.matchModel.update(sideNo === 1 ? { entry1_id: entryId } : { entry2_id: entryId }, {
+      where: { id: matchId },
+      transaction: tx,
+    });
+    const entry = await this.competitionEntryModel.findOne({
+      where: { id: entryId },
+      include: [{ model: Team, as: 'teams' }],
+      transaction: tx,
+      rejectOnEmpty: true,
+    });
     if (entry.team_id)
-      await tx.match_sides.update({
-        where: { match_id_side_no: { match_id: matchId, side_no: sideNo } },
-        data: { team_id: entry.team_id, team_name: entry.teams?.name ?? null },
-      });
-    await tx.match_side_players.deleteMany({ where: { match_id: matchId, side_no: sideNo } });
-    await tx.match_side_players.createMany({
-      data: players.map((p: any) => ({
+      await this.matchSideModel.update(
+        { team_id: entry.team_id, team_name: entry.teams?.name ?? null },
+        { where: { match_id: matchId, side_no: sideNo }, transaction: tx },
+      );
+    await this.matchSidePlayerModel.destroy({ where: { match_id: matchId, side_no: sideNo }, transaction: tx });
+    await this.matchSidePlayerModel.bulkCreate(
+      players.map((p: any) => ({
         id: newId(),
         match_id: matchId,
         side_no: sideNo,
@@ -643,9 +754,10 @@ export class CompetitionsService {
         parent_approval: this.isMinor(p.players) ? 'APPROVED' : 'NOT_REQUIRED',
         parent_user_id: this.isMinor(p.players) ? p.players.owner_user_id : null,
       })),
-    });
-    const m = await tx.matches.findUniqueOrThrow({ where: { id: matchId } });
-    if (m.entry1_id && m.entry2_id) await this.assignScorer(tx, m.competition_id, matchId);
+      { transaction: tx },
+    );
+    const m = await this.matchModel.findOne({ where: { id: matchId }, transaction: tx, rejectOnEmpty: true });
+    if (m.entry1_id && m.entry2_id) await this.assignScorer(tx, m.competition_id!, matchId);
   }
 
   async generate(user: AuthUser, id: string, raw: unknown) {
@@ -660,7 +772,7 @@ export class CompetitionsService {
         { field: 'category', message: 'not offered' },
       ]);
     if (cat.fixture_generated) throw new AppError('CONFLICT', 'The fixture is already generated', 409);
-    const entries = await this.prisma.competition_entries.findMany({
+    const entries = await this.competitionEntryModel.findAll({
       where: { competition_id: id, category: b.category, status: 'CONFIRMED' },
       include: this.entryInclude,
     });
@@ -689,8 +801,8 @@ export class CompetitionsService {
         [{ field: 'category', message: 'too few entries' }],
       );
     const pids = entries.flatMap((e) => e.competition_entry_players.map((p) => p.player_id));
-    const careers = await this.prisma.player_career_stats.findMany({
-      where: { player_id: { in: pids }, sport_code: c.sport_code },
+    const careers = await this.playerCareerStatsModel.findAll({
+      where: { player_id: { [Op.in]: pids }, sport_code: c.sport_code },
     });
     const avg = (e: any) => {
       const r = e.competition_entry_players.map(
@@ -700,25 +812,26 @@ export class CompetitionsService {
     };
     // seed by rating, then random
     const shuffled = [...entries].sort(() => Math.random() - 0.5).sort((x, y) => avg(y) - avg(x));
-    await this.prisma.$transaction(async (tx) => {
-      await tx.fixtures_rounds.deleteMany({ where: { competition_id: id, category: b.category } });
+    await this.sequelize.transaction(async (tx) => {
+      await this.fixtureRoundModel.destroy({ where: { competition_id: id, category: b.category }, transaction: tx });
       for (const [i, e] of shuffled.entries())
-        await tx.competition_entries.update({ where: { id: e.id }, data: { seed: i + 1 } });
+        await this.competitionEntryModel.update({ seed: i + 1 }, { where: { id: e.id }, transaction: tx });
       const roundIds = new Map<number, string>();
       const round = async (n: number, name: string) => {
         if (!roundIds.has(n)) {
           const rid = newId();
-          await tx.fixtures_rounds.create({
-            data: { id: rid, competition_id: id, category: b.category, round_no: n, name },
-          });
+          await this.fixtureRoundModel.create(
+            { id: rid, competition_id: id, category: b.category, round_no: n, name },
+            { transaction: tx },
+          );
           roundIds.set(n, rid);
         }
         return roundIds.get(n)!;
       };
       const mk = async (rid: string, position: number, extra: any = {}) => {
         const mid = newId();
-        await tx.matches.create({
-          data: {
+        await this.matchModel.create(
+          {
             id: mid,
             kind: 'TOURNAMENT',
             visibility: 'PUBLIC',
@@ -736,13 +849,15 @@ export class CompetitionsService {
             ...(team ? { ...vbColumns(resolveSetup({ teamSize: 6, ...vb }).value) } : {}),
             ...extra,
           },
-        });
-        await tx.match_sides.createMany({
-          data: [
+          { transaction: tx },
+        );
+        await this.matchSideModel.bulkCreate(
+          [
             { match_id: mid, side_no: 1 },
             { match_id: mid, side_no: 2 },
           ],
-        });
+          { transaction: tx },
+        );
         return mid;
       };
       if (type === 'KNOCKOUT') {
@@ -759,7 +874,10 @@ export class CompetitionsService {
           const nextId = m.round < ko.rounds ? ids.get(`${m.round + 1}:${Math.ceil(m.position / 2)}`) : undefined;
           const nextSide = (m.position % 2 === 1 ? 1 : 2) as 1 | 2;
           if (mid && nextId)
-            await tx.matches.update({ where: { id: mid }, data: { next_match_id: nextId, next_side_no: nextSide } });
+            await this.matchModel.update(
+              { next_match_id: nextId, next_side_no: nextSide },
+              { where: { id: mid }, transaction: tx },
+            );
           if (m.round === 1 && mid) {
             await this.fillSide(tx, mid, 1, shuffled[m.seedA! - 1].id);
             await this.fillSide(tx, mid, 2, shuffled[m.seedB! - 1].id);
@@ -771,7 +889,7 @@ export class CompetitionsService {
         const pools = new Map<number, any[]>();
         for (const [i, e] of shuffled.entries()) {
           const pn = poolOf(i, poolCount);
-          await tx.competition_entries.update({ where: { id: e.id }, data: { pool_no: pn } });
+          await this.competitionEntryModel.update({ pool_no: pn }, { where: { id: e.id }, transaction: tx });
           pools.set(pn, [...(pools.get(pn) ?? []), e]);
         }
         const rr = [...pools.entries()].flatMap(([pn, es]) => roundRobin(es.length).map((m) => ({ ...m, pn, es })));
@@ -795,13 +913,13 @@ export class CompetitionsService {
           );
         for (const m of ko.matches)
           if (m.round < ko.rounds)
-            await tx.matches.update({
-              where: { id: ids.get(`${m.round}:${m.position}`)! },
-              data: {
+            await this.matchModel.update(
+              {
                 next_match_id: ids.get(`${m.round + 1}:${Math.ceil(m.position / 2)}`)!,
                 next_side_no: m.position % 2 === 1 ? 1 : 2,
               },
-            });
+              { where: { id: ids.get(`${m.round}:${m.position}`)! }, transaction: tx },
+            );
       } else {
         const rr = roundRobin(shuffled.length);
         const rounds = Math.max(...rr.map((x) => x.round));
@@ -814,11 +932,14 @@ export class CompetitionsService {
           await this.fillSide(tx, mid, 2, shuffled[m.b - 1].id);
         }
       }
-      await tx.competition_categories.update({
-        where: { id: cat.id },
-        data: { fixture_generated: true, fixture_type: type },
-      });
-      await tx.competitions.update({ where: { id }, data: { status: 'LIVE', updated_at: this.clock.now() } });
+      await this.competitionCategoryModel.update(
+        { fixture_generated: true, fixture_type: type },
+        { where: { id: cat.id }, transaction: tx },
+      );
+      await this.competitionModel.update(
+        { status: 'LIVE', updated_at: this.clock.now() },
+        { where: { id }, transaction: tx },
+      );
     });
     return this.fixture(user, id, { category: b.category });
   }
@@ -827,15 +948,15 @@ export class CompetitionsService {
     const category = parse(z.object({ category: z.enum([...CATS, 'TEAM']) }), { category: q.category }).category;
     const c = await this.load(id, user);
     const cat = c.competition_categories.find((k: any) => k.category === category);
-    const rounds = await this.prisma.fixtures_rounds.findMany({
+    const rounds = await this.fixtureRoundModel.findAll({
       where: { competition_id: id, category },
-      orderBy: { round_no: 'asc' },
+      order: [['round_no', 'ASC']],
     });
     if (!cat || !rounds.length) throw new AppError('NOT_FOUND', 'No fixture generated for this category yet', 404);
-    const ms = await this.prisma.matches.findMany({
-      where: { competition_id: id, round_id: { in: rounds.map((r) => r.id) } },
+    const ms = await this.matchModel.findAll({
+      where: { competition_id: id, round_id: { [Op.in]: rounds.map((r) => r.id) } },
       include: MATCH_INCLUDE,
-      orderBy: [{ position: 'asc' }],
+      order: [['position', 'ASC']],
     });
     const dtos = new Map<string, any>();
     for (const m of ms)
@@ -862,13 +983,13 @@ export class CompetitionsService {
       })),
     };
     if (category === 'TEAM') {
-      if (cat.fixture_type === 'ROUND_ROBIN') out.table = await this.vbTable(this.prisma, id, ms, null, user);
+      if (cat.fixture_type === 'ROUND_ROBIN') out.table = await this.vbTable(null, id, ms, null, user);
       if (cat.fixture_type === 'POOLS_KO')
         out.pools = await Promise.all(
           Array.from({ length: cat.pool_count! }, async (_, i) => ({
             poolNo: i + 1,
             name: `Pool ${String.fromCharCode(65 + i)}`,
-            table: await this.vbTable(this.prisma, id, ms, i + 1, user),
+            table: await this.vbTable(null, id, ms, i + 1, user),
           })),
         );
     } else if (cat.fixture_type === 'ROUND_ROBIN') out.table = await this.table(id, category, ms, user);
@@ -879,15 +1000,18 @@ export class CompetitionsService {
   async awards(user: AuthUser, id: string) {
     const c = await this.load(id, user);
     if (c.sport_code !== 'VOLLEYBALL') throw new AppError('NOT_FOUND', 'Tournament awards are for volleyball', 404);
-    const ms = await this.prisma.matches.findMany({
+    const ms = await this.matchModel.findAll({
       where: { competition_id: id, status: 'CONFIRMED' },
-      include: { match_games: true },
-      orderBy: [{ round_id: 'asc' }, { position: 'asc' }],
+      include: [{ model: MatchGame, as: 'match_games', separate: true }],
+      order: [
+        ['round_id', 'ASC'],
+        ['position', 'ASC'],
+      ],
     });
     const detailed = ms.filter((m) => m.scoring_mode !== 'QUICK');
-    const stats = await this.prisma.vb_match_stats.findMany({
-      where: { match_id: { in: detailed.map((m) => m.id) } },
-      include: { players: { include: { cities: true } } },
+    const stats = await this.vbMatchStatsModel.findAll({
+      where: { match_id: { [Op.in]: detailed.map((m) => m.id) } },
+      include: [{ model: Player, as: 'players', include: [{ model: City, as: 'cities' }] }],
     });
     const entryOf = (m: any, side: number) => (side === 1 ? m.entry1_id : m.entry2_id) as string;
     const teamMatches = new Map<string, number>();
@@ -898,7 +1022,7 @@ export class CompetitionsService {
     let champion: string | null = null;
     if (final && last) champion = entryOf(last, last.winner_side!);
     else if (final) {
-      const t = await this.vbTable(this.prisma, id, ms, null, null);
+      const t = await this.vbTable(null, id, ms, null, null);
       champion = t[0]?.entryId ?? null;
     }
     const byPlayer = new Map<string, { rows: VbPlayerStat[]; entryId: string; played: number }>();
@@ -938,9 +1062,9 @@ export class CompetitionsService {
     const awards = computeAwards(totals, 1);
     const players = new Map(stats.map((r) => [r.player_id, r.players]));
     const pub = await this.view.publicSet([...players.keys()]);
-    const entries = await this.prisma.competition_entries.findMany({
+    const entries = await this.competitionEntryModel.findAll({
       where: { competition_id: id, category: 'TEAM' },
-      include: { teams: true },
+      include: [{ model: Team, as: 'teams' }],
     });
     return {
       competitionId: id,
@@ -999,10 +1123,11 @@ export class CompetitionsService {
       });
   }
   /** ranked round-robin / pool table (V6, D-171); pool null = the whole category */
-  private async vbTable(db: any, id: string, ms: any[], pool: number | null, user: AuthUser | null) {
-    const entries = await db.competition_entries.findMany({
-      where: { competition_id: id, category: 'TEAM', seed: { not: null }, ...(pool ? { pool_no: pool } : {}) },
+  private async vbTable(tx: Transaction | null, id: string, ms: any[], pool: number | null, user: AuthUser | null) {
+    const entries = await this.competitionEntryModel.findAll({
+      where: { competition_id: id, category: 'TEAM', seed: { [Op.ne]: null }, ...(pool ? { pool_no: pool } : {}) },
       include: this.entryInclude,
+      transaction: tx,
     });
     const ids = entries.map((e: any) => e.id as string);
     const rows = rankVbTable(
@@ -1010,7 +1135,7 @@ export class CompetitionsService {
       this.vbResults(ms.filter((m) => (pool ? m.pool_no === pool : m.pool_no == null) && ids.includes(m.entry1_id))),
     );
     return rows.map((r) => {
-      const e = entries.find((x: any) => x.id === r.id);
+      const e = entries.find((x) => x.id === r.id)!;
       return {
         entryId: r.id,
         teamId: e.team_id,
@@ -1031,23 +1156,26 @@ export class CompetitionsService {
   }
 
   /** all pool matches done: fill the knockout from the pool tables (once) */
-  private async koFromPools(tx: any, m: any) {
-    const cat = await tx.competition_categories.findFirst({
+  private async koFromPools(tx: Transaction, m: any) {
+    const cat = await this.competitionCategoryModel.findOne({
       where: { competition_id: m.competition_id, category: m.category },
+      transaction: tx,
     });
     if (!cat || cat.fixture_type !== 'POOLS_KO' || !cat.pool_count) return;
-    const all = await tx.matches.findMany({
+    const all = await this.matchModel.findAll({
       where: { competition_id: m.competition_id, category: m.category },
-      include: { match_games: true },
+      include: [{ model: MatchGame, as: 'match_games', separate: true }],
+      transaction: tx,
     });
     const poolMs = all.filter((x: any) => x.pool_no != null);
     if (poolMs.some((x: any) => !['CONFIRMED', 'VOIDED'].includes(x.status))) return;
     const tables = [];
     for (let p = 1; p <= cat.pool_count; p++) {
       const ids = (
-        await tx.competition_entries.findMany({
+        await this.competitionEntryModel.findAll({
+          attributes: ['id'],
           where: { competition_id: m.competition_id, category: m.category, pool_no: p },
-          select: { id: true },
+          transaction: tx,
         })
       ).map((e: any) => e.id);
       tables.push({
@@ -1055,12 +1183,13 @@ export class CompetitionsService {
         ids: rankVbTable(ids, this.vbResults(poolMs.filter((x: any) => x.pool_no === p))).map((r) => r.id),
       });
     }
-    const seeds = koSeeds(tables, cat.advance_per_pool);
+    const seeds = koSeeds(tables, cat.advance_per_pool!);
     const ko = knockout(seeds.length);
     const koMs = all.filter((x: any) => x.pool_no == null);
-    const rounds = await tx.fixtures_rounds.findMany({
+    const rounds = await this.fixtureRoundModel.findAll({
       where: { competition_id: m.competition_id, category: m.category },
-      orderBy: { round_no: 'asc' },
+      order: [['round_no', 'ASC']],
+      transaction: tx,
     });
     const firstKo = rounds[rounds.length - ko.rounds]; // the first knockout round is the one before the final rounds
     for (const k of ko.matches.filter((x) => x.round === 1)) {
@@ -1072,8 +1201,8 @@ export class CompetitionsService {
   }
 
   private async table(id: string, category: string, ms: any[], user: AuthUser) {
-    const entries = await this.prisma.competition_entries.findMany({
-      where: { competition_id: id, category, seed: { not: null } },
+    const entries = await this.competitionEntryModel.findAll({
+      where: { competition_id: id, category, seed: { [Op.ne]: null } },
       include: this.entryInclude,
     });
     const done = ms.filter((m) => m.status === 'CONFIRMED' && m.winner_side && m.entry1_id && m.entry2_id);
@@ -1109,29 +1238,36 @@ export class CompetitionsService {
   }
 
   /** Called inside the settlement transaction when a tournament match is CONFIRMED: advance the winner, complete the event. */
-  async onMatchConfirmed(tx: any, m: any) {
+  async onMatchConfirmed(tx: Transaction, m: any) {
     if (!m.competition_id) return;
     if (m.pool_no != null) await this.koFromPools(tx, m);
     if (m.next_match_id && m.winner_side) {
       const winner = m.winner_side === 1 ? m.entry1_id : m.entry2_id;
       if (winner) await this.fillSide(tx, m.next_match_id, m.next_side_no, winner);
     }
-    const open = await tx.matches.count({
-      where: { competition_id: m.competition_id, status: { notIn: ['CONFIRMED', 'VOIDED'] } },
+    const open = await this.matchModel.count({
+      where: { competition_id: m.competition_id, status: { [Op.notIn]: ['CONFIRMED', 'VOIDED'] } },
+      transaction: tx,
     });
-    const cats = await tx.competition_categories.findMany({ where: { competition_id: m.competition_id } });
+    const cats = await this.competitionCategoryModel.findAll({
+      where: { competition_id: m.competition_id },
+      transaction: tx,
+    });
     if (!open && cats.every((k: any) => k.fixture_generated))
-      await tx.competitions.update({ where: { id: m.competition_id }, data: { status: 'COMPLETED' } });
+      await this.competitionModel.update({ status: 'COMPLETED' }, { where: { id: m.competition_id }, transaction: tx });
   }
 
   async disputes(user: AuthUser, page: PageParams) {
     const off = page.cursor?.o ? Number(page.cursor.o) : 0;
-    const rows = await this.prisma.matches.findMany({
+    const rows = await this.matchModel.findAll({
       where: { status: 'DISPUTED' },
       include: MATCH_INCLUDE,
-      orderBy: [{ updated_at: 'asc' }, { id: 'asc' }],
-      skip: off,
-      take: page.limit + 1,
+      order: [
+        ['updated_at', 'ASC'],
+        ['id', 'ASC'],
+      ],
+      limit: page.limit + 1,
+      offset: off,
     });
     const items = [];
     for (const m of rows.slice(0, page.limit)) items.push(await this.view.dto(m, user.id, user.roles));

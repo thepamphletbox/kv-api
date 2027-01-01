@@ -1,6 +1,8 @@
+import { Op } from 'sequelize';
 import { createTestApp, login, makeAdmin, makeChild, makeParent, TestCtx, testPhone } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
 import { SettleService } from '../src/modules/matches/settle.service';
+import { City, LeaderboardSnapshot, Player } from '../src/models';
 
 describe('Phase 2 friendly matches: setup, scoring, undo, commentary, confirm, rating, boards', () => {
   let ctx: TestCtx;
@@ -545,11 +547,8 @@ describe('Phase 2 friendly matches: setup, scoring, undo, commentary, confirm, r
 
   it('PLAYER leaderboard needs 5 rated matches; career ranks per scope; search and recent opponents', async () => {
     const [a, b] = [await mk(), await mk('FEMALE', 'Neha')];
-    const city = await ctx.prisma.cities.findFirstOrThrow({ where: { is_active: true } });
-    await ctx.prisma.players.updateMany({
-      where: { id: { in: [a.playerId, b.playerId] } },
-      data: { city_id: city.id },
-    });
+    const city = await City.findOne({ where: { is_active: true }, rejectOnEmpty: true });
+    await Player.update({ city_id: city.id }, { where: { id: { [Op.in]: [a.playerId, b.playerId] } } });
     for (let i = 0; i < 4; i++) await finish(a, b, 1);
     const board0 = await ctx
       .http()
@@ -613,7 +612,7 @@ describe('Phase 2 friendly matches: setup, scoring, undo, commentary, confirm, r
       .snapshotAll({ sportCode: 'BADMINTON' });
     expect(snap).toBeTruthy();
     expect(
-      await ctx.prisma.leaderboard_snapshots.count({ where: { type: 'PLAYER_RATING', sport_code: 'BADMINTON' } }),
+      await LeaderboardSnapshot.count({ where: { type: 'PLAYER_RATING', sport_code: 'BADMINTON' } }),
     ).toBeGreaterThan(0);
     // find people
     const byName = await ctx.http().get(`${S}/match-players/search?q=Neha&sportCode=BADMINTON`).set(a.auth).expect(200);

@@ -12,6 +12,7 @@ import {
 import { expectContract, expectProblem } from './support/contract';
 import { NotificationsService } from '../src/modules/notifications/notifications.service';
 import { ReviewsService } from '../src/modules/reviews/reviews.service';
+import { Attendance, AuditLog, Coach, Report, Review, Session } from '../src/models';
 
 describe('reviews (BR-30/31), coach reply, reports and moderation, review prompt job', () => {
   let ctx: TestCtx;
@@ -29,7 +30,7 @@ describe('reviews (BR-30/31), coach reply, reports and moderation, review prompt
   async function setup(attended = 4) {
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const batch = (
       await ctx
         .http()
@@ -59,17 +60,16 @@ describe('reviews (BR-30/31), coach reply, reports and moderation, review prompt
         .expect(201)
     ).body;
     const attend = async (playerId: string, count: number) => {
-      const sessions = await ctx.prisma.sessions.findMany({
+      const sessions = await Session.findAll({
         where: { batch_id: batch.id },
-        orderBy: { starts_at: 'asc' },
-        take: count,
+        order: [['starts_at', 'ASC']],
+        limit: count,
       });
       for (const x of sessions)
-        await ctx.prisma.attendance.upsert({
-          where: { session_id_player_id: { session_id: x.id, player_id: playerId } },
-          update: {},
-          create: { session_id: x.id, player_id: playerId, status: 'PRESENT', source: 'COACH', marked_at: new Date() },
-        });
+        await Attendance.bulkCreate(
+          [{ session_id: x.id, player_id: playerId, status: 'PRESENT', source: 'COACH', marked_at: new Date() }],
+          { ignoreDuplicates: true },
+        );
     };
     await attend(student.playerId, attended);
     return { coach, batch, student, enrolment, attend };
@@ -126,9 +126,7 @@ describe('reviews (BR-30/31), coach reply, reports and moderation, review prompt
     await attend(kid.id, 4);
     const r = await post(parent, { enrolmentId: e.id, stars: 4 }).expect(201);
     expect(r.body.authorLabel).toMatch(/^Ananya S · verified student/);
-    expect(await ctx.prisma.reviews.count({ where: { coach_id: coach.coachId, author_user_id: parent.userId } })).toBe(
-      1,
-    );
+    expect(await Review.count({ where: { coach_id: coach.coachId, author_user_id: parent.userId } })).toBe(1);
   });
 
   it('BR-31: profanity goes to the admin queue (hidden from the public) until approved', async () => {
@@ -151,7 +149,7 @@ describe('reviews (BR-30/31), coach reply, reports and moderation, review prompt
     expectContract(ok, '/admin/reviews/{reviewId}/moderate', 'post');
     expect(ok.body.status).toBe('PUBLISHED');
     expect((await publicList(student, coach.coachId)).body.items).toHaveLength(1);
-    expect(await ctx.prisma.audit_log.count({ where: { action: 'REVIEW_MODERATED', entity_id: r.body.id } })).toBe(1);
+    expect(await AuditLog.count({ where: { action: 'REVIEW_MODERATED', entity_id: r.body.id } })).toBe(1);
     await ctx
       .http()
       .post(`/v1/admin/reviews/${r.body.id}/moderate`)
@@ -239,7 +237,7 @@ describe('reviews (BR-30/31), coach reply, reports and moderation, review prompt
       .send({ status: 'DISMISSED', note: 'Verified attendance' })
       .expect(204);
     expectContract(done, '/admin/reports/{reportId}/resolve', 'post');
-    expect((await ctx.prisma.reports.findUniqueOrThrow({ where: { id: rep.id } })).status).toBe('DISMISSED');
+    expect((await Report.findOne({ where: { id: rep.id }, rejectOnEmpty: true })).status).toBe('DISMISSED');
     expectProblem(
       await ctx.http().post(`/v1/admin/reports/${rep.id}/resolve`).set(admin.auth).send({ status: 'ACTIONED' }),
       409,
@@ -274,20 +272,18 @@ describe('reviews (BR-30/31), coach reply, reports and moderation, review prompt
     try {
       const job = ctx.app.get(ReviewsService);
       expect(await job.promptDue({ batchId: batch.id })).toBe(0);
-      const s4 = await ctx.prisma.sessions.findMany({
+      const s4 = await Session.findAll({
         where: { batch_id: batch.id },
-        orderBy: { starts_at: 'asc' },
-        skip: 3,
-        take: 1,
+        order: [['starts_at', 'ASC']],
+        limit: 1,
+        offset: 3,
       });
-      await ctx.prisma.attendance.create({
-        data: {
-          session_id: s4[0].id,
-          player_id: student.playerId,
-          status: 'PRESENT',
-          source: 'COACH',
-          marked_at: new Date(),
-        },
+      await Attendance.create({
+        session_id: s4[0].id,
+        player_id: student.playerId,
+        status: 'PRESENT',
+        source: 'COACH',
+        marked_at: new Date(),
       });
       await ctx.redis.client.del(`rvprompt:${enrolment.id}`);
       expect(await job.promptDue({ batchId: batch.id })).toBe(1);

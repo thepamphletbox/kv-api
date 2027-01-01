@@ -1,8 +1,9 @@
 import { CanActivate, createParamDecorator, ExecutionContext, Injectable, SetMetadata } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { InjectModel } from '@nestjs/sequelize';
 import { AppError } from './problem';
-import { PrismaService } from './prisma.service';
 import { TokenService } from '../modules/auth/token.service';
+import { User, UserRole } from '../models';
 
 export type Role = 'STUDENT' | 'PARENT' | 'COACH' | 'ACADEMY_ADMIN' | 'PLATFORM_ADMIN' | 'SELECTOR';
 export interface AuthUser {
@@ -51,7 +52,7 @@ export class AuthGuard implements CanActivate {
   constructor(
     private readonly reflector: Reflector,
     private readonly tokens: TokenService,
-    private readonly prisma: PrismaService,
+    @InjectModel(User) private readonly userModel: typeof User,
   ) {}
 
   async canActivate(ctx: ExecutionContext): Promise<boolean> {
@@ -60,7 +61,10 @@ export class AuthGuard implements CanActivate {
     const h: string | undefined = req.headers.authorization;
     if (!h?.startsWith('Bearer ')) throw new AppError('UNAUTHORIZED', 'Missing bearer token');
     const claims = this.tokens.verifyAccess(h.slice(7));
-    const user = await this.prisma.users.findUnique({ where: { id: claims.sub }, include: { user_roles: true } });
+    const user = await this.userModel.findOne({
+      where: { id: claims.sub },
+      include: [{ model: UserRole, as: 'user_roles', separate: true }],
+    });
     if (!user || user.deleted_at || user.is_suspended) throw new AppError('UNAUTHORIZED', 'Account unavailable');
     const roles = user.user_roles.map((r) => r.role as Role);
     const header = req.headers['x-active-role'];

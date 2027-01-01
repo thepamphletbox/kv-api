@@ -1,3 +1,5 @@
+import { Enrolment, Player } from '../../models';
+import { Includeable } from 'sequelize';
 /** Review as the API shows it. `r` needs players(first_name,last_name) and optionally enrolments(created_at). */
 export function reviewDto(r: any, now: Date) {
   const months = r.enrolments?.created_at
@@ -16,7 +18,7 @@ export function reviewDto(r: any, now: Date) {
     editableUntil: r.editable_until.toISOString(),
   };
 }
-export const REVIEW_INCLUDE = {
-  players: { select: { first_name: true, last_name: true } },
-  enrolments: { select: { created_at: true } },
-} as const;
+export const REVIEW_INCLUDE: Includeable[] = [
+  { model: Player, as: 'players', attributes: ['first_name', 'last_name'] },
+  { model: Enrolment, as: 'enrolments', attributes: ['created_at'] },
+];

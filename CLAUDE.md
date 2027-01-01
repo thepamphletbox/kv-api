@@ -45,7 +45,7 @@ kv-kit's `spec/` is read-only from here, except `openapi.yaml` for contract chan
 ## Architecture
 
 - `src/modules/*`: one module per OpenAPI tag. Controllers are thin; services hold the flow.
-- `src/domain/*`: pure business rules (pricing, refunds, payouts, eligibility, scoring, Elo, volleyball engine). No Nest, no Prisma, no clock reads. Unit tests sit next to each file (`*.spec.ts`).
+- `src/domain/*`: pure business rules (pricing, refunds, payouts, eligibility, scoring, Elo, volleyball engine). No Nest, no Sequelize, no clock reads. Unit tests sit next to each file (`*.spec.ts`).
 - `src/common/*`: cross-cutting pieces (auth, problem, idempotency, rate limit, clock, money, ids, pagination, config, logger). See `src/common/README.md`.
 - `src/telemetry/*`: OpenTelemetry start-up (`start-api.ts` / `start-worker.ts` must stay the first import of `main.ts` / `worker.ts`), URL redaction, job spans and metrics. See docs/TDD.md §10.
 - `src/jobs/registry.ts`: every scheduled job, its IST cron and the service method it runs. `src/worker.ts` runs them in a separate process on BullMQ. Never use in-process timers or `@nestjs/schedule`.
@@ -55,9 +55,12 @@ kv-kit's `spec/` is read-only from here, except `openapi.yaml` for contract chan
 
 ## Database
 
-- PostgreSQL 18 with PostGIS, through Prisma 6. `prisma/migrations/` is the source of truth. See `prisma/README.md`.
-- **Every schema change is a new numbered SQL migration**: `pnpm migration:create <short_name>` makes `00NN_<short_name>/migration.sql`. Never edit one that exists. Then `pnpm migration:run`, update `schema.prisma` and `pnpm prisma:generate`.
-- Migrations are forward-only (Prisma has no down migrations). Write them additive, with backfills in the same file.
+- PostgreSQL 18 with PostGIS, through Sequelize 6 and sequelize-typescript, as pb-api. `src/database/migrations/` is the source of truth; `src/models/` describes it. See `src/database/README.md`.
+- **Every schema change is a new migration**: `pnpm migration:create <short-name>`. Never edit one that exists. Then `pnpm migration:run` and update the model in `src/models/`.
+- Every migration has a `down` for local use; a release only goes forward. Write them additive, with backfills in the same file.
+- **Pass `transaction: tx` to every query inside a `sequelize.transaction(async (tx) => …)`**, helpers included. The tests fail a query that doesn't (`test/support/transaction-guard.ts`).
+- `undefined` in a `where` throws in Sequelize: spread optional filters in (`...(q.status ? { status: q.status } : {})`).
+- `update`, `destroy` and `upsert` can't filter on a joined table: look up the ids first.
 
 ## Commits and tests
 

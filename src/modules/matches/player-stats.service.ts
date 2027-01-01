@@ -1,8 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, QueryTypes, fn, col, literal } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { AWARDS } from '../../domain/vb-awards';
@@ -10,6 +12,22 @@ import { PROVISIONAL_MATCHES } from '../../domain/match-rating';
 import { dateStr } from '../me/presenters';
 import { LeaderboardsService } from '../scores/leaderboards.service';
 import { MatchViewService } from './match-view.service';
+import {
+  City,
+  Follow,
+  Match,
+  MatchAward,
+  MatchGame,
+  MatchSidePlayer,
+  Player,
+  PlayerCareerStats,
+  PlayerMatchStats,
+  Sport,
+  User,
+  VbMatchStats,
+} from '../../models';
+
+const VB_SUMS = ['kills', 'aces', 'blocks', 'digs', 'assists', 'attack_errors'] as const;
 
 const sportQ = z.object({ sportCode: z.string().min(2).max(40), vsPlayerId: z.string().uuid().optional() });
 const searchQ = z.object({ q: z.string().trim().min(2).max(60), sportCode: z.string().max(40).optional() });
@@ -19,7 +37,17 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 @Injectable()
 export class PlayerStatsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Follow) private readonly followModel: typeof Follow,
+    @InjectModel(MatchAward) private readonly matchAwardModel: typeof MatchAward,
+    @InjectModel(MatchGame) private readonly matchGameModel: typeof MatchGame,
+    @InjectModel(MatchSidePlayer) private readonly matchSidePlayerModel: typeof MatchSidePlayer,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(PlayerCareerStats) private readonly playerCareerStatsModel: typeof PlayerCareerStats,
+    @InjectModel(PlayerMatchStats) private readonly playerMatchStatsModel: typeof PlayerMatchStats,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(User) private readonly userModel: typeof User,
+    @InjectModel(VbMatchStats) private readonly vbMatchStatsModel: typeof VbMatchStats,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
     private readonly boards: LeaderboardsService,
@@ -27,9 +55,12 @@ export class PlayerStatsService {
 
   /** BR-24: a minor's stats are visible to the owner, or to everyone with LEADERBOARD_PUBLIC consent */
   private async visiblePlayer(user: AuthUser, id: string) {
-    const p = await this.prisma.players.findFirst({
+    const p = await this.playerModel.findOne({
       where: { id, deleted_at: null },
-      include: { cities: true, users: { include: { cities: true } } },
+      include: [
+        { model: City, as: 'cities' },
+        { model: User, as: 'users', include: [{ model: City, as: 'cities' }] },
+      ],
     });
     if (!p) throw new AppError('NOT_FOUND', 'Player not found', 404);
     const minor = ageOn(dateStr(p.dob), this.clock.now()) < 18;
@@ -39,16 +70,23 @@ export class PlayerStatsService {
     return { p, label: this.view.label(p, user.id, pub) };
   }
   private async sport(code: string) {
-    if (!(await this.prisma.sports.findUnique({ where: { code } })))
-      throw new AppError('NOT_FOUND', 'Sport not found', 404);
+    if (!(await this.sportModel.findOne({ where: { code } }))) throw new AppError('NOT_FOUND', 'Sport not found', 404);
   }
 
-  async formOf(playerId: string, sportCode: string) {
-    const rows = await this.prisma.player_match_stats.findMany({
-      where: { player_id: playerId, matches: { status: 'CONFIRMED', rated: true, sport_code: sportCode } },
-      include: { matches: true },
-      orderBy: [{ matches: { confirmed_at: 'desc' } }, { match_id: 'desc' }],
-      take: 5,
+  async formOf(playerId: string, sportCode?: string) {
+    const rows = await this.playerMatchStatsModel.findAll({
+      where: {
+        player_id: playerId,
+        '$matches.status$': 'CONFIRMED',
+        '$matches.rated$': true,
+        ...(sportCode ? { '$matches.sport_code$': sportCode } : {}),
+      },
+      include: [{ model: Match, as: 'matches' }],
+      order: [
+        [{ model: Match, as: 'matches' }, 'confirmed_at', 'DESC'],
+        ['match_id', 'DESC'],
+      ],
+      limit: 5,
     });
     const results = rows.map((r) => (r.won ? 'W' : 'L') as 'W' | 'L');
     return {
@@ -65,9 +103,7 @@ export class PlayerStatsService {
     const q = parse(sportQ, { sportCode: q0.sportCode });
     await this.sport(q.sportCode);
     const { p, label } = await this.visiblePlayer(user, id);
-    const c = await this.prisma.player_career_stats.findUnique({
-      where: { player_id_sport_code: { player_id: id, sport_code: q.sportCode } },
-    });
+    const c = await this.playerCareerStatsModel.findOne({ where: { player_id: id, sport_code: q.sportCode } });
     const matches = c?.matches ?? 0;
     const per = (n: number) => (matches ? Math.round((n / matches) * 100) / 100 : 0);
     const ranked = (c?.rated_matches ?? 0) >= MIN_BOARD_MATCHES;
@@ -111,32 +147,32 @@ export class PlayerStatsService {
 
   /** V5 career block (D-186): award counts and rally-stat totals over confirmed DETAILED matches */
   private async vbCareer(playerId: string) {
-    const ok = { matches: { status: 'CONFIRMED' } };
+    const q = {
+      where: { player_id: playerId, '$matches.status$': 'CONFIRMED' },
+      include: [{ model: Match, as: 'matches', attributes: [] }],
+    };
     const [aw, st] = await Promise.all([
-      this.prisma.match_awards.groupBy({
-        by: ['award'],
-        where: { player_id: playerId, ...ok },
-        _count: { _all: true },
-      }),
-      this.prisma.vb_match_stats.aggregate({
-        where: { player_id: playerId, ...ok },
-        _sum: { kills: true, aces: true, blocks: true, digs: true, assists: true, attack_errors: true },
-        _count: { _all: true },
-      }),
+      this.matchAwardModel.findAll({
+        ...q,
+        attributes: ['award', [fn('COUNT', col('*')), 'n']],
+        group: ['award'],
+        raw: true,
+      }) as unknown as Promise<{ award: string; n: number }[]>,
+      this.vbMatchStatsModel.findAll({ ...q, attributes: [...VB_SUMS] }),
     ]);
     const awards: Record<string, number> = Object.fromEntries(AWARDS.map((a) => [a, 0]));
-    for (const a of aw) awards[a.award] = a._count._all;
-    const sum = st._sum;
+    for (const a of aw) awards[a.award] = a.n;
+    const sum = (k: (typeof VB_SUMS)[number]) => st.reduce((t, r) => t + r[k], 0);
     return {
       awards,
       volleyball: {
-        detailedMatches: st._count._all,
-        kills: sum.kills ?? 0,
-        aces: sum.aces ?? 0,
-        blocks: sum.blocks ?? 0,
-        digs: sum.digs ?? 0,
-        assists: sum.assists ?? 0,
-        attackErrors: sum.attack_errors ?? 0,
+        detailedMatches: st.length,
+        kills: sum('kills'),
+        aces: sum('aces'),
+        blocks: sum('blocks'),
+        digs: sum('digs'),
+        assists: sum('assists'),
+        attackErrors: sum('attack_errors'),
       },
     };
   }
@@ -145,19 +181,25 @@ export class PlayerStatsService {
   async highlights(user: AuthUser) {
     const since = new Date(this.clock.now().getTime() - 14 * 86_400_000);
     const followed = (
-      await this.prisma.follows.findMany({
-        where: { user_id: user.id, target_type: 'USER' },
-        select: { target_id: true },
-      })
+      await this.followModel.findAll({ attributes: ['target_id'], where: { user_id: user.id, target_type: 'USER' } })
     ).map((f) => f.target_id);
-    const rows = await this.prisma.match_awards.findMany({
+    const rows = await this.matchAwardModel.findAll({
       where: {
-        matches: { status: 'CONFIRMED', confirmed_at: { gte: since }, sport_code: 'VOLLEYBALL' },
-        players: { owner_user_id: { in: [user.id, ...followed] }, deleted_at: null },
+        '$matches.status$': 'CONFIRMED',
+        '$matches.confirmed_at$': { [Op.gte]: since },
+        '$matches.sport_code$': 'VOLLEYBALL',
+        '$players.owner_user_id$': { [Op.in]: [user.id, ...followed] },
+        '$players.deleted_at$': null,
       },
-      include: { players: true, matches: true },
-      orderBy: [{ matches: { confirmed_at: 'desc' } }, { id: 'asc' }],
-      take: 60,
+      include: [
+        { model: Player, as: 'players' },
+        { model: Match, as: 'matches' },
+      ],
+      order: [
+        [{ model: Match, as: 'matches' }, 'confirmed_at', 'DESC'],
+        ['id', 'ASC'],
+      ],
+      limit: 60,
     });
     const pub = await this.view.publicSet(rows.map((r) => r.player_id));
     const order = AWARDS as readonly string[];
@@ -200,23 +242,26 @@ export class PlayerStatsService {
     await this.visiblePlayer(user, id);
     const vsId =
       q.vsPlayerId ??
-      (await this.prisma.players.findFirst({ where: { owner_user_id: user.id, is_self: true, deleted_at: null } }))?.id;
+      (await this.playerModel.findOne({ where: { owner_user_id: user.id, is_self: true, deleted_at: null } }))?.id;
     if (!vsId)
       throw new AppError('VALIDATION_FAILED', 'vsPlayerId is required (you have no player profile)', 400, [
         { field: 'vsPlayerId', message: 'required' },
       ]);
-    if (!(await this.prisma.players.findFirst({ where: { id: vsId, owner_user_id: user.id, deleted_at: null } })))
+    if (!(await this.playerModel.findOne({ where: { id: vsId, owner_user_id: user.id, deleted_at: null } })))
       throw new AppError('FORBIDDEN', 'vsPlayerId must be one of your players', 403);
-    const rows = await this.prisma.$queryRaw<{ match_id: string; side_no: number; won: boolean; confirmed_at: Date }[]>`
+    const rows = await this.sequelize.query<{ match_id: string; side_no: number; won: boolean; confirmed_at: Date }>(
+      `
       SELECT a.match_id, a.side_no, a.won, m.confirmed_at FROM player_match_stats a
-      JOIN player_match_stats b ON b.match_id = a.match_id AND b.player_id = ${vsId}::uuid AND b.side_no <> a.side_no
+      JOIN player_match_stats b ON b.match_id = a.match_id AND b.player_id = $1::uuid AND b.side_no <> a.side_no
       JOIN matches m ON m.id = a.match_id
-      WHERE a.player_id = ${id}::uuid AND m.status = 'CONFIRMED' AND m.rated AND m.sport_code = ${q.sportCode}
-      ORDER BY m.confirmed_at DESC, a.match_id DESC`;
+      WHERE a.player_id = $2::uuid AND m.status = 'CONFIRMED' AND m.rated AND m.sport_code = $3
+      ORDER BY m.confirmed_at DESC, a.match_id DESC`,
+      { bind: [vsId, id, q.sportCode], type: QueryTypes.SELECT },
+    );
     const games = rows.length
-      ? await this.prisma.match_games.findMany({
-          where: { match_id: { in: rows.map((r) => r.match_id) } },
-          orderBy: { game_no: 'asc' },
+      ? await this.matchGameModel.findAll({
+          where: { match_id: { [Op.in]: rows.map((r) => r.match_id) } },
+          order: [['game_no', 'ASC']],
         })
       : [];
     let pf = 0;
@@ -251,8 +296,8 @@ export class PlayerStatsService {
   private async card(viewerId: string, ps: any[], sportCode?: string) {
     const pub = await this.view.publicSet(ps.map((p) => p.id));
     const career = ps.length
-      ? await this.prisma.player_career_stats.findMany({
-          where: { player_id: { in: ps.map((p) => p.id) }, ...(sportCode ? { sport_code: sportCode } : {}) },
+      ? await this.playerCareerStatsModel.findAll({
+          where: { player_id: { [Op.in]: ps.map((p) => p.id) }, ...(sportCode ? { sport_code: sportCode } : {}) },
         })
       : [];
     return ps.map((p) => {
@@ -276,39 +321,53 @@ export class PlayerStatsService {
   /** name (adults only), exact 10 digit phone (adults' self profile) or player id (QR; works for a child shown by the parent) */
   async search(user: AuthUser, q0: Record<string, any>) {
     const q = parse(searchQ, { q: q0.q, sportCode: q0.sportCode || undefined });
-    const include = { cities: true, users: { include: { cities: true } } };
+    const include = [
+      { model: City, as: 'cities' },
+      { model: User, as: 'users', include: [{ model: City, as: 'cities' }] },
+    ];
     const adultBefore = new Date(this.clock.now().getTime() - 18 * 365.25 * 86_400_000);
     let ps: any[];
-    if (UUID.test(q.q)) ps = await this.prisma.players.findMany({ where: { id: q.q, deleted_at: null }, include });
+    if (UUID.test(q.q)) ps = await this.playerModel.findAll({ where: { id: q.q, deleted_at: null }, include });
     else if (/^[6-9][0-9]{9}$/.test(q.q))
-      ps = await this.prisma.players.findMany({
+      ps = await this.playerModel.findAll({
         where: {
           is_self: true,
           deleted_at: null,
-          dob: { lte: adultBefore },
-          users: { phone_e164: `+91${q.q}`, deleted_at: null, is_suspended: false },
+          dob: { [Op.lte]: adultBefore },
+          '$users.phone_e164$': `+91${q.q}`,
+          '$users.deleted_at$': null,
+          '$users.is_suspended$': false,
         },
         include,
       });
     else {
       const words = q.q.split(/\s+/).filter(Boolean).slice(0, 3);
-      ps = await this.prisma.players.findMany({
+      ps = await this.playerModel.findAll({
         where: {
           deleted_at: null,
-          dob: { lte: adultBefore },
-          owner_user_id: { not: user.id },
-          users: { is_suspended: false, deleted_at: null },
-          ...(q.sportCode ? { player_sports: { some: { sport_code: q.sportCode } } } : {}),
-          AND: words.map((w) => ({
-            OR: [
-              { first_name: { contains: w, mode: 'insensitive' as const } },
-              { last_name: { contains: w, mode: 'insensitive' as const } },
-            ],
+          dob: { [Op.lte]: adultBefore },
+          owner_user_id: { [Op.ne]: user.id },
+          '$users.is_suspended$': false,
+          '$users.deleted_at$': null,
+          ...(q.sportCode
+            ? {
+                id: {
+                  [Op.in]: literal(
+                    `(SELECT ps.player_id FROM player_sports ps WHERE ps.sport_code = ${this.sequelize.escape(q.sportCode)})`,
+                  ),
+                },
+              }
+            : {}),
+          [Op.and]: words.map((w) => ({
+            [Op.or]: [{ first_name: { [Op.iLike]: `%${w}%` } }, { last_name: { [Op.iLike]: `%${w}%` } }],
           })),
         },
         include,
-        orderBy: [{ first_name: 'asc' }, { id: 'asc' }],
-        take: 20,
+        order: [
+          ['first_name', 'ASC'],
+          ['id', 'ASC'],
+        ],
+        limit: 20,
       });
     }
     return this.card(
@@ -320,26 +379,39 @@ export class PlayerStatsService {
 
   async recent(user: AuthUser, q0: Record<string, any>) {
     const sportCode = q0.sportCode ? String(q0.sportCode) : undefined;
-    const mineRows = await this.prisma.match_side_players.findMany({
+    const mineRows = await this.matchSidePlayerModel.findAll({
+      attributes: ['match_id'],
       where: {
-        players: { owner_user_id: user.id },
-        matches: {
-          status: { in: ['LIVE', 'SUBMITTED', 'CONFIRMED'] },
-          ...(sportCode ? { sport_code: sportCode } : {}),
-        },
+        '$players.owner_user_id$': user.id,
+        '$matches.status$': { [Op.in]: ['LIVE', 'SUBMITTED', 'CONFIRMED'] },
+        ...(sportCode ? { '$matches.sport_code$': sportCode } : {}),
       },
-      select: { match_id: true },
-      orderBy: { matches: { created_at: 'desc' } },
-      take: 30,
+      include: [
+        { model: Player, as: 'players', attributes: [] },
+        { model: Match, as: 'matches', attributes: [] },
+      ],
+      order: [[{ model: Match, as: 'matches' }, 'created_at', 'DESC']],
+      limit: 30,
     });
-    const others = await this.prisma.match_side_players.findMany({
+    const others = await this.matchSidePlayerModel.findAll({
       where: {
-        match_id: { in: mineRows.map((r) => r.match_id) },
-        player_id: { not: null },
-        players: { owner_user_id: { not: user.id }, deleted_at: null },
+        match_id: { [Op.in]: mineRows.map((r) => r.match_id) },
+        player_id: { [Op.ne]: null },
+        '$players.owner_user_id$': { [Op.ne]: user.id },
+        '$players.deleted_at$': null,
       },
-      include: { players: { include: { cities: true, users: { include: { cities: true } } } }, matches: true },
-      orderBy: { matches: { created_at: 'desc' } },
+      include: [
+        {
+          model: Player,
+          as: 'players',
+          include: [
+            { model: City, as: 'cities' },
+            { model: User, as: 'users', include: [{ model: City, as: 'cities' }] },
+          ],
+        },
+        { model: Match, as: 'matches' },
+      ],
+      order: [[{ model: Match, as: 'matches' }, 'created_at', 'DESC']],
     });
     const seen = new Set<string>();
     const ps: any[] = [];
@@ -356,7 +428,7 @@ export class PlayerStatsService {
   /** minimal card for picking a scorer by phone: first name and initial only, no phone echoed */
   async lookupUser(user: AuthUser, q: Record<string, any>) {
     const phone = parse(z.object({ phone: z.string().regex(/^[6-9][0-9]{9}$/) }), { phone: q.phone }).phone;
-    const u = await this.prisma.users.findFirst({
+    const u = await this.userModel.findOne({
       where: { phone_e164: `+91${phone}`, deleted_at: null, is_suspended: false },
     });
     if (!u || u.id === user.id) throw new AppError('NOT_FOUND', 'No user with that number', 404);

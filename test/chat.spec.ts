@@ -10,6 +10,7 @@ import {
   verifyCoach,
 } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { ChatThread, Coach, Report, Upload } from '../src/models';
 
 describe('chat: threads, messages, masking (BR-50), relationship rules (BR-03/42), first response, report and block', () => {
   let ctx: TestCtx;
@@ -24,7 +25,7 @@ describe('chat: threads, messages, masking (BR-50), relationship rules (BR-03/42
   const coachOf = async (name = 'Ravi Kumar') => {
     const c = await makeVenueCoach(ctx, name);
     await verifyCoach(ctx, c.coachId);
-    await ctx.prisma.coaches.update({ where: { id: c.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: c.coachId } });
     return c;
   };
   const student = async (first = 'Sneha') => {
@@ -118,7 +119,7 @@ describe('chat: threads, messages, masking (BR-50), relationship rules (BR-03/42
     const s = await student();
     const t = (await start(s, { coachId: coach.coachId }).expect(201)).body;
     for (const b of ['one', 'two', 'three']) await say(s, t.id, { body: b }).expect(201);
-    const thread = () => ctx.prisma.chat_threads.findUniqueOrThrow({ where: { id: t.id } });
+    const thread = () => ChatThread.findOne({ where: { id: t.id }, rejectOnEmpty: true });
     expect((await thread()).first_response_at).toBeNull();
     const l0 = await ctx.http().get('/v1/chat/threads').set(coach.auth).expect(200);
     expectContract(l0, '/chat/threads', 'get');
@@ -207,21 +208,19 @@ describe('chat: threads, messages, masking (BR-50), relationship rules (BR-03/42
     ).toBe('[image]');
     expectProblem(await say(s, t.id, { imageKey: 'nope/none.png' }), 422, 'VALIDATION_FAILED');
     expectProblem(await say(s, t.id, { imageKey: await upload(ctx, s.auth, 'AVATAR') }), 422, 'VALIDATION_FAILED'); // wrong purpose
-    await ctx.prisma.uploads.create({
-      data: {
-        key: `chat/pdf-${key()}`,
-        owner_user_id: s.userId,
-        purpose: 'CHAT_IMAGE',
-        content_type: 'application/pdf',
-        size_bytes: 1000,
-      },
+    await Upload.create({
+      key: `chat/pdf-${key()}`,
+      owner_user_id: s.userId,
+      purpose: 'CHAT_IMAGE',
+      content_type: 'application/pdf',
+      size_bytes: 1000,
     });
     const pdf = (
-      await ctx.prisma.uploads.findFirstOrThrow({ where: { owner_user_id: s.userId, content_type: 'application/pdf' } })
+      await Upload.findOne({ where: { owner_user_id: s.userId, content_type: 'application/pdf' }, rejectOnEmpty: true })
     ).key;
     expectProblem(await say(s, t.id, { imageKey: pdf }), 422, 'VALIDATION_FAILED');
     expectProblem(await say(coach, t.id, { imageKey: k }), 422, 'VALIDATION_FAILED'); // somebody else's key
-    await ctx.prisma.uploads.update({ where: { key: k }, data: { size_bytes: 6 * 1024 * 1024 } });
+    await Upload.update({ size_bytes: 6 * 1024 * 1024 }, { where: { key: k } });
     expectProblem(await say(s, t.id, { imageKey: k }), 422, 'VALIDATION_FAILED');
   });
 
@@ -252,7 +251,7 @@ describe('chat: threads, messages, masking (BR-50), relationship rules (BR-03/42
       .send({ targetType: 'CHAT_THREAD', targetId: t.id, reason: 'Abusive language' })
       .expect(201);
     expectContract(r, '/reports', 'post');
-    expect(await ctx.prisma.reports.count({ where: { reporter_user_id: s.userId, target_id: t.id } })).toBe(1);
+    expect(await Report.count({ where: { reporter_user_id: s.userId, target_id: t.id } })).toBe(1);
     expectProblem(await say(coach, t.id, { body: 'still there?' }), 403, 'FORBIDDEN');
     expectProblem(await say(s, t.id, { body: 'hi' }), 403, 'FORBIDDEN');
     expect(

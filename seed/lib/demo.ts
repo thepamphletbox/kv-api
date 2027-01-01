@@ -1,4 +1,3 @@
-import { PrismaClient } from '@prisma/client';
 import { uuidV5 } from '../../src/common/ids';
 import { coachScore, playerRating } from '../../src/domain/scores';
 import { addDays, addMonths, istDateOf, isoWeekday, istToUtc } from '../../src/domain/time';
@@ -6,6 +5,39 @@ import sportsJson from '../data/sports.json';
 import { seedAcademyOwner } from './academy-demo';
 import { seedAdmin } from './admin';
 import { CITIES, cityId, seedReference } from './ref';
+import {
+  Academy,
+  Assessment,
+  AssessmentScore,
+  Attendance,
+  AuditLog,
+  Batch,
+  BatchSchedule,
+  Booking,
+  Coach,
+  CoachScore,
+  CoachSport,
+  Consent,
+  Credential,
+  Enrolment,
+  Favourite,
+  Invoice,
+  Payment,
+  Player,
+  PlayerRating,
+  PlayerSport,
+  Review,
+  Session,
+  SessionParticipant,
+  Slot,
+  SportCityOverride,
+  SportSkill,
+  User,
+  UserRole,
+  UserSport,
+  Venue,
+  VenueSport,
+} from '../../src/models';
 
 /** PRD section 16 demo data. Deterministic (fixed PRNG seed, derived ids); dates are relative to "now". Run once per database. */
 const NS = '3d8f2b7a-1c64-4e0a-9d2e-5a7b6c8d9e01';
@@ -130,12 +162,12 @@ async function chunked(rows: any[], fn: (c: any[]) => Promise<unknown>, size = 1
   for (let i = 0; i < rows.length; i += size) await fn(rows.slice(i, i + size));
 }
 
-export async function seedDemo(prisma: PrismaClient, log: (m: string) => void = () => undefined) {
-  await seedReference(prisma);
-  const adminId = await seedAdmin(prisma);
-  await seedFreshLogins(prisma);
-  await seedAcademyOwner(prisma, DEMO_LOGINS.academyOwner, log);
-  if (await prisma.users.findUnique({ where: { phone_e164: `+91${DEMO_LOGINS.coach}` } })) {
+export async function seedDemo(log: (m: string) => void = () => undefined) {
+  await seedReference();
+  const adminId = await seedAdmin();
+  await seedFreshLogins();
+  await seedAcademyOwner(DEMO_LOGINS.academyOwner, log);
+  if (await User.findOne({ where: { phone_e164: `+91${DEMO_LOGINS.coach}` } })) {
     log('demo data already present: nothing to do (reset the database to reseed)');
     return { skipped: true };
   }
@@ -146,7 +178,7 @@ export async function seedDemo(prisma: PrismaClient, log: (m: string) => void = 
     code: s.code as string,
     venueTypes: s.venueTypes.map((v: any) => v.code as string),
   }));
-  const skillRows = await prisma.sport_skills.findMany({ where: { active: true } });
+  const skillRows = await SportSkill.findAll({ where: { active: true } });
   const skillsOf = (code: string) => skillRows.filter((k) => k.sport_code === code).map((k) => k.code);
   const cityNames = CITIES.map((c) => c.name);
   const cityPoint = (name: string) => {
@@ -160,12 +192,10 @@ export async function seedDemo(prisma: PrismaClient, log: (m: string) => void = 
   };
 
   // ---------- reference overrides: every sport is live in every launch city (BR-01) ----------
-  await prisma.sport_city_overrides.createMany({
-    data: sports.flatMap((s) =>
-      cityNames.map((c) => ({ sport_code: s.code, city_id: cityId(c), force_enabled: true })),
-    ),
-    skipDuplicates: true,
-  });
+  await SportCityOverride.bulkCreate(
+    sports.flatMap((s) => cityNames.map((c) => ({ sport_code: s.code, city_id: cityId(c), force_enabled: true }))),
+    { ignoreDuplicates: true },
+  );
 
   // ---------- users ----------
   const users: any[] = [];
@@ -1127,27 +1157,28 @@ export async function seedDemo(prisma: PrismaClient, log: (m: string) => void = 
     `writing ${users.length} users, ${coaches.length} coaches, ${venues.length} venues, ${batches.length} batches, ${players.length} players, ${enrolments.length} enrolments, ${sessions.length} sessions`,
   );
   // users first (academy needs its admin); academy row is created after users
-  await chunked(users, (c) => prisma.users.createMany({ data: c, skipDuplicates: true }));
-  await chunked(roles, (c) => prisma.user_roles.createMany({ data: c, skipDuplicates: true }));
-  await prisma.academies.upsert({
-    where: { id: academyId },
-    update: {},
-    create: {
-      id: academyId,
-      name: 'Kochi Sports Academy',
-      admin_user_id: academyAdmin,
-      city_id: cityId('Kochi'),
-      created_at: now,
-    },
-  });
-  await chunked(coaches, (c) => prisma.coaches.createMany({ data: c, skipDuplicates: true }));
-  await chunked(coachSports, (c) => prisma.coach_sports.createMany({ data: c, skipDuplicates: true }));
-  await chunked(creds, (c) => prisma.credentials.createMany({ data: c, skipDuplicates: true }));
-  await chunked(audits, (c) => prisma.audit_log.createMany({ data: c }));
-  await chunked(venues, (c) => prisma.venues.createMany({ data: c, skipDuplicates: true }));
-  await chunked(venueSports, (c) => prisma.venue_sports.createMany({ data: c, skipDuplicates: true }));
-  await chunked(players, (c) => prisma.players.createMany({ data: c, skipDuplicates: true }));
-  await chunked(playerSports, (c) => prisma.player_sports.createMany({ data: c, skipDuplicates: true }));
+  await chunked(users, (c) => User.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(roles, (c) => UserRole.bulkCreate(c, { ignoreDuplicates: true }));
+  await Academy.bulkCreate(
+    [
+      {
+        id: academyId,
+        name: 'Kochi Sports Academy',
+        admin_user_id: academyAdmin,
+        city_id: cityId('Kochi'),
+        created_at: now,
+      },
+    ],
+    { ignoreDuplicates: true },
+  );
+  await chunked(coaches, (c) => Coach.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(coachSports, (c) => CoachSport.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(creds, (c) => Credential.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(audits, (c) => AuditLog.bulkCreate(c));
+  await chunked(venues, (c) => Venue.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(venueSports, (c) => VenueSport.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(players, (c) => Player.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(playerSports, (c) => PlayerSport.bulkCreate(c, { ignoreDuplicates: true }));
   const userSportKeys = new Set<string>();
   const userSports = pRecs
     .filter((r) => {
@@ -1157,38 +1188,34 @@ export async function seedDemo(prisma: PrismaClient, log: (m: string) => void = 
       return true;
     })
     .map((r) => ({ user_id: r.userId, sport_code: r.sport }));
-  await chunked(userSports, (c) => prisma.user_sports.createMany({ data: c, skipDuplicates: true }));
-  await chunked(consents, (c) => prisma.consents.createMany({ data: c, skipDuplicates: true }));
-  await chunked(batches, (c) => prisma.batches.createMany({ data: c, skipDuplicates: true }));
-  await chunked(schedules, (c) => prisma.batch_schedule.createMany({ data: c, skipDuplicates: true }));
-  await chunked([...sessions, ...oneOnOneSessions], (c) =>
-    prisma.sessions.createMany({ data: c, skipDuplicates: true }),
-  );
-  await chunked(slots, (c) => prisma.slots.createMany({ data: c, skipDuplicates: true }));
-  await chunked(enrolments, (c) => prisma.enrolments.createMany({ data: c, skipDuplicates: true }));
-  await chunked(bookings, (c) => prisma.bookings.createMany({ data: c, skipDuplicates: true }));
+  await chunked(userSports, (c) => UserSport.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(consents, (c) => Consent.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(batches, (c) => Batch.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(schedules, (c) => BatchSchedule.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked([...sessions, ...oneOnOneSessions], (c) => Session.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(slots, (c) => Slot.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(enrolments, (c) => Enrolment.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(bookings, (c) => Booking.bulkCreate(c, { ignoreDuplicates: true }));
   await chunked([...participants, ...oneOnOneParts], (c) =>
-    prisma.session_participants.createMany({ data: c, skipDuplicates: true }),
+    SessionParticipant.bulkCreate(c, { ignoreDuplicates: true }),
   );
-  await chunked([...attendance, ...oneOnOneAtt], (c) =>
-    prisma.attendance.createMany({ data: c, skipDuplicates: true }),
-  );
-  await chunked(payments, (c) => prisma.payments.createMany({ data: c, skipDuplicates: true }));
-  await chunked(invoices, (c) => prisma.invoices.createMany({ data: c, skipDuplicates: true }));
-  await chunked(reviews, (c) => prisma.reviews.createMany({ data: c, skipDuplicates: true }));
-  await chunked(assessments, (c) => prisma.assessments.createMany({ data: c, skipDuplicates: true }));
-  await chunked(assessScores, (c) => prisma.assessment_scores.createMany({ data: c, skipDuplicates: true }));
-  await chunked(ratings, (c) => prisma.player_ratings.createMany({ data: c, skipDuplicates: true }));
-  await chunked(scores, (c) => prisma.coach_scores.createMany({ data: c, skipDuplicates: true }));
+  await chunked([...attendance, ...oneOnOneAtt], (c) => Attendance.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(payments, (c) => Payment.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(invoices, (c) => Invoice.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(reviews, (c) => Review.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(assessments, (c) => Assessment.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(assessScores, (c) => AssessmentScore.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(ratings, (c) => PlayerRating.bulkCreate(c, { ignoreDuplicates: true }));
+  await chunked(scores, (c) => CoachScore.bulkCreate(c, { ignoreDuplicates: true }));
   const sneha = id('user:adult:0');
-  await prisma.favourites.createMany({
-    data: [ravi.id, coachRecs.find((c) => c.name === 'Prakash K')!.id].map((coach_id) => ({
+  await Favourite.bulkCreate(
+    [ravi.id, coachRecs.find((c) => c.name === 'Prakash K')!.id].map((coach_id) => ({
       user_id: sneha,
       coach_id,
       created_at: now,
     })),
-    skipDuplicates: true,
-  });
+    { ignoreDuplicates: true },
+  );
   return {
     skipped: false,
     users: users.length,
@@ -1213,90 +1240,87 @@ function addDaysDate(d: Date, n: number) {
 }
 
 /** Idempotent extras (also applied to existing DBs): a brand-new student and a not-yet-verified coach with no activity. */
-export async function seedFreshLogins(prisma: PrismaClient) {
+export async function seedFreshLogins() {
   const now = new Date();
   const city = cityId('Kochi');
   const mkUser = async (phone: string, name: string, role: 'STUDENT' | 'COACH', kyc: 'NOT_STARTED' | 'PASSED') => {
     const uid = uuidV5(`demo:user:fresh:${phone}`, NS);
-    const u = await prisma.users.upsert({
-      where: { phone_e164: `+91${phone}` },
-      update: { deleted_at: null, is_suspended: false },
-      create: {
-        id: uid,
-        phone_e164: `+91${phone}`,
-        name,
-        city_id: city,
-        last_active_role: role,
-        kyc_status: kyc,
-        created_at: now,
-        updated_at: now,
-      },
-    });
-    await prisma.user_roles.upsert({
-      where: { user_id_role: { user_id: u.id, role } },
-      update: {},
-      create: { user_id: u.id, role },
-    });
-    await prisma.user_sports.upsert({
-      where: { user_id_sport_code: { user_id: u.id, sport_code: 'BADMINTON' } },
-      update: {},
-      create: { user_id: u.id, sport_code: 'BADMINTON' },
-    });
+    await User.bulkCreate(
+      [
+        {
+          id: uid,
+          phone_e164: `+91${phone}`,
+          name,
+          city_id: city,
+          last_active_role: role,
+          kyc_status: kyc,
+          created_at: now,
+          updated_at: now,
+          deleted_at: null,
+          is_suspended: false,
+        },
+      ],
+      { updateOnDuplicate: ['deleted_at', 'is_suspended'], conflictAttributes: ['phone_e164'] },
+    );
+    const u = await User.findOne({ where: { phone_e164: `+91${phone}` }, rejectOnEmpty: true });
+    await UserRole.bulkCreate([{ user_id: u.id, role }], { ignoreDuplicates: true });
+    await UserSport.bulkCreate([{ user_id: u.id, sport_code: 'BADMINTON' }], { ignoreDuplicates: true });
     return u.id;
   };
   const sid = await mkUser(DEMO_LOGINS.freshStudent, 'Nisha Pillai', 'STUDENT', 'NOT_STARTED');
   const pid = uuidV5('demo:player:fresh:student', NS);
   const dob = new Date(now);
   dob.setUTCFullYear(dob.getUTCFullYear() - 24);
-  await prisma.players.upsert({
-    where: { id: pid },
-    update: {},
-    create: {
-      id: pid,
-      owner_user_id: sid,
-      is_self: true,
-      first_name: 'Nisha',
-      last_name: 'Pillai',
-      dob,
-      gender: 'FEMALE',
-      city_id: city,
-      created_at: now,
-      updated_at: now,
-    },
-  });
-  await prisma.player_sports.upsert({
-    where: { player_id_sport_code: { player_id: pid, sport_code: 'BADMINTON' } },
-    update: {},
-    create: { player_id: pid, sport_code: 'BADMINTON', level: 'BEGINNER', attributes: {} },
+  await Player.bulkCreate(
+    [
+      {
+        id: pid,
+        owner_user_id: sid,
+        is_self: true,
+        first_name: 'Nisha',
+        last_name: 'Pillai',
+        dob,
+        gender: 'FEMALE',
+        city_id: city,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+    { ignoreDuplicates: true },
+  );
+  await PlayerSport.bulkCreate([{ player_id: pid, sport_code: 'BADMINTON', level: 'BEGINNER', attributes: {} }], {
+    ignoreDuplicates: true,
   });
   const cuid = await mkUser(DEMO_LOGINS.freshCoach, 'Meera Nair', 'COACH', 'NOT_STARTED');
   const cid = uuidV5('demo:coach:fresh', NS);
-  await prisma.coaches.upsert({
-    where: { user_id: cuid },
-    update: {},
-    create: {
-      id: cid,
-      user_id: cuid,
-      display_name: 'Meera Nair',
-      bio: 'Meera Nair has coached badminton for six years across school and club teams in Kochi, working with beginners and juniors.'.padEnd(
-        120,
-        ' ',
-      ),
-      languages: ['English', 'Malayalam'],
-      created_at: now,
-      updated_at: now,
-    },
-  });
-  await prisma.coach_sports.upsert({
-    where: { coach_id_sport_code: { coach_id: cid, sport_code: 'BADMINTON' } },
-    update: {},
-    create: {
-      coach_id: cid,
-      sport_code: 'BADMINTON',
-      years_coaching: 6,
-      playing_level: 'DISTRICT',
-      specialisations: [],
-      status: 'DRAFT',
-    },
-  });
+  await Coach.bulkCreate(
+    [
+      {
+        id: cid,
+        user_id: cuid,
+        display_name: 'Meera Nair',
+        bio: 'Meera Nair has coached badminton for six years across school and club teams in Kochi, working with beginners and juniors.'.padEnd(
+          120,
+          ' ',
+        ),
+        languages: ['English', 'Malayalam'],
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+    { ignoreDuplicates: true },
+  );
+  await CoachSport.bulkCreate(
+    [
+      {
+        coach_id: cid,
+        sport_code: 'BADMINTON',
+        years_coaching: 6,
+        playing_level: 'DISTRICT',
+        specialisations: [],
+        status: 'DRAFT',
+      },
+    ],
+    { ignoreDuplicates: true },
+  );
 }

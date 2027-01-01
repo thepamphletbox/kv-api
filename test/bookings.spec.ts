@@ -12,6 +12,7 @@ import {
 } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
 import { BookingsService } from '../src/modules/bookings/bookings.service';
+import { Booking, Coach, Notification, Session, SessionParticipant, Slot } from '../src/models';
 
 describe('bookings: trial (BR-32) and 1-on-1, holds, cancel (US-ENROL-01)', () => {
   let ctx: TestCtx;
@@ -28,8 +29,7 @@ describe('bookings: trial (BR-32) and 1-on-1, holds, cancel (US-ENROL-01)', () =
   async function setup(batchExtra: any = {}, verified = true) {
     const coach = await makeVenueCoach(ctx);
     if (verified) await verifyCoach(ctx, coach.coachId);
-    if ((batchExtra.minAge ?? 18) < 18)
-      await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    if ((batchExtra.minAge ?? 18) < 18) await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const batch = (
       await ctx
         .http()
@@ -71,14 +71,13 @@ describe('bookings: trial (BR-32) and 1-on-1, holds, cancel (US-ENROL-01)', () =
     expect(res.body.session.id).toBe(session.id);
     expect(res.body.player.displayName).toBe('Sneha M');
     expect(res.body.coach.id).toBe(coach.coachId);
-    const part = await ctx.prisma.session_participants.findFirstOrThrow({
+    const part = await SessionParticipant.findOne({
       where: { session_id: session.id, player_id: a.playerId },
+      rejectOnEmpty: true,
     });
     expect(part).toMatchObject({ is_trial: true, booking_id: res.body.id });
-    expect(await ctx.prisma.notifications.count({ where: { user_id: a.userId, event: 'TRIAL_BOOKED' } })).toBe(1);
-    expect(
-      await ctx.prisma.notifications.count({ where: { user_id: coach.userId, event: 'TRIAL_BOOKED_COACH' } }),
-    ).toBe(1);
+    expect(await Notification.count({ where: { user_id: a.userId, event: 'TRIAL_BOOKED' } })).toBe(1);
+    expect(await Notification.count({ where: { user_id: coach.userId, event: 'TRIAL_BOOKED_COACH' } })).toBe(1);
     const got = await ctx.http().get(`/v1/bookings/${res.body.id}`).set(a.auth).expect(200);
     expectContract(got, '/bookings/{bookingId}', 'get');
     const asCoach = await ctx.http().get(`/v1/bookings/${res.body.id}`).set(coach.auth).expect(200);
@@ -147,9 +146,10 @@ describe('bookings: trial (BR-32) and 1-on-1, holds, cancel (US-ENROL-01)', () =
       404,
       'NOT_FOUND',
     );
-    const far = await ctx.prisma.sessions.findFirstOrThrow({
+    const far = await Session.findOne({
       where: { batch_id: batch.id },
-      orderBy: { starts_at: 'desc' },
+      order: [['starts_at', 'DESC']],
+      rejectOnEmpty: true,
     });
     expectProblem(await post({ type: 'TRIAL', playerId: a.playerId, sessionId: far.id }), 422, 'VALIDATION_FAILED');
     const unv = await setup({}, false);
@@ -223,7 +223,7 @@ describe('bookings: trial (BR-32) and 1-on-1, holds, cancel (US-ENROL-01)', () =
     const ms = new Date(held.body.holdExpiresAt).getTime() - Date.now();
     expect(ms).toBeGreaterThan(9 * 60_000);
     expect(ms).toBeLessThanOrEqual(10 * 60_000);
-    expect(await ctx.prisma.session_participants.count({ where: { booking_id: held.body.id } })).toBe(0);
+    expect(await SessionParticipant.count({ where: { booking_id: held.body.id } })).toBe(0);
     expectProblem(
       await book(b, { type: 'TRIAL', playerId: b.playerId, sessionId: session.id }),
       409,
@@ -234,7 +234,7 @@ describe('bookings: trial (BR-32) and 1-on-1, holds, cancel (US-ENROL-01)', () =
     await svc.confirm(held.body.id); // idempotent
     const conf = await ctx.http().get(`/v1/bookings/${held.body.id}`).set(a.auth).expect(200);
     expect(conf.body.status).toBe('CONFIRMED');
-    expect(await ctx.prisma.session_participants.count({ where: { booking_id: held.body.id } })).toBe(1);
+    expect(await SessionParticipant.count({ where: { booking_id: held.body.id } })).toBe(1);
     // second batch/session: let a hold expire and the seat frees up
     const s2 = await setup({ trialFeePaise: 20000, capacity: 1 });
     const h2 = await book(a, { type: 'TRIAL', playerId: a.playerId, sessionId: s2.session.id }).expect(201);
@@ -401,19 +401,18 @@ describe('bookings: trial (BR-32) and 1-on-1, holds, cancel (US-ENROL-01)', () =
       .expect(200);
     expectContract(cancelled, '/bookings/{bookingId}/cancel', 'post');
     expect(cancelled.body).toMatchObject({ status: 'CANCELLED_BY_STUDENT', refundEligible: true });
-    expect((await ctx.prisma.slots.findUniqueOrThrow({ where: { id: far.id } })).status).toBe('OPEN'); // student cancel frees the slot
+    expect((await Slot.findOne({ where: { id: far.id }, rejectOnEmpty: true })).status).toBe('OPEN'); // student cancel frees the slot
     expect(
       (
-        await ctx.prisma.sessions.findUniqueOrThrow({
+        await Session.findOne({
           where: {
-            id: fb.session?.id ?? (await ctx.prisma.bookings.findUniqueOrThrow({ where: { id: fb.id } })).session_id!,
+            id: fb.session?.id ?? (await Booking.findOne({ where: { id: fb.id }, rejectOnEmpty: true })).session_id!,
           },
+          rejectOnEmpty: true,
         })
       ).status,
     ).toBe('CANCELLED');
-    expect(await ctx.prisma.notifications.count({ where: { user_id: coach.userId, event: 'BOOKING_CANCELLED' } })).toBe(
-      1,
-    );
+    expect(await Notification.count({ where: { user_id: coach.userId, event: 'BOOKING_CANCELLED' } })).toBe(1);
     expectProblem(await ctx.http().post(`/v1/bookings/${fb.id}/cancel`).set(a.auth).send({}), 409, 'CONFLICT');
     await book(b, { type: 'ONE_ON_ONE', playerId: b.playerId, slotId: far.id }).expect(201); // freed slot can be rebooked
 
@@ -440,10 +439,8 @@ describe('bookings: trial (BR-32) and 1-on-1, holds, cancel (US-ENROL-01)', () =
       .send({ reason: 'Injury' })
       .expect(200);
     expect(byCoach.body).toMatchObject({ status: 'CANCELLED_BY_COACH', refundEligible: true });
-    expect((await ctx.prisma.slots.findUniqueOrThrow({ where: { id: slot3.id } })).status).toBe('CANCELLED');
-    expect(
-      await ctx.prisma.notifications.count({ where: { user_id: d.userId, event: 'BOOKING_CANCELLED_BY_COACH' } }),
-    ).toBe(1);
+    expect((await Slot.findOne({ where: { id: slot3.id }, rejectOnEmpty: true })).status).toBe('CANCELLED');
+    expect(await Notification.count({ where: { user_id: d.userId, event: 'BOOKING_CANCELLED_BY_COACH' } })).toBe(1);
   });
 
   it('cancelling a batch trial removes the roster entry; CANCELLED is outside BR-32 so a retry is allowed', async () => {
@@ -451,7 +448,7 @@ describe('bookings: trial (BR-32) and 1-on-1, holds, cancel (US-ENROL-01)', () =
     const a = await adult();
     const t = (await book(a, { type: 'TRIAL', playerId: a.playerId, sessionId: session.id })).body;
     await ctx.http().post(`/v1/bookings/${t.id}/cancel`).set(a.auth).send({}).expect(200);
-    expect(await ctx.prisma.session_participants.count({ where: { booking_id: t.id } })).toBe(0);
+    expect(await SessionParticipant.count({ where: { booking_id: t.id } })).toBe(0);
     // CANCELLED is outside the BR-32 index, so the player may book a trial again
     await book(a, { type: 'TRIAL', playerId: a.playerId, sessionId: session.id }).expect(201);
   });

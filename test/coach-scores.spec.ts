@@ -2,6 +2,7 @@ import { batchBody, createTestApp, login, makeVenueCoach, TestCtx, verifyCoach }
 import { newId } from '../src/common/ids';
 import { coachScore } from '../src/domain/scores';
 import { CoachScoresService } from '../src/modules/scores/coach-scores.service';
+import { ChatThread, Coach, CoachScore, Credential, Enrolment, Review, User } from '../src/models';
 
 describe('Coach Score job (BR-20)', () => {
   let ctx: TestCtx;
@@ -28,8 +29,9 @@ describe('Coach Score job (BR-20)', () => {
       medianFirstResponseHours: null,
     });
     expect(await svc.recompute(coach.coachId, 'VOLLEYBALL')).toBe(base.score);
-    const row = await ctx.prisma.coach_scores.findUniqueOrThrow({
-      where: { coach_id_sport_code: { coach_id: coach.coachId, sport_code: 'VOLLEYBALL' } },
+    const row = await CoachScore.findOne({
+      where: { coach_id: coach.coachId, sport_code: 'VOLLEYBALL' },
+      rejectOnEmpty: true,
     });
     expect(Number(row.r_reviews)).toBe(0.75);
     expect(Number(row.r_responsiveness)).toBe(0.7);
@@ -37,10 +39,8 @@ describe('Coach Score job (BR-20)', () => {
 
     // verification + police + credential
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
-    await ctx.prisma.credentials.create({
-      data: { id: uid(1), coach_id: coach.coachId, type: 'NIS', file_key: 'x/y.pdf' },
-    });
+    await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
+    await Credential.create({ id: uid(1), coach_id: coach.coachId, type: 'NIS', file_key: 'x/y.pdf' });
     // 3 five-star reviews (published) and a hidden one-star one that must not count
     const s = await login(ctx);
     const me = await ctx
@@ -52,7 +52,7 @@ describe('Coach Score job (BR-20)', () => {
         selfPlayer: { firstName: 'Sneha', lastName: 'Menon', dob: '1995-04-04', gender: 'FEMALE' },
       })
       .expect(201);
-    const author = (await ctx.prisma.users.findFirstOrThrow({ where: { id: me.body.id } })).id;
+    const author = (await User.findOne({ where: { id: me.body.id }, rejectOnEmpty: true })).id;
     const mk = (stars: number, status: any, i: number) => ({
       id: uid(),
       coach_id: coach.coachId,
@@ -91,26 +91,24 @@ describe('Coach Score job (BR-20)', () => {
     ];
     const rows: any[] = [];
     for (const [i, [stars, status]] of specs.entries()) {
-      const enr = await ctx.prisma.enrolments.create({
-        data: {
-          id: uid(),
-          batch_id: batch.id,
-          player_id: me.body.players[0].id,
-          enrolled_by_user_id: author,
-          status: 'CANCELLED',
-          plan: 'MONTHLY',
-        },
+      const enr = await Enrolment.create({
+        id: uid(),
+        batch_id: batch.id,
+        player_id: me.body.players[0].id,
+        enrolled_by_user_id: author,
+        status: 'CANCELLED',
+        plan: 'MONTHLY',
       });
       rows.push({ ...mk(stars, status, i), enrolment_id: enr.id });
     }
-    await ctx.prisma.reviews.createMany({ data: rows });
+    await Review.bulkCreate(rows);
     // a chat enquiry answered after 2 h
     const thread = await ctx.http().post('/v1/chat/threads').set(s.auth).send({ coachId: coach.coachId }).expect(201);
     const t0 = new Date(Date.now() - 5 * 3_600_000);
-    await ctx.prisma.chat_threads.update({
-      where: { id: thread.body.id },
-      data: { created_at: t0, first_response_at: new Date(t0.getTime() + 2 * 3_600_000) },
-    });
+    await ChatThread.update(
+      { created_at: t0, first_response_at: new Date(t0.getTime() + 2 * 3_600_000) },
+      { where: { id: thread.body.id } },
+    );
     const exp = coachScore({
       reviewCount: 3,
       sumStars: 15,
@@ -120,8 +118,9 @@ describe('Coach Score job (BR-20)', () => {
       medianFirstResponseHours: 2,
     });
     expect(await svc.recompute(coach.coachId, 'VOLLEYBALL')).toBe(exp.score);
-    const r2 = await ctx.prisma.coach_scores.findUniqueOrThrow({
-      where: { coach_id_sport_code: { coach_id: coach.coachId, sport_code: 'VOLLEYBALL' } },
+    const r2 = await CoachScore.findOne({
+      where: { coach_id: coach.coachId, sport_code: 'VOLLEYBALL' },
+      rejectOnEmpty: true,
     });
     expect(r2).toMatchObject({ review_count: 3, active_students: 1 });
     expect(Number(r2.review_avg)).toBe(5);

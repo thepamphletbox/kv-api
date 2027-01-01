@@ -1,17 +1,19 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, UniqueConstraintError } from 'sequelize';
 import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { buildPage, PageParams } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { maskContact } from '../../domain/contact-mask';
 import { activeParentId } from '../../domain/teen';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PlayersService } from '../players/players.service';
+import { ChatMessage, ChatThread, Coach, Player, Report, Review, Sport, Upload, User } from '../../models';
 
 const startSchema = z
   .object({
@@ -41,7 +43,15 @@ const initialsOf = (n: string) =>
 @Injectable()
 export class ChatService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(ChatMessage) private readonly chatMessageModel: typeof ChatMessage,
+    @InjectModel(ChatThread) private readonly chatThreadModel: typeof ChatThread,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(Report) private readonly reportModel: typeof Report,
+    @InjectModel(Review) private readonly reviewModel: typeof Review,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(Upload) private readonly uploadModel: typeof Upload,
+    @InjectModel(User) private readonly userModel: typeof User,
     private readonly clock: Clock,
     private readonly players: PlayersService,
     private readonly notifications: NotificationsService,
@@ -50,7 +60,10 @@ export class ChatService {
 
   /** The thread if `user` is the coach or the member of it; 404 otherwise (existence stays hidden). */
   private async mine(user: AuthUser, threadId: string) {
-    const t = await this.prisma.chat_threads.findUnique({ where: { id: threadId }, include: { coaches: true } });
+    const t = await this.chatThreadModel.findOne({
+      where: { id: threadId },
+      include: [{ model: Coach, as: 'coaches' }],
+    });
     if (!t) throw new AppError('NOT_FOUND', 'Thread not found', 404);
     const isMember = t.member_user_id === user.id || t.participant_user_ids.includes(user.id);
     const isCoach = t.coaches.user_id === user.id;
@@ -60,18 +73,18 @@ export class ChatService {
 
   /** BR-42, D-204: a thread with a teen is held by the linked parent; the teen is an extra participant in the shared thread. */
   private async holder(memberUserId: string): Promise<{ memberUserId: string; extra: string[] }> {
-    const m = await this.prisma.users.findUnique({ where: { id: memberUserId }, select: { age_status: true } });
+    const m = await this.userModel.findOne({ attributes: ['age_status'], where: { id: memberUserId } });
     if (!m || m.age_status === 'ADULT') return { memberUserId, extra: [] };
-    const parent = await activeParentId(this.prisma, memberUserId);
+    const parent = await activeParentId(memberUserId);
     if (!parent) throw new AppError('NOT_FOUND', 'Member not found', 404); // pending or frozen teens cannot chat
     return { memberUserId: parent, extra: [memberUserId] };
   }
 
   /** BR-03 for chat: the coach has (or had within 180 days) a relationship with any player owned by this member. */
   private async coachKnowsMember(coachId: string, memberUserId: string) {
-    const owned = await this.prisma.players.findMany({
+    const owned = await this.playerModel.findAll({
+      attributes: ['id'],
       where: { owner_user_id: memberUserId, deleted_at: null },
-      select: { id: true },
     });
     for (const p of owned) if (await this.players.coachHasRelationship(coachId, p.id)) return true;
     return false;
@@ -80,20 +93,23 @@ export class ChatService {
   private async dto(t: any, viewer: string) {
     const amCoach = t.coaches.user_id === viewer;
     const [last, unread, ownsChild] = await Promise.all([
-      this.prisma.chat_messages.findFirst({
+      this.chatMessageModel.findOne({
         where: { thread_id: t.id },
-        orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+        order: [
+          ['created_at', 'DESC'],
+          ['id', 'DESC'],
+        ],
       }),
-      this.prisma.chat_messages.count({ where: { thread_id: t.id, sender_user_id: { not: viewer }, read_at: null } }),
+      this.chatMessageModel.count({ where: { thread_id: t.id, sender_user_id: { [Op.ne]: viewer }, read_at: null } }),
       amCoach
-        ? this.prisma.players.count({ where: { owner_user_id: t.member_user_id, is_self: false, deleted_at: null } })
+        ? this.playerModel.count({ where: { owner_user_id: t.member_user_id, is_self: false, deleted_at: null } })
         : Promise.resolve(0),
     ]);
     let name: string;
     let avatar: string | null;
     let role: 'COACH' | 'PARENT' | 'STUDENT';
     if (amCoach) {
-      const m = await this.prisma.users.findUniqueOrThrow({ where: { id: t.member_user_id } });
+      const m = await this.userModel.findOne({ where: { id: t.member_user_id }, rejectOnEmpty: true });
       name = m.name?.trim() || 'Member';
       avatar = m.avatar_key;
       role = ownsChild > 0 ? 'PARENT' : 'STUDENT'; // BR-42: a child is always reached via the parent
@@ -120,13 +136,13 @@ export class ChatService {
 
   async start(user: AuthUser, raw: unknown) {
     const b = parse(startSchema, raw);
-    if (b.sportCode && !(await this.prisma.sports.findUnique({ where: { code: b.sportCode } })))
+    if (b.sportCode && !(await this.sportModel.findOne({ where: { code: b.sportCode } })))
       throw new AppError('VALIDATION_FAILED', 'Unknown sport', 422, [{ field: 'sportCode', message: 'unknown sport' }]);
     let coachId: string;
     let memberUserId: string;
     let extra: string[];
     if (b.coachId) {
-      const c = await this.prisma.coaches.findUnique({ where: { id: b.coachId }, include: { users: true } });
+      const c = await this.coachModel.findOne({ where: { id: b.coachId }, include: [{ model: User, as: 'users' }] });
       if (!c || !c.first_verified_at || c.users.is_suspended || c.users.deleted_at)
         throw new AppError('NOT_FOUND', 'Coach not found', 404);
       if (c.user_id === user.id) throw new AppError('VALIDATION_FAILED', 'You cannot message yourself', 422);
@@ -134,82 +150,76 @@ export class ChatService {
       memberUserId = user.id;
       ({ memberUserId, extra } = await this.holder(memberUserId));
     } else {
-      const me = await this.prisma.coaches.findUnique({ where: { user_id: user.id } });
+      const me = await this.coachModel.findOne({ where: { user_id: user.id } });
       if (!me || !user.roles.includes('COACH'))
         throw new AppError('FORBIDDEN', 'Only coaches can start a chat with a member', 403);
-      const member = await this.prisma.users.findFirst({ where: { id: b.memberUserId!, deleted_at: null } });
+      const member = await this.userModel.findOne({ where: { id: b.memberUserId!, deleted_at: null } });
       if (!member || member.id === user.id || !(await this.coachKnowsMember(me.id, member.id)))
         throw new AppError('NOT_FOUND', 'Member not found', 404); // BR-03/BR-42
       coachId = me.id;
       memberUserId = member.id;
       ({ memberUserId, extra } = await this.holder(memberUserId));
     }
-    const existing = await this.prisma.chat_threads.findUnique({
-      where: { coach_id_member_user_id: { coach_id: coachId, member_user_id: memberUserId } },
-      include: { coaches: true },
+    const existing = await this.chatThreadModel.findOne({
+      where: { coach_id: coachId, member_user_id: memberUserId },
+      include: [{ model: Coach, as: 'coaches' }],
     });
     if (existing) {
       const add = extra.filter((x) => !existing.participant_user_ids.includes(x));
-      if (add.length)
-        existing.participant_user_ids = (
-          await this.prisma.chat_threads.update({
-            where: { id: existing.id },
-            data: { participant_user_ids: [...existing.participant_user_ids, ...add] },
-          })
-        ).participant_user_ids;
+      if (add.length) await existing.update({ participant_user_ids: [...existing.participant_user_ids, ...add] });
       return this.dto(existing, user.id);
     }
     const now = this.clock.now();
-    const t = await this.prisma.chat_threads
-      .create({
-        data: {
-          id: newId(),
-          coach_id: coachId,
-          member_user_id: memberUserId,
-          sport_code: b.sportCode ?? null,
-          started_by_user_id: user.id,
-          last_message_at: now,
-          created_at: now,
-          participant_user_ids: extra,
-        },
-        include: { coaches: true },
-      })
-      .catch(async (e) => {
-        // concurrent double start
-        if (e?.code !== 'P2002') throw e;
-        return this.prisma.chat_threads.findUniqueOrThrow({
-          where: { coach_id_member_user_id: { coach_id: coachId, member_user_id: memberUserId } },
-          include: { coaches: true },
-        });
+    try {
+      await this.chatThreadModel.create({
+        id: newId(),
+        coach_id: coachId,
+        member_user_id: memberUserId,
+        sport_code: b.sportCode ?? null,
+        started_by_user_id: user.id,
+        last_message_at: now,
+        created_at: now,
+        participant_user_ids: extra,
       });
+    } catch (e) {
+      if (!(e instanceof UniqueConstraintError)) throw e; // concurrent double start: use the winner's row
+    }
+    const t = await this.chatThreadModel.findOne({
+      where: { coach_id: coachId, member_user_id: memberUserId },
+      include: [{ model: Coach, as: 'coaches' }],
+      rejectOnEmpty: true,
+    });
     return this.dto(t, user.id);
   }
 
   async list(user: AuthUser, page: PageParams) {
     const c = page.cursor;
-    const rows = await this.prisma.chat_threads.findMany({
+    const rows = await this.chatThreadModel.findAll({
       where: {
-        OR: [
+        [Op.or]: [
           { member_user_id: user.id },
-          { participant_user_ids: { has: user.id } },
-          { coaches: { user_id: user.id } },
+          { participant_user_ids: { [Op.contains]: [user.id] } },
+          { '$coaches.user_id$': user.id },
         ],
         ...(c
           ? {
-              AND: [
+              [Op.and]: [
                 {
-                  OR: [
-                    { last_message_at: { lt: new Date(c.t) } },
-                    { last_message_at: new Date(c.t), id: { lt: c.id } },
+                  [Op.or]: [
+                    { last_message_at: { [Op.lt]: new Date(c.t) } },
+                    { last_message_at: new Date(c.t), id: { [Op.lt]: c.id } },
                   ],
                 },
               ],
             }
           : {}),
       },
-      orderBy: [{ last_message_at: 'desc' }, { id: 'desc' }],
-      take: page.limit + 1,
-      include: { coaches: true },
+      include: [{ model: Coach, as: 'coaches' }],
+      order: [
+        ['last_message_at', 'DESC'],
+        ['id', 'DESC'],
+      ],
+      limit: page.limit + 1,
     });
     const p = buildPage(rows, page.limit, (r) => ({ t: r.last_message_at!.toISOString(), id: r.id }));
     return { items: await Promise.all(p.items.map((t) => this.dto(t, user.id))), nextCursor: p.nextCursor };
@@ -231,13 +241,23 @@ export class ChatService {
   async messages(user: AuthUser, threadId: string, page: PageParams) {
     await this.mine(user, threadId);
     const c = page.cursor;
-    const rows = await this.prisma.chat_messages.findMany({
+    const rows = await this.chatMessageModel.findAll({
       where: {
         thread_id: threadId,
-        ...(c ? { OR: [{ created_at: { lt: new Date(c.t) } }, { created_at: new Date(c.t), id: { lt: c.id } }] } : {}),
+        ...(c
+          ? {
+              [Op.or]: [
+                { created_at: { [Op.lt]: new Date(c.t) } },
+                { created_at: new Date(c.t), id: { [Op.lt]: c.id } },
+              ],
+            }
+          : {}),
       },
-      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
-      take: page.limit + 1,
+      order: [
+        ['created_at', 'DESC'],
+        ['id', 'DESC'],
+      ],
+      limit: page.limit + 1,
     });
     const p = buildPage(rows, page.limit, (r) => ({ t: r.created_at.toISOString(), id: r.id }));
     return { items: await Promise.all(p.items.map((m) => this.msgDto(m, user.id))), nextCursor: p.nextCursor };
@@ -248,7 +268,7 @@ export class ChatService {
     const { t, isCoach } = await this.mine(user, threadId);
     if (t.blocked_by_user_id) throw new AppError('FORBIDDEN', 'This conversation is blocked', 403);
     if (b.imageKey) {
-      const up = await this.prisma.uploads.findFirst({
+      const up = await this.uploadModel.findOne({
         where: { key: b.imageKey, owner_user_id: user.id, purpose: 'CHAT_IMAGE' },
       });
       if (!up || !['image/jpeg', 'image/png'].includes(up.content_type))
@@ -267,35 +287,33 @@ export class ChatService {
     let text = b.body ?? null;
     let masked = false;
     if (text) {
-      const sentBefore = await this.prisma.chat_messages.count({ where: { thread_id: t.id, sender_user_id: user.id } });
+      const sentBefore = await this.chatMessageModel.count({ where: { thread_id: t.id, sender_user_id: user.id } });
       if (sentBefore === 0 && !(await this.coachKnowsMember(t.coach_id, t.member_user_id)))
         ({ text, masked } = maskContact(text));
     }
     const now = this.clock.now();
-    const m = await this.prisma.chat_messages.create({
-      data: {
-        id: newId(),
-        thread_id: t.id,
-        sender_user_id: user.id,
-        body: text,
-        image_key: b.imageKey ?? null,
-        masked,
-        created_at: now,
-      },
+    const m = await this.chatMessageModel.create({
+      id: newId(),
+      thread_id: t.id,
+      sender_user_id: user.id,
+      body: text,
+      image_key: b.imageKey ?? null,
+      masked,
+      created_at: now,
     });
-    await this.prisma.chat_threads.update({
-      where: { id: t.id },
-      data: {
+    await this.chatThreadModel.update(
+      {
         last_message_at: now,
         ...(isCoach && !t.first_response_at && t.started_by_user_id !== user.id ? { first_response_at: now } : {}),
       },
-    });
+      { where: { id: t.id } },
+    );
     const recipients = isCoach
       ? [t.member_user_id, ...t.participant_user_ids]
       : [t.coaches.user_id, ...[t.member_user_id, ...t.participant_user_ids].filter((x: string) => x !== user.id)];
     const sender = isCoach
       ? t.coaches.display_name
-      : (await this.prisma.users.findUnique({ where: { id: user.id } }))?.name?.trim() || 'A member';
+      : (await this.userModel.findOne({ where: { id: user.id } }))?.name?.trim() || 'A member';
     for (const recipient of recipients) {
       await this.notifications
         .notify({
@@ -312,10 +330,10 @@ export class ChatService {
 
   async markRead(user: AuthUser, threadId: string) {
     const { t } = await this.mine(user, threadId);
-    await this.prisma.chat_messages.updateMany({
-      where: { thread_id: t.id, sender_user_id: { not: user.id }, read_at: null },
-      data: { read_at: this.clock.now() },
-    });
+    await this.chatMessageModel.update(
+      { read_at: this.clock.now() },
+      { where: { thread_id: t.id, sender_user_id: { [Op.ne]: user.id }, read_at: null } },
+    );
   }
 
   /** POST /reports. A report on a chat thread by one of its participants also blocks the thread (BR-50 "report and block"). */
@@ -327,30 +345,28 @@ export class ChatService {
         thread = (await this.mine(user, b.targetId)).t;
         break;
       case 'COACH':
-        if (!(await this.prisma.coaches.findUnique({ where: { id: b.targetId } })))
+        if (!(await this.coachModel.findOne({ where: { id: b.targetId } })))
           throw new AppError('NOT_FOUND', 'Target not found', 404);
         break;
       case 'USER':
-        if (!(await this.prisma.users.findUnique({ where: { id: b.targetId } })))
+        if (!(await this.userModel.findOne({ where: { id: b.targetId } })))
           throw new AppError('NOT_FOUND', 'Target not found', 404);
         break;
       case 'REVIEW':
-        if (!(await this.prisma.reviews.findUnique({ where: { id: b.targetId } })))
+        if (!(await this.reviewModel.findOne({ where: { id: b.targetId } })))
           throw new AppError('NOT_FOUND', 'Target not found', 404);
         break;
     }
     const now = this.clock.now();
-    await this.prisma.reports.create({
-      data: {
-        id: newId(),
-        reporter_user_id: user.id,
-        target_type: b.targetType,
-        target_id: b.targetId,
-        reason: b.reason,
-        created_at: now,
-      },
+    await this.reportModel.create({
+      id: newId(),
+      reporter_user_id: user.id,
+      target_type: b.targetType,
+      target_id: b.targetId,
+      reason: b.reason,
+      created_at: now,
     });
     if (thread && !thread.blocked_by_user_id)
-      await this.prisma.chat_threads.update({ where: { id: thread.id }, data: { blocked_by_user_id: user.id } });
+      await this.chatThreadModel.update({ blocked_by_user_id: user.id }, { where: { id: thread.id } });
   }
 }

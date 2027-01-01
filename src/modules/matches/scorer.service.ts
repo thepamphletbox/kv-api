@@ -1,13 +1,16 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { QueryTypes, Transaction, literal } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { NotificationsService } from '../notifications/notifications.service';
 import { MatchViewService } from './match-view.service';
+import { Match, RallyAuditLog, SessionMember, User } from '../../models';
 
 const nominateSchema = z.object({ userId: z.string().uuid() });
 
@@ -15,7 +18,11 @@ const nominateSchema = z.object({ userId: z.string().uuid() });
 @Injectable()
 export class ScorerService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Match) private readonly matchModel: typeof Match,
+    @InjectModel(RallyAuditLog) private readonly rallyAuditLogModel: typeof RallyAuditLog,
+    @InjectModel(SessionMember) private readonly sessionMemberModel: typeof SessionMember,
+    @InjectModel(User) private readonly userModel: typeof User,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
     private readonly notifications: NotificationsService,
@@ -33,13 +40,20 @@ export class ScorerService {
       })
       .catch(() => undefined);
   }
-  private async lock(tx: any, id: string) {
-    await tx.$queryRaw`SELECT id FROM matches WHERE id = ${id}::uuid FOR UPDATE`;
+  private async lock(tx: Transaction, id: string) {
+    await this.sequelize.query('SELECT id FROM matches WHERE id = $1::uuid FOR UPDATE', {
+      bind: [id],
+      type: QueryTypes.SELECT,
+      transaction: tx,
+    });
   }
 
   /** not playing, an active account, and for a session match an accepted member */
-  private async assertEligible(db: any, m: any, userId: string) {
-    const u = await db.users.findFirst({ where: { id: userId, deleted_at: null, is_suspended: false } });
+  private async assertEligible(db: Transaction, m: any, userId: string) {
+    const u = await this.userModel.findOne({
+      where: { id: userId, deleted_at: null, is_suspended: false },
+      transaction: db,
+    });
     if (!u) throw new AppError('NOT_FOUND', 'User not found', 404);
     if (this.view.isParticipant(m, userId))
       throw new AppError('VALIDATION_FAILED', 'A player in the match cannot be its scorer', 422, [
@@ -47,7 +61,10 @@ export class ScorerService {
       ]);
     if (
       m.session_id &&
-      !(await db.session_members.count({ where: { session_id: m.session_id, user_id: userId, status: 'ACCEPTED' } }))
+      !(await this.sessionMemberModel.count({
+        where: { session_id: m.session_id, user_id: userId, status: 'ACCEPTED' },
+        transaction: db,
+      }))
     )
       throw new AppError('VALIDATION_FAILED', 'The scorer must be an accepted member of the session', 422, [
         { field: 'userId', message: 'not a session member' },
@@ -56,7 +73,7 @@ export class ScorerService {
 
   async nominate(user: AuthUser, id: string, raw: unknown, handover = false) {
     const b = parse(nominateSchema, raw);
-    await this.prisma.$transaction(async (tx) => {
+    await this.sequelize.transaction(async (tx) => {
       await this.lock(tx, id);
       const m = await this.view.load(id, tx);
       if (!(this.view.canScore(m, user.id) || m.created_by_user_id === user.id))
@@ -69,10 +86,10 @@ export class ScorerService {
         );
       if (m.scorer_user_id === b.userId) throw new AppError('CONFLICT', 'That user is already the scorer', 409);
       await this.assertEligible(tx, m, b.userId);
-      await tx.matches.update({
-        where: { id },
-        data: { pending_scorer_user_id: b.userId, pending_scorer_by: user.id },
-      });
+      await this.matchModel.update(
+        { pending_scorer_user_id: b.userId, pending_scorer_by: user.id },
+        { where: { id }, transaction: tx },
+      );
     });
     await this.notify(
       b.userId,
@@ -87,7 +104,7 @@ export class ScorerService {
   }
 
   async accept(user: AuthUser, id: string) {
-    await this.prisma.$transaction(async (tx) => {
+    await this.sequelize.transaction(async (tx) => {
       await this.lock(tx, id);
       const m = await this.view.load(id, tx);
       if (m.pending_scorer_user_id !== user.id) throw new AppError('NOT_FOUND', 'No scorer nomination for you', 404);
@@ -97,8 +114,8 @@ export class ScorerService {
       const now = this.clock.now();
       if (m.status === 'LIVE') {
         const live = await this.view.liveDto(m, tx);
-        await tx.rally_audit_log.create({
-          data: {
+        await this.rallyAuditLogModel.create(
+          {
             id: newId(),
             rally_id: null,
             match_id: id,
@@ -117,18 +134,19 @@ export class ScorerService {
               },
             },
           },
-        });
+          { transaction: tx },
+        );
       }
-      await tx.matches.update({
-        where: { id },
-        data: {
+      await this.matchModel.update(
+        {
           scorer_user_id: user.id,
           pending_scorer_user_id: null,
           pending_scorer_by: null,
           updated_at: now,
-          rally_version: { increment: m.status === 'LIVE' ? 1 : 0 },
+          rally_version: literal(`rally_version + ${m.status === 'LIVE' ? 1 : 0}`),
         },
-      });
+        { where: { id }, transaction: tx },
+      );
     });
     return this.view.dto(await this.view.load(id), user.id, user.roles);
   }
@@ -136,10 +154,7 @@ export class ScorerService {
   async decline(user: AuthUser, id: string) {
     const m0 = await this.view.load(id);
     if (m0.pending_scorer_user_id !== user.id) throw new AppError('NOT_FOUND', 'No scorer nomination for you', 404);
-    await this.prisma.matches.update({
-      where: { id },
-      data: { pending_scorer_user_id: null, pending_scorer_by: null },
-    });
+    await this.matchModel.update({ pending_scorer_user_id: null, pending_scorer_by: null }, { where: { id } });
     if (m0.pending_scorer_by)
       await this.notify(
         m0.pending_scorer_by,

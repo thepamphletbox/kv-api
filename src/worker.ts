@@ -1,4 +1,4 @@
-// Must stay first: OpenTelemetry has to patch ioredis and Prisma before they load
+// Must stay first: OpenTelemetry has to patch ioredis and pg before they load
 import './telemetry/start-worker';
 import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';

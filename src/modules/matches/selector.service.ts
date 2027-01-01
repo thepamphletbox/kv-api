@@ -1,10 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, Includeable } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { PageParams } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { bandOf } from '../assessments/summary.service';
@@ -13,6 +15,20 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { MatchViewService } from './match-view.service';
 import { activeParentId } from '../../domain/teen';
 import { PlayerStatsService } from './player-stats.service';
+import {
+  City,
+  Consent,
+  ContactRequest,
+  ParentLink,
+  Player,
+  PlayerCareerStats,
+  SelectorProfile,
+  Shortlist,
+  ShortlistPlayer,
+  Sport,
+  User,
+  UserRole,
+} from '../../models';
 
 const applySchema = z.object({ orgName: z.string().trim().min(2).max(80) });
 const searchSchema = z.object({
@@ -32,7 +48,18 @@ const addSchema = z.object({ playerId: z.string().uuid(), note: z.string().trim(
 @Injectable()
 export class SelectorService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Consent) private readonly consentModel: typeof Consent,
+    @InjectModel(ContactRequest) private readonly contactRequestModel: typeof ContactRequest,
+    @InjectModel(ParentLink) private readonly parentLinkModel: typeof ParentLink,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(PlayerCareerStats) private readonly playerCareerStatsModel: typeof PlayerCareerStats,
+    @InjectModel(SelectorProfile) private readonly selectorProfileModel: typeof SelectorProfile,
+    @InjectModel(Shortlist) private readonly shortlistModel: typeof Shortlist,
+    @InjectModel(ShortlistPlayer) private readonly shortlistPlayerModel: typeof ShortlistPlayer,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(User) private readonly userModel: typeof User,
+    @InjectModel(UserRole) private readonly userRoleModel: typeof UserRole,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
     private readonly stats: PlayerStatsService,
@@ -45,35 +72,37 @@ export class SelectorService {
 
   async apply(user: AuthUser, raw: unknown) {
     const b = parse(applySchema, raw);
-    const ex = await this.prisma.selector_profiles.findUnique({ where: { user_id: user.id } });
+    const ex = await this.selectorProfileModel.findOne({ where: { user_id: user.id } });
     if (ex && ex.status !== 'REJECTED') throw new AppError('CONFLICT', `Your application is ${ex.status}`, 409);
-    const p = await this.prisma.selector_profiles.upsert({
-      where: { user_id: user.id },
-      update: { org_name: b.orgName, status: 'PENDING', verified_by: null, verified_at: null },
-      create: { user_id: user.id, org_name: b.orgName },
+    const [p] = await this.selectorProfileModel.upsert({
+      user_id: user.id,
+      org_name: b.orgName,
+      status: 'PENDING',
+      verified_by: null,
+      verified_at: null,
     });
     return this.dto(p);
   }
   async adminList(status?: string) {
-    const rows = await this.prisma.selector_profiles.findMany({
+    const rows = await this.selectorProfileModel.findAll({
       where: status ? { status } : {},
-      orderBy: { created_at: 'asc' },
+      order: [['created_at', 'ASC']],
     });
     return rows.map((r) => this.dto(r));
   }
   async verify(admin: AuthUser, userId: string, raw: unknown) {
     const b = parse(z.object({ approve: z.boolean() }), raw);
-    const p = await this.prisma.selector_profiles.findUnique({ where: { user_id: userId } });
+    const p = await this.selectorProfileModel.findOne({ where: { user_id: userId } });
     if (!p) throw new AppError('NOT_FOUND', 'No application', 404);
-    const out = await this.prisma.$transaction(async (tx) => {
-      const u = await tx.selector_profiles.update({
-        where: { user_id: userId },
-        data: { status: b.approve ? 'VERIFIED' : 'REJECTED', verified_by: admin.id, verified_at: this.clock.now() },
-      });
+    const out = await this.sequelize.transaction(async (tx) => {
+      const [, [u]] = await this.selectorProfileModel.update(
+        { status: b.approve ? 'VERIFIED' : 'REJECTED', verified_by: admin.id, verified_at: this.clock.now() },
+        { where: { user_id: userId }, returning: true, transaction: tx },
+      );
       if (b.approve) {
-        if (!(await tx.user_roles.count({ where: { user_id: userId, role: 'SELECTOR' } })))
-          await tx.user_roles.create({ data: { user_id: userId, role: 'SELECTOR' } });
-      } else await tx.user_roles.deleteMany({ where: { user_id: userId, role: 'SELECTOR' } });
+        if (!(await this.userRoleModel.count({ where: { user_id: userId, role: 'SELECTOR' }, transaction: tx })))
+          await this.userRoleModel.create({ user_id: userId, role: 'SELECTOR' }, { transaction: tx });
+      } else await this.userRoleModel.destroy({ where: { user_id: userId, role: 'SELECTOR' }, transaction: tx });
       return u;
     });
     return this.dto(out);
@@ -110,18 +139,31 @@ export class SelectorService {
       searchSchema,
       Object.fromEntries(Object.entries(q0).filter(([, v]) => v !== '' && v !== undefined)),
     );
-    if (!(await this.prisma.sports.findUnique({ where: { code: q.sportCode } })))
+    if (!(await this.sportModel.findOne({ where: { code: q.sportCode } })))
       throw new AppError('NOT_FOUND', 'Sport not found', 404);
-    const rows = await this.prisma.player_career_stats.findMany({
+    const rows = await this.playerCareerStatsModel.findAll({
       where: {
         sport_code: q.sportCode,
-        matches: { gte: Math.max(1, q.minMatches ?? 1) },
-        ...(q.minRating ? { rating: { gte: q.minRating } } : {}),
-        players: { deleted_at: null, ...(q.gender ? { gender: q.gender } : {}) },
+        matches: { [Op.gte]: Math.max(1, q.minMatches ?? 1) },
+        ...(q.minRating ? { rating: { [Op.gte]: q.minRating } } : {}),
+        '$players.deleted_at$': null,
+        ...(q.gender ? { '$players.gender$': q.gender } : {}),
       },
-      include: { players: { include: { cities: true, users: { include: { cities: true } } } } },
-      orderBy: [{ rating: 'desc' }, { player_id: 'asc' }],
-      take: 2000,
+      include: [
+        {
+          model: Player,
+          as: 'players',
+          include: [
+            { model: City, as: 'cities' },
+            { model: User, as: 'users', include: [{ model: City, as: 'cities' }] },
+          ],
+        },
+      ],
+      order: [
+        ['rating', 'DESC'],
+        ['player_id', 'ASC'],
+      ],
+      limit: 2000,
     });
     const { pub, rows: ok } = await this.eligible(rows);
     const filtered = ok.filter((r) => {
@@ -152,7 +194,7 @@ export class SelectorService {
 
   // ---------- shortlists (private to the selector) ----------
   private async mine(user: AuthUser, id: string) {
-    const l = await this.prisma.shortlists.findFirst({ where: { id, selector_user_id: user.id } });
+    const l = await this.shortlistModel.findOne({ where: { id, selector_user_id: user.id } });
     if (!l) throw new AppError('NOT_FOUND', 'Shortlist not found', 404);
     return l;
   }
@@ -161,54 +203,49 @@ export class SelectorService {
       id: l.id,
       name: l.name,
       note: l.note,
-      playerCount: await this.prisma.shortlist_players.count({ where: { shortlist_id: l.id } }),
+      playerCount: await this.shortlistPlayerModel.count({ where: { shortlist_id: l.id } }),
     };
   }
   async lists(user: AuthUser) {
-    const ls = await this.prisma.shortlists.findMany({
+    const ls = await this.shortlistModel.findAll({
       where: { selector_user_id: user.id },
-      orderBy: { created_at: 'desc' },
+      order: [['created_at', 'DESC']],
     });
     return Promise.all(ls.map((l) => this.listDto(l)));
   }
   async createList(user: AuthUser, raw: unknown) {
     const b = parse(listSchema, raw);
     return this.listDto(
-      await this.prisma.shortlists.create({
-        data: { id: newId(), selector_user_id: user.id, name: b.name, note: b.note ?? null },
-      }),
+      await this.shortlistModel.create({ id: newId(), selector_user_id: user.id, name: b.name, note: b.note ?? null }),
     );
   }
   async patchList(user: AuthUser, id: string, raw: unknown) {
     const b = parse(listPatch, raw);
-    await this.mine(user, id);
+    const l = await this.mine(user, id);
     return this.listDto(
-      await this.prisma.shortlists.update({
-        where: { id },
-        data: { ...(b.name ? { name: b.name } : {}), ...(b.note !== undefined ? { note: b.note } : {}) },
-      }),
+      await l.update({ ...(b.name ? { name: b.name } : {}), ...(b.note !== undefined ? { note: b.note } : {}) }),
     );
   }
   async deleteList(user: AuthUser, id: string) {
     await this.mine(user, id);
-    await this.prisma.shortlists.delete({ where: { id } });
+    await this.shortlistModel.destroy({ where: { id } });
   }
   async listPlayers(user: AuthUser, id: string) {
     await this.mine(user, id);
-    const sp = await this.prisma.shortlist_players.findMany({
-      where: { shortlist_id: id },
-      orderBy: { added_at: 'desc' },
-    });
+    const sp = await this.shortlistPlayerModel.findAll({ where: { shortlist_id: id }, order: [['added_at', 'DESC']] });
     const out = [];
     for (const s of sp) {
-      const p = await this.prisma.players.findUnique({
+      const p = await this.playerModel.findOne({
         where: { id: s.player_id },
-        include: { cities: true, users: { include: { cities: true } } },
+        include: [
+          { model: City, as: 'cities' },
+          { model: User, as: 'users', include: [{ model: City, as: 'cities' }] },
+        ],
       });
       if (!p || p.deleted_at) continue;
-      const stat = await this.prisma.player_career_stats.findFirst({
+      const stat = await this.playerCareerStatsModel.findOne({
         where: { player_id: p.id },
-        orderBy: { rated_matches: 'desc' },
+        order: [['rated_matches', 'DESC']],
       });
       const pub = await this.view.publicSet([p.id]);
       out.push({
@@ -226,27 +263,26 @@ export class SelectorService {
   async addPlayer(user: AuthUser, id: string, raw: unknown) {
     const b = parse(addSchema, raw);
     await this.mine(user, id);
-    const p = await this.prisma.players.findFirst({ where: { id: b.playerId, deleted_at: null } });
+    const p = await this.playerModel.findOne({ where: { id: b.playerId, deleted_at: null } });
     const pub = p ? await this.view.publicSet([p.id]) : new Set<string>();
     if (!p || (ageOn(dateStr(p.dob), this.clock.now()) < 18 && !pub.has(p.id)))
       throw new AppError('NOT_FOUND', 'Player not found', 404);
-    await this.prisma.shortlist_players.upsert({
-      where: { shortlist_id_player_id: { shortlist_id: id, player_id: p.id } },
-      update: { note: b.note ?? null },
-      create: { shortlist_id: id, player_id: p.id, note: b.note ?? null },
+    await this.shortlistPlayerModel.bulkCreate([{ shortlist_id: id, player_id: p.id, note: b.note ?? null }], {
+      updateOnDuplicate: ['note'],
+      conflictAttributes: ['shortlist_id', 'player_id'],
     });
     return (await this.listPlayers(user, id)).find((x) => x.player.playerId === p.id)!;
   }
   async removePlayer(user: AuthUser, id: string, playerId: string) {
     await this.mine(user, id);
-    await this.prisma.shortlist_players.deleteMany({ where: { shortlist_id: id, player_id: playerId } });
+    await this.shortlistPlayerModel.destroy({ where: { shortlist_id: id, player_id: playerId } });
   }
 
   // ---------- contact requests ----------
   private async contactMap(selectorId: string, playerIds: string[]) {
     const rows = playerIds.length
-      ? await this.prisma.contact_requests.findMany({
-          where: { selector_user_id: selectorId, player_id: { in: playerIds } },
+      ? await this.contactRequestModel.findAll({
+          where: { selector_user_id: selectorId, player_id: { [Op.in]: playerIds } },
         })
       : [];
     return new Map<string, string>(rows.map((r) => [r.player_id, r.status === 'PENDING' ? 'REQUESTED' : r.status]));
@@ -268,43 +304,44 @@ export class SelectorService {
       },
       selector: {
         userId: r.selector_user_id,
-        orgName:
-          r.users_contact_requests_selector_user_idTousers?.selector_profiles_selector_profiles_user_idTousers
-            ?.org_name ?? null,
+        orgName: r.selector_user?.selector_profiles_as_user?.org_name ?? null,
       },
       contactPhone: viewer === 'SELECTOR' && r.status === 'ACCEPTED' ? p.users.phone_e164 : null,
     };
   }
-  private readonly reqInclude = {
-    players: { include: { users: true } },
-    users_contact_requests_selector_user_idTousers: {
-      include: { selector_profiles_selector_profiles_user_idTousers: true },
-    },
-  };
+  private readonly reqInclude: Includeable[] = [
+    { model: Player, as: 'players', include: [{ model: User, as: 'users' }] },
+    { model: User, as: 'selector_user', include: [{ model: SelectorProfile, as: 'selector_profiles_as_user' }] },
+  ];
 
   async requestContact(user: AuthUser, raw: unknown) {
     const b = parse(z.object({ playerId: z.string().uuid(), message: z.string().trim().max(300).optional() }), raw);
-    const p = await this.prisma.players.findFirst({ where: { id: b.playerId, deleted_at: null } });
+    const p = await this.playerModel.findOne({ where: { id: b.playerId, deleted_at: null } });
     const pub = p ? await this.view.publicSet([p.id]) : new Set<string>();
     if (!p || (ageOn(dateStr(p.dob), this.clock.now()) < 18 && !pub.has(p.id)))
       throw new AppError('NOT_FOUND', 'Player not found', 404);
-    const ex = await this.prisma.contact_requests.findUnique({
-      where: { selector_user_id_player_id: { selector_user_id: user.id, player_id: p.id } },
-    });
+    const ex = await this.contactRequestModel.findOne({ where: { selector_user_id: user.id, player_id: p.id } });
     if (ex && ex.status !== 'DECLINED')
       throw new AppError('CONFLICT', `You already have a ${ex.status} request for this player`, 409);
-    const r = await this.prisma.contact_requests.upsert({
-      where: { selector_user_id_player_id: { selector_user_id: user.id, player_id: p.id } },
-      update: {
-        status: 'PENDING',
-        message: b.message ?? null,
-        decided_at: null,
-        decided_by: null,
-        created_at: this.clock.now(),
+    const key = { selector_user_id: user.id, player_id: p.id };
+    await this.contactRequestModel.bulkCreate(
+      [
+        {
+          id: newId(),
+          ...key,
+          message: b.message ?? null,
+          status: 'PENDING',
+          decided_at: null,
+          decided_by: null,
+          created_at: this.clock.now(),
+        },
+      ],
+      {
+        updateOnDuplicate: ['status', 'message', 'decided_at', 'decided_by', 'created_at'],
+        conflictAttributes: ['selector_user_id', 'player_id'],
       },
-      create: { id: newId(), selector_user_id: user.id, player_id: p.id, message: b.message ?? null },
-      include: this.reqInclude,
-    });
+    );
+    const r = await this.contactRequestModel.findOne({ where: key, include: this.reqInclude, rejectOnEmpty: true });
     await this.notifications
       .notify({
         userId: await this.deciderOf(p.owner_user_id),
@@ -323,28 +360,27 @@ export class SelectorService {
     return [
       userId,
       ...(
-        await this.prisma.parent_links.findMany({
+        await this.parentLinkModel.findAll({
+          attributes: ['teen_user_id'],
           where: { parent_user_id: userId, status: 'ACTIVE' },
-          select: { teen_user_id: true },
         })
       ).map((l) => l.teen_user_id),
     ];
   }
   private async deciderOf(ownerId: string) {
-    return (await activeParentId(this.prisma, ownerId)) ?? ownerId;
+    return (await activeParentId(ownerId)) ?? ownerId;
   }
   async myRequests(user: AuthUser) {
-    const rs = await this.prisma.contact_requests.findMany({
+    const rs = await this.contactRequestModel.findAll({
       where: { selector_user_id: user.id },
       include: this.reqInclude,
-      orderBy: { created_at: 'desc' },
+      order: [['created_at', 'DESC']],
     });
     const pub = await this.view.publicSet(rs.map((r) => r.player_id));
     for (const r of rs) {
       // the shared number of a teen is the parent's (D-204)
-      const parentId =
-        r.players.users.age_status !== 'ADULT' ? await activeParentId(this.prisma, r.players.owner_user_id) : null;
-      const parent = parentId ? await this.prisma.users.findUnique({ where: { id: parentId } }) : null;
+      const parentId = r.players.users.age_status !== 'ADULT' ? await activeParentId(r.players.owner_user_id) : null;
+      const parent = parentId ? await this.userModel.findOne({ where: { id: parentId } }) : null;
       if (parent) r.players.users = parent as any;
     }
     return rs.map((r) => this.reqDto(r, 'SELECTOR', pub, user.id));
@@ -352,10 +388,10 @@ export class SelectorService {
   /** requests for the caller's players (a parent sees their children's) */
   async inbox(user: AuthUser, status?: string) {
     if (user.ageStatus && user.ageStatus !== 'ADULT') return []; // a teen never sees selector requests; the parent does
-    const rs = await this.prisma.contact_requests.findMany({
-      where: { players: { owner_user_id: { in: await this.ownedBy(user.id) } }, ...(status ? { status } : {}) },
+    const rs = await this.contactRequestModel.findAll({
+      where: { '$players.owner_user_id$': { [Op.in]: await this.ownedBy(user.id) }, ...(status ? { status } : {}) },
       include: this.reqInclude,
-      orderBy: { created_at: 'desc' },
+      order: [['created_at', 'DESC']],
     });
     return rs.map((r) => this.reqDto(r, 'OWNER', new Set(), user.id));
   }
@@ -363,8 +399,8 @@ export class SelectorService {
     const b = parse(z.object({ accept: z.boolean() }), raw);
     if (user.ageStatus && user.ageStatus !== 'ADULT')
       throw new AppError('TEEN_RESTRICTED', 'A parent answers contact requests', 403);
-    const r = await this.prisma.contact_requests.findFirst({
-      where: { id, players: { owner_user_id: { in: await this.ownedBy(user.id) } } },
+    const r = await this.contactRequestModel.findOne({
+      where: { id, '$players.owner_user_id$': { [Op.in]: await this.ownedBy(user.id) } },
       include: this.reqInclude,
     });
     if (!r) throw new AppError('NOT_FOUND', 'Request not found', 404);
@@ -372,18 +408,18 @@ export class SelectorService {
     const minor = ageOn(dateStr(r.players.dob), this.clock.now()) < 18;
     if (b.accept && minor) {
       // parent consent for a minor
-      const c = await this.prisma.consents.findFirst({
+      const c = await this.consentModel.findOne({
         where: { player_id: r.player_id, type: 'DATA_PROCESSING', parent_user_id: user.id },
-        orderBy: { created_at: 'desc' },
+        order: [['created_at', 'DESC']],
       });
       if (!c?.granted)
         throw new AppError('CONSENT_REQUIRED', 'Parent consent is needed before a selector can contact a minor', 422);
     }
-    const u = await this.prisma.contact_requests.update({
-      where: { id },
-      data: { status: b.accept ? 'ACCEPTED' : 'DECLINED', decided_by: user.id, decided_at: this.clock.now() },
-      include: this.reqInclude,
-    });
+    await this.contactRequestModel.update(
+      { status: b.accept ? 'ACCEPTED' : 'DECLINED', decided_by: user.id, decided_at: this.clock.now() },
+      { where: { id } },
+    );
+    const u = await this.contactRequestModel.findOne({ where: { id }, include: this.reqInclude, rejectOnEmpty: true });
     await this.notifications
       .notify({
         userId: r.selector_user_id,

@@ -1,10 +1,12 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, fn, col } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { STORAGE, Storage } from '../../provider/storage/storage';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { addMonths, istToUtc } from '../../domain/time';
@@ -16,6 +18,21 @@ import { BatchesService } from '../batches/batches.service';
 import { PlayersService } from '../players/players.service';
 import { VenuesService } from '../venues/venues.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import {
+  Academy,
+  AcademyInvite,
+  Batch,
+  City,
+  Coach,
+  Enrolment,
+  Payment,
+  Player,
+  PlayerSport,
+  Refund,
+  Upload,
+  User,
+  UserRole,
+} from '../../models';
 
 const createSchema = z.object({
   name: z.string().trim().min(2).max(80),
@@ -38,7 +55,17 @@ const initials = (n: string) =>
 @Injectable()
 export class AcademiesService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Academy) private readonly academyModel: typeof Academy,
+    @InjectModel(AcademyInvite) private readonly academyInviteModel: typeof AcademyInvite,
+    @InjectModel(City) private readonly cityModel: typeof City,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Payment) private readonly paymentModel: typeof Payment,
+    @InjectModel(Refund) private readonly refundModel: typeof Refund,
+    @InjectModel(Upload) private readonly uploadModel: typeof Upload,
+    @InjectModel(User) private readonly userModel: typeof User,
+    @InjectModel(UserRole) private readonly userRoleModel: typeof UserRole,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly config: AppConfig,
     private readonly notifications: NotificationsService,
@@ -49,10 +76,16 @@ export class AcademiesService {
   ) {}
 
   private async adminOf(user: AuthUser, id: string) {
-    const a = await this.prisma.academies.findUnique({ where: { id }, include: { cities: true, coaches: true } });
+    const a = await this.academyModel.findOne({
+      where: { id },
+      include: [
+        { model: City, as: 'cities' },
+        { model: Coach, as: 'coaches', separate: true },
+      ],
+    });
     if (!a) throw new AppError('NOT_FOUND', 'Academy not found', 404);
     if (a.admin_user_id !== user.id) {
-      const mine = await this.prisma.coaches.findUnique({ where: { user_id: user.id } });
+      const mine = await this.coachModel.findOne({ where: { user_id: user.id } });
       if (mine?.academy_id !== a.id) throw new AppError('NOT_FOUND', 'Academy not found', 404); // members may read, never write
       return { a, admin: false };
     }
@@ -65,7 +98,7 @@ export class AcademiesService {
   }
 
   private async dto(a: any) {
-    const coaches = a.coaches ?? (await this.prisma.coaches.findMany({ where: { academy_id: a.id } }));
+    const coaches = a.coaches ?? (await this.coachModel.findAll({ where: { academy_id: a.id } }));
     return {
       id: a.id,
       name: a.name,
@@ -84,7 +117,7 @@ export class AcademiesService {
   }
 
   private async assertLogo(userId: string, key?: string) {
-    if (key && !(await this.prisma.uploads.findFirst({ where: { key, owner_user_id: userId } })))
+    if (key && !(await this.uploadModel.findOne({ where: { key, owner_user_id: userId } })))
       throw new AppError('VALIDATION_FAILED', 'logoKey must come from POST /uploads', 422, [
         { field: 'logoKey', message: 'unknown upload key' },
       ]);
@@ -92,16 +125,16 @@ export class AcademiesService {
 
   async create(user: AuthUser, raw: unknown) {
     const b = parse(createSchema, raw);
-    if (!(await this.prisma.cities.findUnique({ where: { id: b.cityId } })))
+    if (!(await this.cityModel.findOne({ where: { id: b.cityId } })))
       throw new AppError('VALIDATION_FAILED', 'Unknown city', 422, [{ field: 'cityId', message: 'unknown city' }]);
-    if (await this.prisma.academies.count({ where: { admin_user_id: user.id } }))
+    if (await this.academyModel.count({ where: { admin_user_id: user.id } }))
       throw new AppError('CONFLICT', 'You already run an academy', 409);
     await this.assertLogo(user.id, b.logoKey);
     const id = newId();
     const now = this.clock.now();
-    await this.prisma.$transaction([
-      this.prisma.academies.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.academyModel.create(
+        {
           id,
           name: b.name,
           admin_user_id: user.id,
@@ -110,22 +143,32 @@ export class AcademiesService {
           payout_to_academy: b.payoutToAcademy ?? false,
           created_at: now,
         },
-      }),
-      this.prisma.user_roles.upsert({
-        where: { user_id_role: { user_id: user.id, role: 'ACADEMY_ADMIN' } },
-        update: {},
-        create: { user_id: user.id, role: 'ACADEMY_ADMIN' },
-      }),
-    ]);
+        { transaction: tx },
+      );
+      await this.userRoleModel.bulkCreate([{ user_id: user.id, role: 'ACADEMY_ADMIN' }], {
+        ignoreDuplicates: true,
+        transaction: tx,
+      });
+    });
     return this.dto(
-      await this.prisma.academies.findUniqueOrThrow({ where: { id }, include: { cities: true, coaches: true } }),
+      await this.academyModel.findOne({
+        where: { id },
+        include: [
+          { model: City, as: 'cities' },
+          { model: Coach, as: 'coaches', separate: true },
+        ],
+        rejectOnEmpty: true,
+      }),
     );
   }
 
   async mine(user: AuthUser) {
-    const a = await this.prisma.academies.findFirst({
+    const a = await this.academyModel.findOne({
       where: { admin_user_id: user.id },
-      include: { cities: true, coaches: true },
+      include: [
+        { model: City, as: 'cities' },
+        { model: Coach, as: 'coaches', separate: true },
+      ],
     });
     if (!a) throw new AppError('NOT_FOUND', 'No academy', 404);
     return this.dto(a);
@@ -137,21 +180,17 @@ export class AcademiesService {
 
   async patch(user: AuthUser, id: string, raw: unknown) {
     const b = parse(patchSchema, raw);
-    await this.writable(user, id);
-    if (b.cityId && !(await this.prisma.cities.findUnique({ where: { id: b.cityId } })))
+    const a = await this.writable(user, id);
+    if (b.cityId && !(await this.cityModel.findOne({ where: { id: b.cityId } })))
       throw new AppError('VALIDATION_FAILED', 'Unknown city', 422, [{ field: 'cityId', message: 'unknown city' }]);
     await this.assertLogo(user.id, b.logoKey);
-    const a = await this.prisma.academies.update({
-      where: { id },
-      include: { cities: true, coaches: true },
-      data: {
-        ...(b.name ? { name: b.name } : {}),
-        ...(b.cityId ? { city_id: b.cityId } : {}),
-        ...(b.logoKey ? { logo_key: b.logoKey } : {}),
-        ...(b.payoutToAcademy !== undefined ? { payout_to_academy: b.payoutToAcademy } : {}),
-      },
+    await a.update({
+      ...(b.name ? { name: b.name } : {}),
+      ...(b.cityId ? { city_id: b.cityId } : {}),
+      ...(b.logoKey ? { logo_key: b.logoKey } : {}),
+      ...(b.payoutToAcademy !== undefined ? { payout_to_academy: b.payoutToAcademy } : {}),
     });
-    return this.dto(a);
+    return this.dto((await this.adminOf(user, id)).a);
   }
 
   // ---------- invites ----------
@@ -159,22 +198,23 @@ export class AcademiesService {
     const { phone } = parse(inviteSchema, raw);
     const a = await this.writable(user, id);
     const e164 = `+91${phone}`;
-    const target = await this.prisma.users.findUnique({ where: { phone_e164: e164 }, include: { coaches: true } });
+    const target = await this.userModel.findOne({
+      where: { phone_e164: e164 },
+      include: [{ model: Coach, as: 'coaches' }],
+    });
     if (target?.coaches?.academy_id === a.id)
       throw new AppError('CONFLICT', 'This coach is already in your academy', 409);
-    const existing = await this.prisma.academy_invites.findFirst({
+    const existing = await this.academyInviteModel.findOne({
       where: { academy_id: id, phone_e164: e164, status: 'PENDING' },
     });
     const inv =
       existing ??
-      (await this.prisma.academy_invites.create({
-        data: {
-          id: newId(),
-          academy_id: id,
-          phone_e164: e164,
-          invited_by_user_id: user.id,
-          created_at: this.clock.now(),
-        },
+      (await this.academyInviteModel.create({
+        id: newId(),
+        academy_id: id,
+        phone_e164: e164,
+        invited_by_user_id: user.id,
+        created_at: this.clock.now(),
       }));
     if (!existing && target)
       await this.notifications
@@ -191,11 +231,11 @@ export class AcademiesService {
 
   /** the signed-in coach's pending invites (matched by their phone number, so invites sent before sign-up still show) */
   async myInvites(user: AuthUser) {
-    const u = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
-    const rows = await this.prisma.academy_invites.findMany({
+    const u = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
+    const rows = await this.academyInviteModel.findAll({
       where: { phone_e164: u.phone_e164, status: 'PENDING' },
-      include: { academies: { include: { cities: true } } },
-      orderBy: { created_at: 'desc' },
+      include: [{ model: Academy, as: 'academies', include: [{ model: City, as: 'cities' }] }],
+      order: [['created_at', 'DESC']],
     });
     return rows.map((r) => ({
       id: r.id,
@@ -206,21 +246,24 @@ export class AcademiesService {
   }
 
   async decide(user: AuthUser, inviteId: string, accept: boolean) {
-    const u = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
-    const inv = await this.prisma.academy_invites.findUnique({ where: { id: inviteId } });
+    const u = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
+    const inv = await this.academyInviteModel.findOne({ where: { id: inviteId } });
     if (!inv || inv.phone_e164 !== u.phone_e164) throw new AppError('NOT_FOUND', 'Invite not found', 404);
     if (inv.status !== 'PENDING') throw new AppError('CONFLICT', 'Invite already answered', 409);
     const now = this.clock.now();
     if (accept) {
-      const coach = await this.prisma.coaches.findUnique({ where: { user_id: user.id } });
+      const coach = await this.coachModel.findOne({ where: { user_id: user.id } });
       if (!coach) throw new AppError('FORBIDDEN', 'Create your coach profile first', 403);
       if (coach.academy_id && coach.academy_id !== inv.academy_id)
         throw new AppError('CONFLICT', 'Leave your current academy first', 409);
-      await this.prisma.$transaction([
-        this.prisma.coaches.update({ where: { id: coach.id }, data: { academy_id: inv.academy_id } }),
-        this.prisma.academy_invites.update({ where: { id: inviteId }, data: { status: 'ACCEPTED', decided_at: now } }),
-      ]);
-      const a = await this.prisma.academies.findUniqueOrThrow({ where: { id: inv.academy_id } });
+      await this.sequelize.transaction(async (tx) => {
+        await this.coachModel.update({ academy_id: inv.academy_id }, { where: { id: coach.id }, transaction: tx });
+        await this.academyInviteModel.update(
+          { status: 'ACCEPTED', decided_at: now },
+          { where: { id: inviteId }, transaction: tx },
+        );
+      });
+      const a = await this.academyModel.findOne({ where: { id: inv.academy_id }, rejectOnEmpty: true });
       await this.notifications
         .notify({
           userId: a.admin_user_id,
@@ -231,19 +274,16 @@ export class AcademiesService {
         })
         .catch(() => undefined);
     } else {
-      await this.prisma.academy_invites.update({
-        where: { id: inviteId },
-        data: { status: 'DECLINED', decided_at: now },
-      });
+      await this.academyInviteModel.update({ status: 'DECLINED', decided_at: now }, { where: { id: inviteId } });
     }
   }
 
   /** admin removes a coach, or a coach leaves (own id) */
   async removeCoach(user: AuthUser, academyId: string, coachId: string) {
-    const coach = await this.prisma.coaches.findFirst({ where: { id: coachId, academy_id: academyId } });
+    const coach = await this.coachModel.findOne({ where: { id: coachId, academy_id: academyId } });
     if (!coach) throw new AppError('NOT_FOUND', 'Coach is not in this academy', 404);
     if (coach.user_id !== user.id) await this.writable(user, academyId);
-    await this.prisma.coaches.update({ where: { id: coachId }, data: { academy_id: null } });
+    await this.coachModel.update({ academy_id: null }, { where: { id: coachId } });
   }
 
   // ---------- owner console lists (CC-10, owner only) ----------
@@ -260,18 +300,25 @@ export class AcademiesService {
   async listStudents(user: AuthUser, id: string, page: PageParams) {
     await this.writable(user, id);
     const c = page.cursor;
-    const rows = await this.prisma.enrolments.findMany({
+    const rows = await this.enrolmentModel.findAll({
       where: {
-        status: { in: ['ACTIVE', 'RENEWAL_DUE', 'LAPSED'] },
-        batches: { coaches: { academy_id: id } },
-        ...(c ? { id: { gt: c.id } } : {}),
+        status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE', 'LAPSED'] },
+        '$batches.coaches.academy_id$': id,
+        ...(c ? { id: { [Op.gt]: c.id } } : {}),
       },
-      include: {
-        players: { include: { cities: true, player_sports: true } },
-        batches: { include: { coaches: { select: { id: true, display_name: true } } } },
-      },
-      orderBy: { id: 'asc' },
-      take: page.limit + 1,
+      include: [
+        {
+          model: Player,
+          as: 'players',
+          include: [
+            { model: City, as: 'cities' },
+            { model: PlayerSport, as: 'player_sports', separate: true },
+          ],
+        },
+        { model: Batch, as: 'batches', include: [{ model: Coach, as: 'coaches', attributes: ['id', 'display_name'] }] },
+      ],
+      order: [['id', 'ASC']],
+      limit: page.limit + 1,
     });
     const p = buildPage(rows, page.limit, (r) => ({ id: r.id }));
     const dtos = new Map(
@@ -295,9 +342,12 @@ export class AcademiesService {
 
   async listPendingInvites(user: AuthUser, id: string) {
     await this.writable(user, id);
-    const rows = await this.prisma.academy_invites.findMany({
+    const rows = await this.academyInviteModel.findAll({
       where: { academy_id: id, status: 'PENDING' },
-      orderBy: [{ created_at: 'desc' }, { id: 'desc' }],
+      order: [
+        ['created_at', 'DESC'],
+        ['id', 'DESC'],
+      ],
     });
     return rows.map((r) => ({
       id: r.id,
@@ -313,28 +363,35 @@ export class AcademiesService {
     const a = await this.writable(user, id);
     const from = istToUtc(`${ym}-01`, '00:00');
     const to = istToUtc(addMonths(`${ym}-01`, 1), '00:00');
-    const coaches = await this.prisma.coaches.findMany({
-      where: { academy_id: a.id },
-      select: { id: true, display_name: true },
-    });
+    const coaches = await this.coachModel.findAll({ attributes: ['id', 'display_name'], where: { academy_id: a.id } });
     const ids = coaches.map((c) => c.id);
     const [pay, ref, gstPct] = await Promise.all([
-      this.prisma.payments.groupBy({
-        by: ['coach_id'],
-        where: { coach_id: { in: ids }, captured_at: { gte: from, lt: to } },
-        _sum: { amount_paise: true, commission_paise: true },
-      }),
-      this.prisma.refunds.findMany({
-        where: { status: 'PROCESSED', updated_at: { gte: from, lt: to }, payments: { coach_id: { in: ids } } },
-        select: { approved_paise: true, payments: { select: { coach_id: true } } },
+      this.paymentModel.findAll({
+        attributes: [
+          'coach_id',
+          [fn('SUM', col('amount_paise')), 'amount'],
+          [fn('SUM', col('commission_paise')), 'commission'],
+        ],
+        where: { coach_id: { [Op.in]: ids }, captured_at: { [Op.gte]: from, [Op.lt]: to } },
+        group: ['coach_id'],
+        raw: true,
+      }) as unknown as Promise<{ coach_id: string; amount: number; commission: number }[]>,
+      this.refundModel.findAll({
+        attributes: ['approved_paise'],
+        where: {
+          status: 'PROCESSED',
+          updated_at: { [Op.gte]: from, [Op.lt]: to },
+          '$payments.coach_id$': { [Op.in]: ids },
+        },
+        include: [{ model: Payment, as: 'payments', attributes: ['coach_id'] }],
       }),
       this.config.get<number>('GST_ON_COMMISSION_PCT', 18),
     ]);
     const per = coaches.map((c) => {
       const p = pay.find((x) => x.coach_id === c.id);
       const r = computePayout({
-        capturedPaise: [p?._sum.amount_paise ?? 0],
-        commissionPaise: [p?._sum.commission_paise ?? 0],
+        capturedPaise: [p?.amount ?? 0],
+        commissionPaise: [p?.commission ?? 0],
         refundsPaise: ref.filter((x) => x.payments.coach_id === c.id).map((x) => x.approved_paise ?? 0),
         commissionPct: 0,
         gstOnCommissionPct: gstPct,

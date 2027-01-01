@@ -1,8 +1,8 @@
 import { SessionsService as BatchSessionsService } from '../../src/modules/batches/sessions.service';
 import { INestApplicationContext } from '@nestjs/common';
+import { Op } from 'sequelize';
 import { AuthUser } from '../../src/common/auth';
 import { newId, uuidV5 } from '../../src/common/ids';
-import { PrismaService } from '../../src/common/prisma.service';
 import { CompetitionsService } from '../../src/modules/matches/competitions.service';
 import { MatchesService } from '../../src/modules/matches/matches.service';
 import { RalliesService } from '../../src/modules/matches/rallies.service';
@@ -10,6 +10,21 @@ import { SessionsService } from '../../src/modules/matches/sessions.service';
 import { SelectorService } from '../../src/modules/matches/selector.service';
 import { SettleService } from '../../src/modules/matches/settle.service';
 import { LeaderboardsService } from '../../src/modules/scores/leaderboards.service';
+import {
+  Batch,
+  City,
+  Enrolment,
+  Match,
+  MatchSidePlayer,
+  PlaySession,
+  Player,
+  PlayerSport,
+  SelectorProfile,
+  User,
+  UserRole,
+  UserSport,
+  Venue,
+} from '../../src/models';
 
 const NS = '3d8f2b7a-1c64-4e0a-9d2e-5a7b6c8d9e01';
 const uid = (k: string) => uuidV5(`phase2:user:${k}`, NS);
@@ -106,7 +121,6 @@ const CAST = [
 ];
 
 export async function seedPhase2(app: INestApplicationContext, log: (m: string) => void = () => undefined) {
-  const prisma = app.get(PrismaService);
   const matches = app.get(MatchesService);
   const rallies = app.get(RalliesService);
   const settle = app.get(SettleService);
@@ -118,21 +132,21 @@ export async function seedPhase2(app: INestApplicationContext, log: (m: string) 
     sid: 'seed-phase2',
   });
 
-  const sel = await prisma.users.findUnique({ where: { phone_e164: `+91${PHASE2_LOGINS.selector}` } });
-  if (sel) await prisma.user_roles.deleteMany({ where: { user_id: sel.id, role: { not: 'SELECTOR' } } }); // the demo selector is a SELECTOR only
-  if (sel && (await prisma.selector_profiles.findUnique({ where: { user_id: sel.id } }))) {
+  const sel = await User.findOne({ where: { phone_e164: `+91${PHASE2_LOGINS.selector}` } });
+  if (sel) await UserRole.destroy({ where: { user_id: sel.id, role: { [Op.ne]: 'SELECTOR' } } }); // the demo selector is a SELECTOR only
+  if (sel && (await SelectorProfile.findOne({ where: { user_id: sel.id } }))) {
     log('phase 2 demo data already present: nothing to do (reset the database to reseed)');
     return { skipped: true };
   }
 
-  const kochi = await prisma.cities.findFirst({ where: { name: 'Kochi' } });
+  const kochi = await City.findOne({ where: { name: 'Kochi' } });
   if (!kochi) throw new Error('Kochi is missing: run seed:ref / seed:demo first');
-  const sneha = await prisma.users.findUnique({
+  const sneha = await User.findOne({
     where: { phone_e164: `+91${PHASE2_LOGINS.student}` },
-    include: { players: true },
+    include: [{ model: Player, as: 'players', separate: true }],
   });
-  const coach = await prisma.users.findUnique({ where: { phone_e164: `+91${PHASE2_LOGINS.coach}` } });
-  const admin = await prisma.users.findUnique({ where: { phone_e164: `+91${PHASE2_LOGINS.admin}` } });
+  const coach = await User.findOne({ where: { phone_e164: `+91${PHASE2_LOGINS.coach}` } });
+  const admin = await User.findOne({ where: { phone_e164: `+91${PHASE2_LOGINS.admin}` } });
   const snehaPlayer = sneha?.players.find((p) => p.is_self);
   if (!sneha || !snehaPlayer || !coach || !admin)
     throw new Error('Run seed:demo first (demo student, coach and admin are missing)');
@@ -149,47 +163,34 @@ export async function seedPhase2(app: INestApplicationContext, log: (m: string) 
   ): Promise<Person> => {
     const userId = uid(key);
     const playerId = pid(key);
-    await prisma.users.upsert({
-      where: { phone_e164: `+91${phone}` },
-      update: {},
-      create: {
-        id: userId,
-        phone_e164: `+91${phone}`,
-        name: `${first} ${last}`,
-        city_id: kochi.id,
-        kyc_status: 'PASSED',
-      },
-    });
-    const u = await prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${phone}` } });
-    if (!(await prisma.user_roles.count({ where: { user_id: u.id, role: 'STUDENT' } })))
-      await prisma.user_roles.create({ data: { user_id: u.id, role: 'STUDENT' } });
+    await User.bulkCreate(
+      [{ id: userId, phone_e164: `+91${phone}`, name: `${first} ${last}`, city_id: kochi.id, kyc_status: 'PASSED' }],
+      { ignoreDuplicates: true },
+    );
+    const u = await User.findOne({ where: { phone_e164: `+91${phone}` }, rejectOnEmpty: true });
+    if (!(await UserRole.count({ where: { user_id: u.id, role: 'STUDENT' } })))
+      await UserRole.create({ user_id: u.id, role: 'STUDENT' });
     const p =
-      (await prisma.players.findFirst({ where: { owner_user_id: u.id, is_self: true } })) ??
-      (await prisma.players.create({
-        data: {
-          id: playerId,
-          owner_user_id: u.id,
-          is_self: true,
-          first_name: first,
-          last_name: last,
-          dob: new Date(dob),
-          gender,
-          city_id: kochi.id,
-        },
+      (await Player.findOne({ where: { owner_user_id: u.id, is_self: true } })) ??
+      (await Player.create({
+        id: playerId,
+        owner_user_id: u.id,
+        is_self: true,
+        first_name: first,
+        last_name: last,
+        dob: new Date(dob),
+        gender,
+        city_id: kochi.id,
       }));
-    await prisma.player_sports.upsert({
-      where: { player_id_sport_code: { player_id: p.id, sport_code: SPORT } },
-      update: {},
-      create: { player_id: p.id, sport_code: SPORT, level: 'INTERMEDIATE' },
+    await PlayerSport.bulkCreate([{ player_id: p.id, sport_code: SPORT, level: 'INTERMEDIATE' }], {
+      ignoreDuplicates: true,
     });
     return { key, userId: u.id, playerId: p.id, name: `${first} ${last}`, phone, strength };
   };
   const cast: Person[] = [];
   for (const c of CAST) cast.push(await mkPerson(c.key, c.first, c.last, c.gender, c.dob, c.phone, c.strength));
-  await prisma.player_sports.upsert({
-    where: { player_id_sport_code: { player_id: snehaPlayer.id, sport_code: SPORT } },
-    update: {},
-    create: { player_id: snehaPlayer.id, sport_code: SPORT, level: 'INTERMEDIATE' },
+  await PlayerSport.bulkCreate([{ player_id: snehaPlayer.id, sport_code: SPORT, level: 'INTERMEDIATE' }], {
+    ignoreDuplicates: true,
   });
   const S: Person = {
     key: 'sneha',
@@ -376,29 +377,25 @@ export async function seedPhase2(app: INestApplicationContext, log: (m: string) 
   log(`knockout ${ko.id}: semi 1 confirmed, winner in the final, semi 2 ready to score (scorer 9000000008)`);
 
   // ---------- selector ----------
-  const selUser = await prisma.users.upsert({
-    where: { phone_e164: `+91${PHASE2_LOGINS.selector}` },
-    update: {},
-    create: {
-      id: uid('selector'),
-      phone_e164: `+91${PHASE2_LOGINS.selector}`,
-      name: 'Anil Selector',
-      city_id: kochi.id,
-    },
-  });
-  if (!(await prisma.user_roles.count({ where: { user_id: selUser.id, role: 'SELECTOR' } })))
-    await prisma.user_roles.create({ data: { user_id: selUser.id, role: 'SELECTOR' } });
-  await prisma.selector_profiles.upsert({
-    where: { user_id: selUser.id },
-    update: {},
-    create: {
-      user_id: selUser.id,
-      org_name: 'Kerala State Badminton Association',
-      status: 'VERIFIED',
-      verified_by: admin.id,
-      verified_at: new Date(),
-    },
-  });
+  await User.bulkCreate(
+    [{ id: uid('selector'), phone_e164: `+91${PHASE2_LOGINS.selector}`, name: 'Anil Selector', city_id: kochi.id }],
+    { ignoreDuplicates: true },
+  );
+  const selUser = await User.findOne({ where: { phone_e164: `+91${PHASE2_LOGINS.selector}` }, rejectOnEmpty: true });
+  if (!(await UserRole.count({ where: { user_id: selUser.id, role: 'SELECTOR' } })))
+    await UserRole.create({ user_id: selUser.id, role: 'SELECTOR' });
+  await SelectorProfile.bulkCreate(
+    [
+      {
+        user_id: selUser.id,
+        org_name: 'Kerala State Badminton Association',
+        status: 'VERIFIED',
+        verified_by: admin.id,
+        verified_at: new Date(),
+      },
+    ],
+    { ignoreDuplicates: true },
+  );
   await selector.requestContact(as(selUser.id, 'SELECTOR'), {
     playerId: snehaPlayer.id,
     message: 'We are picking the Kochi district squad. Would you like to be considered?',
@@ -420,18 +417,17 @@ export async function seedPhase2(app: INestApplicationContext, log: (m: string) 
 
 /** One demo play session: creator Sneha (9000000001), 4 accepted members, 2 queued matches (one with a member scorer), 1 follower. Idempotent. */
 export async function seedSessionDemo(app: INestApplicationContext, log: (m: string) => void = () => undefined) {
-  const prisma = app.get(PrismaService);
   const sessions = app.get(SessionsService);
   const matches = app.get(MatchesService);
   const user = async (phone: string) =>
-    prisma.users.findUnique({
+    User.findOne({
       where: { phone_e164: `+91${phone}` },
-      include: { players: { where: { is_self: true } } },
+      include: [{ model: Player, as: 'players', separate: true, where: { is_self: true } }],
     });
   const sneha = await user(PHASE2_LOGINS.student);
   if (!sneha?.players[0]) throw new Error('Run seed:demo and seed:phase2 first');
   const NAME = 'Sunday Smash Session';
-  if (await prisma.play_sessions.findFirst({ where: { creator_id: sneha.id, name: NAME } })) {
+  if (await PlaySession.findOne({ where: { creator_id: sneha.id, name: NAME } })) {
     log('demo play session already present');
     return { skipped: true };
   }
@@ -484,87 +480,77 @@ export async function seedSessionDemo(app: INestApplicationContext, log: (m: str
 
 /** CC-21 persona demo logins. Student only: Nisha 9000000004 (one Kochi enrolment). Player only: 9000000010 (rated badminton). Idempotent. */
 export async function seedPersonaDemo(app: INestApplicationContext, log: (m: string) => void = () => undefined) {
-  const prisma = app.get(PrismaService);
   const matches = app.get(MatchesService);
   const settle = app.get(SettleService);
   const rallies = app.get(RalliesService);
   const as = (id: string): AuthUser => ({ id, roles: ['STUDENT'], sid: 'seed-phase2' });
-  const kochi = await prisma.cities.findFirst({ where: { name: 'Kochi' } });
-  const nisha = await prisma.users.findUnique({
+  const kochi = await City.findOne({ where: { name: 'Kochi' } });
+  const nisha = await User.findOne({
     where: { phone_e164: '+919000000004' },
-    include: { players: { where: { is_self: true } } },
+    include: [{ model: Player, as: 'players', separate: true, where: { is_self: true } }],
   });
   if (!kochi || !nisha?.players[0]) throw new Error('Run seed:demo first');
-  if (!(await prisma.enrolments.count({ where: { player_id: nisha.players[0].id } }))) {
-    const batch = await prisma.batches.findFirst({
-      where: { status: 'ACTIVE', sport_code: SPORT, venues: { city_id: kochi.id } },
-      orderBy: { id: 'asc' },
+  if (!(await Enrolment.count({ where: { player_id: nisha.players[0].id } }))) {
+    const batch = await Batch.findOne({
+      where: { status: 'ACTIVE', sport_code: SPORT, '$venues.city_id$': kochi.id },
+      include: [{ model: Venue, as: 'venues', attributes: [] }],
+      order: [['id', 'ASC']],
     });
     if (!batch) throw new Error('No active Kochi badminton batch to enrol Nisha');
     const now = new Date();
     const end = new Date(now.getTime() + 30 * 86_400_000);
-    await prisma.enrolments.create({
-      data: {
-        id: uid('enrol:nisha'),
-        batch_id: batch.id,
-        player_id: nisha.players[0].id,
-        enrolled_by_user_id: nisha.id,
-        status: 'ACTIVE',
-        plan: 'MONTHLY',
-        cycle_start: now,
-        cycle_end: end,
-      },
+    await Enrolment.create({
+      id: uid('enrol:nisha'),
+      batch_id: batch.id,
+      player_id: nisha.players[0].id,
+      enrolled_by_user_id: nisha.id,
+      status: 'ACTIVE',
+      plan: 'MONTHLY',
+      cycle_start: now,
+      cycle_end: end,
     });
-    await prisma.user_sports.upsert({
-      where: { user_id_sport_code: { user_id: nisha.id, sport_code: SPORT } },
-      update: {},
-      create: { user_id: nisha.id, sport_code: SPORT },
-    });
+    await UserSport.bulkCreate([{ user_id: nisha.id, sport_code: SPORT }], { ignoreDuplicates: true });
     log('Nisha 9000000004: 1 Kochi enrolment (student only)');
   }
   // upcoming sessions for every ACTIVE batch (what the nightly job does), and Nisha on them
   const gen = app.get(BatchSessionsService);
   const g = await gen.generateAll();
-  for (const e of await prisma.enrolments.findMany({ where: { player_id: nisha.players[0].id, status: 'ACTIVE' } }))
+  for (const e of await Enrolment.findAll({ where: { player_id: nisha.players[0].id, status: 'ACTIVE' } }))
     await gen.syncParticipants(e.batch_id, e.id);
   log(`sessions generated for ${g.batches} active batches (+${g.created}); Nisha attached to her upcoming sessions`);
   const phone = '9000000010';
-  if (await prisma.users.findUnique({ where: { phone_e164: `+91${phone}` } })) {
+  if (await User.findOne({ where: { phone_e164: `+91${phone}` } })) {
     log('player-only demo user already present');
     return { skipped: true };
   }
   const userId = uid('ravi');
   const playerId = pid('ravi');
-  await prisma.users.create({
-    data: {
-      id: userId,
-      phone_e164: `+91${phone}`,
-      name: 'Ravi Menon',
-      city_id: kochi.id,
-      kyc_status: 'PASSED',
-      player_only: true,
-      last_active_role: 'STUDENT',
-    },
+  await User.create({
+    id: userId,
+    phone_e164: `+91${phone}`,
+    name: 'Ravi Menon',
+    city_id: kochi.id,
+    kyc_status: 'PASSED',
+    player_only: true,
+    last_active_role: 'STUDENT',
   });
-  await prisma.user_roles.create({ data: { user_id: userId, role: 'STUDENT' } });
-  await prisma.players.create({
-    data: {
-      id: playerId,
-      owner_user_id: userId,
-      is_self: true,
-      first_name: 'Ravi',
-      last_name: 'Menon',
-      dob: new Date('1996-03-14T00:00:00Z'),
-      gender: 'MALE',
-      city_id: kochi.id,
-    },
+  await UserRole.create({ user_id: userId, role: 'STUDENT' });
+  await Player.create({
+    id: playerId,
+    owner_user_id: userId,
+    is_self: true,
+    first_name: 'Ravi',
+    last_name: 'Menon',
+    dob: new Date('1996-03-14T00:00:00Z'),
+    gender: 'MALE',
+    city_id: kochi.id,
   });
-  await prisma.player_sports.create({ data: { player_id: playerId, sport_code: SPORT, level: 'INTERMEDIATE' } });
+  await PlayerSport.create({ player_id: playerId, sport_code: SPORT, level: 'INTERMEDIATE' });
   const opp = await Promise.all(
     ['9400000101', '9400000102', '9400000103'].map((ph) =>
-      prisma.users.findUnique({
+      User.findOne({
         where: { phone_e164: `+91${ph}` },
-        include: { players: { where: { is_self: true } } },
+        include: [{ model: Player, as: 'players', separate: true, where: { is_self: true } }],
       }),
     ),
   );
@@ -610,25 +596,25 @@ export async function seedPersonaDemo(app: INestApplicationContext, log: (m: str
 
 /** Keeps the demo's "confirm this result" card alive for Sneha 9000000001 (a SUBMITTED match from Vishnu): journeys confirm it, so the cleaner restores it. */
 export async function ensureAwaitingConfirm(app: INestApplicationContext, log: (m: string) => void = () => undefined) {
-  const prisma = app.get(PrismaService);
   const matches = app.get(MatchesService);
   const settle = app.get(SettleService);
   const rallies = app.get(RalliesService);
   const as = (id: string): AuthUser => ({ id, roles: ['STUDENT'], sid: 'seed-phase2' });
-  const sneha = await prisma.users.findUnique({
+  const sneha = await User.findOne({
     where: { phone_e164: `+91${PHASE2_LOGINS.student}` },
-    include: { players: { where: { is_self: true } } },
+    include: [{ model: Player, as: 'players', separate: true, where: { is_self: true } }],
   });
-  const vishnu = await prisma.users.findUnique({
+  const vishnu = await User.findOne({
     where: { phone_e164: '+919400000105' },
-    include: { players: { where: { is_self: true } } },
+    include: [{ model: Player, as: 'players', separate: true, where: { is_self: true } }],
   });
   if (!sneha?.players[0] || !vishnu?.players[0]) {
     log('awaiting-confirm demo skipped (run seed:phase2 first)');
     return { skipped: true };
   }
-  const pending = await prisma.matches.count({
-    where: { status: 'SUBMITTED', match_side_players: { some: { player_id: sneha.players[0].id } } },
+  const pending = await MatchSidePlayer.count({
+    where: { player_id: sneha.players[0].id, '$matches.status$': 'SUBMITTED' },
+    include: [{ model: Match, as: 'matches', attributes: [] }],
   });
   if (pending) {
     log('awaiting-confirm demo already present');

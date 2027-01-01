@@ -65,9 +65,6 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Generate the Prisma client
-        run: pnpm exec prisma generate
-
       - name: Create the schema in the CI database
         run: pnpm migration:run
 

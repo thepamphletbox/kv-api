@@ -1,10 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { buildPage, PageParams } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { istDateOf } from '../../domain/time';
@@ -12,6 +14,7 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { PlayersService } from '../players/players.service';
 import { BadgesService } from './badges.service';
 import { RatingsService } from './ratings.service';
+import { Assessment, AssessmentScore, Batch, Coach, CoachSport, Enrolment, Player, SportSkill } from '../../models';
 
 const inputSchema = z.object({
   playerId: z.string().uuid(),
@@ -27,7 +30,15 @@ const inputSchema = z.object({
 @Injectable()
 export class AssessmentsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Assessment) private readonly assessmentModel: typeof Assessment,
+    @InjectModel(AssessmentScore) private readonly assessmentScoreModel: typeof AssessmentScore,
+    @InjectModel(Batch) private readonly batchModel: typeof Batch,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(CoachSport) private readonly coachSportModel: typeof CoachSport,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(SportSkill) private readonly sportSkillModel: typeof SportSkill,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly players: PlayersService,
     private readonly ratings: RatingsService,
@@ -36,7 +47,7 @@ export class AssessmentsService {
   ) {}
 
   private async coachOf(user: AuthUser) {
-    const c = await this.prisma.coaches.findUnique({ where: { user_id: user.id } });
+    const c = await this.coachModel.findOne({ where: { user_id: user.id } });
     if (!c) throw new AppError('FORBIDDEN', 'Coach profile required', 403);
     return c;
   }
@@ -47,24 +58,25 @@ export class AssessmentsService {
   }
 
   private async dto(a: any, coachMini: any) {
-    const prevA = await this.prisma.assessments.findFirst({
+    const prevA = await this.assessmentModel.findOne({
       where: {
         player_id: a.player_id,
         sport_code: a.sport_code,
-        OR: [
-          { period_month: { lt: a.period_month } },
-          { period_month: a.period_month, created_at: { lt: a.created_at }, id: { not: a.id } },
+        [Op.or]: [
+          { period_month: { [Op.lt]: a.period_month } },
+          { period_month: a.period_month, created_at: { [Op.lt]: a.created_at }, id: { [Op.ne]: a.id } },
         ],
       },
-      orderBy: [{ period_month: 'desc' }, { updated_at: 'desc' }],
-      include: { assessment_scores: true },
+      include: [{ model: AssessmentScore, as: 'assessment_scores', separate: true }],
+      order: [
+        ['period_month', 'DESC'],
+        ['updated_at', 'DESC'],
+      ],
     });
     const prev = new Map((prevA?.assessment_scores ?? []).map((s) => [s.skill_code, s.score]));
     const [skills, batch] = await Promise.all([
-      this.prisma.sport_skills.findMany({ where: { sport_code: a.sport_code } }),
-      a.batch_id
-        ? this.prisma.batches.findUnique({ where: { id: a.batch_id }, select: { custom_skills: true } })
-        : null,
+      this.sportSkillModel.findAll({ where: { sport_code: a.sport_code } }),
+      a.batch_id ? this.batchModel.findOne({ attributes: ['custom_skills'], where: { id: a.batch_id } }) : null,
     ]);
     const labels = new Map<string, string>(skills.map((s) => [s.code, s.label]));
     for (const c of (batch?.custom_skills as any[]) ?? []) labels.set(c.code, c.label);
@@ -111,20 +123,16 @@ export class AssessmentsService {
   async create(user: AuthUser, raw: unknown) {
     const b = parse(inputSchema, raw);
     const coach = await this.coachOf(user);
-    const player = await this.prisma.players.findFirst({ where: { id: b.playerId, deleted_at: null } });
+    const player = await this.playerModel.findOne({ where: { id: b.playerId, deleted_at: null } });
     if (!player || !(await this.players.coachHasRelationship(coach.id, player.id)))
       throw new AppError('NOT_FOUND', 'Player not found', 404); // BR-03
-    if (
-      !(await this.prisma.coach_sports.findUnique({
-        where: { coach_id_sport_code: { coach_id: coach.id, sport_code: b.sportCode } },
-      }))
-    )
+    if (!(await this.coachSportModel.findOne({ where: { coach_id: coach.id, sport_code: b.sportCode } })))
       throw new AppError('VALIDATION_FAILED', 'You do not coach this sport', 422, [
         { field: 'sportCode', message: 'not on your profile' },
       ]);
     let custom: { code: string; label: string }[] = [];
     if (b.batchId) {
-      const batch = await this.prisma.batches.findFirst({
+      const batch = await this.batchModel.findOne({
         where: { id: b.batchId, coach_id: coach.id, sport_code: b.sportCode },
       });
       if (!batch)
@@ -133,7 +141,7 @@ export class AssessmentsService {
         ]);
       custom = ((batch.custom_skills as any[]) ?? []).map((c) => ({ code: c.code, label: c.label }));
     }
-    const skills = await this.prisma.sport_skills.findMany({ where: { sport_code: b.sportCode, active: true } });
+    const skills = await this.sportSkillModel.findAll({ where: { sport_code: b.sportCode, active: true } });
     const tmpl = new Map(skills.map((s) => [s.code, s]));
     const cust = new Set(custom.map((c) => c.code));
     const errors: { field: string; message: string }[] = [];
@@ -150,26 +158,19 @@ export class AssessmentsService {
 
     const month = this.monthStart();
     const now = this.clock.now();
-    const key = {
-      player_id_sport_code_coach_id_period_month: {
-        player_id: player.id,
-        sport_code: b.sportCode,
-        coach_id: coach.id,
-        period_month: month,
-      },
-    };
-    const existing = await this.prisma.assessments.findUnique({ where: key });
+    const key = { player_id: player.id, sport_code: b.sportCode, coach_id: coach.id, period_month: month };
+    const existing = await this.assessmentModel.findOne({ where: key });
     const id = existing?.id ?? newId();
-    await this.prisma.$transaction(async (tx) => {
+    await this.sequelize.transaction(async (tx) => {
       if (existing) {
-        await tx.assessments.update({
-          where: { id },
-          data: { note: b.note ?? null, batch_id: b.batchId ?? existing.batch_id, updated_at: now },
-        });
-        await tx.assessment_scores.deleteMany({ where: { assessment_id: id } });
+        await this.assessmentModel.update(
+          { note: b.note ?? null, batch_id: b.batchId ?? existing.batch_id, updated_at: now },
+          { where: { id }, transaction: tx },
+        );
+        await this.assessmentScoreModel.destroy({ where: { assessment_id: id }, transaction: tx });
       } else {
-        await tx.assessments.create({
-          data: {
+        await this.assessmentModel.create(
+          {
             id,
             player_id: player.id,
             coach_id: coach.id,
@@ -180,16 +181,18 @@ export class AssessmentsService {
             created_at: now,
             updated_at: now,
           },
-        });
+          { transaction: tx },
+        );
       }
-      await tx.assessment_scores.createMany({
-        data: b.scores.map((s) => ({
+      await this.assessmentScoreModel.bulkCreate(
+        b.scores.map((s) => ({
           assessment_id: id,
           skill_code: s.skillCode,
           score: s.score,
           is_custom: !tmpl.has(s.skillCode),
         })),
-      });
+        { transaction: tx },
+      );
     });
     await this.ratings.recompute(player.id, b.sportCode);
     await this.badges.evaluate(player.id, b.sportCode);
@@ -203,7 +206,11 @@ export class AssessmentsService {
       })
       .catch(() => undefined);
     return this.dto(
-      await this.prisma.assessments.findUniqueOrThrow({ where: { id }, include: { assessment_scores: true } }),
+      await this.assessmentModel.findOne({
+        where: { id },
+        include: [{ model: AssessmentScore, as: 'assessment_scores', separate: true }],
+        rejectOnEmpty: true,
+      }),
       await this.coachMini(coach),
     );
   }
@@ -215,17 +222,28 @@ export class AssessmentsService {
       ]);
     await this.players.access(user, playerId);
     const c = page.cursor;
-    const rows = await this.prisma.assessments.findMany({
+    const rows = await this.assessmentModel.findAll({
       where: {
         player_id: playerId,
         sport_code: sportCode,
         ...(c
-          ? { OR: [{ period_month: { lt: new Date(c.m) } }, { period_month: new Date(c.m), id: { lt: c.id } }] }
+          ? {
+              [Op.or]: [
+                { period_month: { [Op.lt]: new Date(c.m) } },
+                { period_month: new Date(c.m), id: { [Op.lt]: c.id } },
+              ],
+            }
           : {}),
       },
-      orderBy: [{ period_month: 'desc' }, { id: 'desc' }],
-      take: page.limit + 1,
-      include: { assessment_scores: true, coaches: true },
+      include: [
+        { model: AssessmentScore, as: 'assessment_scores', separate: true },
+        { model: Coach, as: 'coaches' },
+      ],
+      order: [
+        ['period_month', 'DESC'],
+        ['id', 'DESC'],
+      ],
+      limit: page.limit + 1,
     });
     const p = buildPage(rows, page.limit, (r) => ({ m: r.period_month.toISOString(), id: r.id }));
     return {
@@ -236,10 +254,16 @@ export class AssessmentsService {
 
   /** latest assessment dto for the summary */
   async latestDto(playerId: string, sportCode: string) {
-    const a = await this.prisma.assessments.findFirst({
+    const a = await this.assessmentModel.findOne({
       where: { player_id: playerId, sport_code: sportCode },
-      orderBy: [{ period_month: 'desc' }, { updated_at: 'desc' }],
-      include: { assessment_scores: true, coaches: true },
+      include: [
+        { model: AssessmentScore, as: 'assessment_scores', separate: true },
+        { model: Coach, as: 'coaches' },
+      ],
+      order: [
+        ['period_month', 'DESC'],
+        ['updated_at', 'DESC'],
+      ],
     });
     return a ? this.dto(a, await this.coachMini(a.coaches)) : null;
   }
@@ -249,9 +273,9 @@ export class AssessmentsService {
     coachId: string,
   ): Promise<{ playerId: string; sportCode: string; batchTitle: string; status: string }[]> {
     const month = this.monthStart();
-    const enr = await this.prisma.enrolments.findMany({
-      where: { status: { in: ['ACTIVE', 'RENEWAL_DUE'] }, batches: { coach_id: coachId } },
-      include: { batches: { select: { sport_code: true, title: true } } },
+    const enr = await this.enrolmentModel.findAll({
+      where: { status: { [Op.in]: ['ACTIVE', 'RENEWAL_DUE'] }, '$batches.coach_id$': coachId },
+      include: [{ model: Batch, as: 'batches', attributes: ['sport_code', 'title'] }],
     });
     const out: { playerId: string; sportCode: string; batchTitle: string; status: string }[] = [];
     const seen = new Set<string>();
@@ -260,7 +284,7 @@ export class AssessmentsService {
       if (seen.has(k)) continue;
       seen.add(k);
       const [done, attended] = await Promise.all([
-        this.prisma.assessments.count({
+        this.assessmentModel.count({
           where: { player_id: e.player_id, sport_code: e.batches.sport_code, coach_id: coachId, period_month: month },
         }),
         this.ratings.attendedCount(e.player_id, e.batches.sport_code),

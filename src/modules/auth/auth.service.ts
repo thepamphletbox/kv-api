@@ -1,14 +1,16 @@
 import { env } from '../../common/env';
 import { Inject, Injectable } from '@nestjs/common';
 import { createHash, timingSafeEqual } from 'crypto';
+import { InjectModel } from '@nestjs/sequelize';
 import { AppConfig } from '../../common/app-config.service';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { AppError } from '../../common/problem';
-import { PrismaService } from '../../common/prisma.service';
 import { RedisService } from '../../common/redis.service';
 import { OTP_SENDER, OtpSender } from '../../provider/otp/otp.sender';
 import { ACCESS_TTL_SEC, REFRESH_TTL_DAYS, TokenService } from './token.service';
+import { RefreshToken, User, UserRole } from '../../models';
+import { UniqueConstraintError } from 'sequelize';
 
 const OTP_DEFAULTS = { ttlSeconds: 300, maxSendsPer15Min: 3, maxVerifyAttempts: 5 };
 const RESEND_AFTER_SECONDS = 30;
@@ -23,7 +25,8 @@ const otpHash = (phone: string, code: string) => createHash('sha256').update(`${
 @Injectable()
 export class AuthService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(RefreshToken) private readonly refreshTokenModel: typeof RefreshToken,
+    @InjectModel(User) private readonly userModel: typeof User,
     private readonly redis: RedisService,
     private readonly cfg: AppConfig,
     private readonly clock: Clock,
@@ -71,68 +74,65 @@ export class AuthService {
     await this.redis.client.del(key);
 
     const e164 = toE164(phone);
-    let user = await this.prisma.users.findUnique({ where: { phone_e164: e164 }, include: { user_roles: true } });
+    let user = await this.userModel.findOne({
+      where: { phone_e164: e164 },
+      include: [{ model: UserRole, as: 'user_roles', separate: true }],
+    });
     if (user?.deleted_at || user?.is_suspended) throw new AppError('UNAUTHORIZED', 'Account unavailable', 401);
     if (!user) {
       try {
-        user = await this.prisma.users.create({
-          data: { id: newId(), phone_e164: e164 },
-          include: { user_roles: true },
-        });
-      } catch (e: any) {
-        if (e?.code !== 'P2002') throw e; // concurrent first login for the same number: use the winner's row
-        user = await this.prisma.users.findUniqueOrThrow({
+        user = await this.userModel.create({ id: newId(), phone_e164: e164 });
+      } catch (e) {
+        if (!(e instanceof UniqueConstraintError)) throw e; // concurrent first login for the same number: use the winner's row
+        user = await this.userModel.findOne({
           where: { phone_e164: e164 },
-          include: { user_roles: true },
+          include: [{ model: UserRole, as: 'user_roles', separate: true }],
+          rejectOnEmpty: true,
         });
       }
     }
-    return this.issue(user.id, deviceId, user.user_roles.length === 0);
+    return this.issue(user.id, deviceId, !user.user_roles?.length);
   }
 
   private async issue(userId: string, deviceId: string | undefined, isNewUser: boolean) {
     const sid = newId();
     const refreshToken = this.tokens.newRefreshToken();
-    await this.prisma.refresh_tokens.create({
-      data: {
-        id: sid,
-        user_id: userId,
-        token_hash: this.tokens.hashRefresh(refreshToken),
-        device_id: deviceId ?? null,
-        expires_at: new Date(this.clock.now().getTime() + REFRESH_TTL_DAYS * 86400_000),
-      },
+    await this.refreshTokenModel.create({
+      id: sid,
+      user_id: userId,
+      token_hash: this.tokens.hashRefresh(refreshToken),
+      device_id: deviceId ?? null,
+      expires_at: new Date(this.clock.now().getTime() + REFRESH_TTL_DAYS * 86400_000),
     });
     return { accessToken: this.tokens.signAccess(userId, sid), refreshToken, expiresIn: ACCESS_TTL_SEC, isNewUser };
   }
 
   /** Rotating refresh: each token works once. Presenting a revoked token revokes the whole family (theft signal). */
   async refresh(refreshToken: string) {
-    const row = await this.prisma.refresh_tokens.findFirst({
-      where: { token_hash: this.tokens.hashRefresh(refreshToken) },
-    });
+    const row = await this.refreshTokenModel.findOne({ where: { token_hash: this.tokens.hashRefresh(refreshToken) } });
     if (!row) throw new AppError('UNAUTHORIZED', 'Invalid refresh token');
     if (row.revoked_at) {
-      await this.prisma.refresh_tokens.updateMany({
-        where: { user_id: row.user_id, revoked_at: null },
-        data: { revoked_at: this.clock.now() },
-      });
+      await this.refreshTokenModel.update(
+        { revoked_at: this.clock.now() },
+        { where: { user_id: row.user_id, revoked_at: null } },
+      );
       throw new AppError('UNAUTHORIZED', 'Refresh token already used');
     }
     if (row.expires_at <= this.clock.now()) throw new AppError('UNAUTHORIZED', 'Refresh token expired');
-    const claimed = await this.prisma.refresh_tokens.updateMany({
-      where: { id: row.id, revoked_at: null },
-      data: { revoked_at: this.clock.now() },
+    const [claimedCount] = await this.refreshTokenModel.update(
+      { revoked_at: this.clock.now() },
+      { where: { id: row.id, revoked_at: null } },
+    );
+    if (claimedCount !== 1) throw new AppError('UNAUTHORIZED', 'Refresh token already used');
+    const user = await this.userModel.findOne({
+      where: { id: row.user_id },
+      include: [{ model: UserRole, as: 'user_roles', separate: true }],
     });
-    if (claimed.count !== 1) throw new AppError('UNAUTHORIZED', 'Refresh token already used');
-    const user = await this.prisma.users.findUnique({ where: { id: row.user_id }, include: { user_roles: true } });
     if (!user || user.deleted_at || user.is_suspended) throw new AppError('UNAUTHORIZED', 'Account unavailable');
-    return this.issue(user.id, row.device_id ?? undefined, user.user_roles.length === 0);
+    return this.issue(user.id, row.device_id ?? undefined, !user.user_roles?.length);
   }
 
   async logout(sid: string) {
-    await this.prisma.refresh_tokens.updateMany({
-      where: { id: sid, revoked_at: null },
-      data: { revoked_at: this.clock.now() },
-    });
+    await this.refreshTokenModel.update({ revoked_at: this.clock.now() }, { where: { id: sid, revoked_at: null } });
   }
 }

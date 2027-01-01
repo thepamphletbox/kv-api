@@ -1,7 +1,7 @@
 import { INestApplicationContext } from '@nestjs/common';
+import { Op } from 'sequelize';
 import { AuthUser } from '../../src/common/auth';
 import { newId, uuidV5 } from '../../src/common/ids';
-import { PrismaService } from '../../src/common/prisma.service';
 import { CompetitionsService } from '../../src/modules/matches/competitions.service';
 import { MatchesService } from '../../src/modules/matches/matches.service';
 import { RalliesService } from '../../src/modules/matches/rallies.service';
@@ -9,6 +9,20 @@ import { SettleService } from '../../src/modules/matches/settle.service';
 import { TeamsService } from '../../src/modules/matches/teams.service';
 import { VolleyballService } from '../../src/modules/matches/volleyball.service';
 import { LeaderboardsService } from '../../src/modules/scores/leaderboards.service';
+import {
+  City,
+  Competition,
+  CompetitionCategory,
+  LeaderboardSnapshot,
+  Match,
+  MatchSidePlayer,
+  Player,
+  PlayerSport,
+  Team,
+  TeamMember,
+  User,
+  UserRole,
+} from '../../src/models';
 
 /** VB-BE-32 (D-187). Everything goes through the real services, so stats, awards, ratings and commentary are genuine. */
 const NS = '5b1e7c42-9a3d-4f08-b6e1-2c4d8a9f3e17';
@@ -91,7 +105,6 @@ interface Person {
 }
 
 export async function seedVolleyball(app: INestApplicationContext, log: (m: string) => void = () => undefined) {
-  const prisma = app.get(PrismaService);
   const matches = app.get(MatchesService);
   const rallies = app.get(RalliesService);
   const settle = app.get(SettleService);
@@ -104,17 +117,17 @@ export async function seedVolleyball(app: INestApplicationContext, log: (m: stri
     sid: 'seed-volleyball',
   });
 
-  if (await prisma.competitions.findFirst({ where: { name: VB_TOURNAMENT, sport_code: SPORT } })) {
+  if (await Competition.findOne({ where: { name: VB_TOURNAMENT, sport_code: SPORT } })) {
     const fixed = await repairVolleyball(app, log);
     log('volleyball demo data already present: nothing more to do');
     return { skipped: true, repaired: fixed };
   }
-  const kochi = await prisma.cities.findFirst({ where: { name: 'Kochi' } });
-  const sneha = await prisma.users.findUnique({
+  const kochi = await City.findOne({ where: { name: 'Kochi' } });
+  const sneha = await User.findOne({
     where: { phone_e164: `+91${VB_LOGINS.player}` },
-    include: { players: { where: { is_self: true } } },
+    include: [{ model: Player, as: 'players', separate: true, where: { is_self: true } }],
   });
-  const coach = await prisma.users.findUnique({ where: { phone_e164: `+91${VB_LOGINS.organiser}` } });
+  const coach = await User.findOne({ where: { phone_e164: `+91${VB_LOGINS.organiser}` } });
   if (!kochi || !sneha?.players[0] || !coach)
     throw new Error(
       'Run seed:demo first (Kochi, the demo student 9000000001 and the demo coach 9000000003 are missing)',
@@ -124,32 +137,24 @@ export async function seedVolleyball(app: INestApplicationContext, log: (m: stri
   const mkUser = async (key: string, name: string, phone: string): Promise<Person> => {
     const [first, ...rest] = name.split(' ');
     const last = rest.join(' ') || 'Kumar';
-    const u = await prisma.users.upsert({
-      where: { phone_e164: `+91${phone}` },
-      update: {},
-      create: {
-        id: uuidV5(`vb:user:${key}`, NS),
-        phone_e164: `+91${phone}`,
-        name,
-        city_id: kochi.id,
-        kyc_status: 'PASSED',
-      },
-    });
-    if (!(await prisma.user_roles.count({ where: { user_id: u.id, role: 'STUDENT' } })))
-      await prisma.user_roles.create({ data: { user_id: u.id, role: 'STUDENT' } });
+    await User.bulkCreate(
+      [{ id: uuidV5(`vb:user:${key}`, NS), phone_e164: `+91${phone}`, name, city_id: kochi.id, kyc_status: 'PASSED' }],
+      { ignoreDuplicates: true },
+    );
+    const u = await User.findOne({ where: { phone_e164: `+91${phone}` }, rejectOnEmpty: true });
+    if (!(await UserRole.count({ where: { user_id: u.id, role: 'STUDENT' } })))
+      await UserRole.create({ user_id: u.id, role: 'STUDENT' });
     const p =
-      (await prisma.players.findFirst({ where: { owner_user_id: u.id, is_self: true } })) ??
-      (await prisma.players.create({
-        data: {
-          id: uuidV5(`vb:player:${key}`, NS),
-          owner_user_id: u.id,
-          is_self: true,
-          first_name: first,
-          last_name: last,
-          dob: new Date('1998-06-15'),
-          gender: 'MALE',
-          city_id: kochi.id,
-        },
+      (await Player.findOne({ where: { owner_user_id: u.id, is_self: true } })) ??
+      (await Player.create({
+        id: uuidV5(`vb:player:${key}`, NS),
+        owner_user_id: u.id,
+        is_self: true,
+        first_name: first,
+        last_name: last,
+        dob: new Date('1998-06-15'),
+        gender: 'MALE',
+        city_id: kochi.id,
       }));
     return { userId: u.id, playerId: p.id, name };
   };
@@ -169,10 +174,8 @@ export async function seedVolleyball(app: INestApplicationContext, log: (m: stri
     EXTRAS.map((nm, i) => mkUser(`extra:${nm}`, nm, `94000${String(2100 + i)}`)),
   );
   for (const p of [...[...cast.values()].flat(), libK, libS, benchK])
-    await prisma.player_sports.upsert({
-      where: { player_id_sport_code: { player_id: p.playerId, sport_code: SPORT } },
-      update: {},
-      create: { player_id: p.playerId, sport_code: SPORT, level: 'INTERMEDIATE' },
+    await PlayerSport.bulkCreate([{ player_id: p.playerId, sport_code: SPORT, level: 'INTERMEDIATE' }], {
+      ignoreDuplicates: true,
     });
   log(
     `people: ${n} volleyball players + 3 extras in Kochi (Sneha 9000000001 plays for Kochi Kings), scorer 9000000008`,
@@ -275,10 +278,10 @@ export async function seedVolleyball(app: INestApplicationContext, log: (m: stri
   }
   const mgr = (key: string) => as(cast.get(key)![0].userId);
   const accept = (id: string) =>
-    prisma.match_side_players.updateMany({
-      where: { match_id: id },
-      data: { status: 'ACCEPTED', parent_approval: 'NOT_REQUIRED', accepted_at: new Date() },
-    });
+    MatchSidePlayer.update(
+      { status: 'ACCEPTED', parent_approval: 'NOT_REQUIRED', accepted_at: new Date() },
+      { where: { match_id: id } },
+    );
 
   // ---------- 1. a finished DETAILED friendly with full rally chains: Kings v Falcons ----------
   const f = await vb.create(as(S.userId), {
@@ -378,7 +381,7 @@ export async function seedVolleyball(app: INestApplicationContext, log: (m: stri
   const playMatch = async (m: any) => {
     const s1 = m.volleyball.teamNames.side1 as string;
     const s2 = m.volleyball.teamNames.side2 as string;
-    const sid = (await prisma.matches.findUniqueOrThrow({ where: { id: m.id } })).scorer_user_id ?? scorer.userId;
+    const sid = (await Match.findOne({ where: { id: m.id }, rejectOnEmpty: true })).scorer_user_id ?? scorer.userId;
     const who = as(sid);
     await matches.start(who, m.id);
     await playSets(who, m.id, sets(strength.get(s1)! >= strength.get(s2)!), false);
@@ -422,33 +425,37 @@ export async function seedVolleyball(app: INestApplicationContext, log: (m: stri
 const MIX_COURT = 'VB-MIX';
 /** In-place fix-up of an already seeded database: touches only the seeded volleyball rows. */
 export async function repairVolleyball(app: INestApplicationContext, log: (m: string) => void = () => undefined) {
-  const prisma = app.get(PrismaService);
   const out: string[] = [];
   const caps: Record<string, number> = { [VB_TOURNAMENT]: 6, 'Kerala Volleyball Open': 8 };
   for (const [name, max] of Object.entries(caps)) {
-    const r = await prisma.competition_categories.updateMany({
-      where: { max_entries: null, category: 'TEAM', competitions: { name, sport_code: SPORT } },
-      data: { max_entries: max },
-    });
-    if (r.count) out.push(`${name}: maxEntries ${max}`);
+    const comps = await Competition.findAll({ attributes: ['id'], where: { name, sport_code: SPORT } });
+    const [rCount] = await CompetitionCategory.update(
+      { max_entries: max },
+      {
+        where: { max_entries: null, category: 'TEAM', competition_id: { [Op.in]: comps.map((c) => c.id) } },
+      },
+    );
+    if (rCount) out.push(`${name}: maxEntries ${max}`);
   }
   if (await ratingSpread(app, log)) out.push('rating spread + weekly snapshot');
-  const live = await prisma.matches.updateMany({
-    where: {
-      sport_code: SPORT,
-      status: 'LIVE',
-      kind: 'FRIENDLY',
-      visibility: { not: 'PUBLIC' },
-      created_by_user_id: {
-        in: (await prisma.users.findMany({ where: { phone_e164: '+919000000001' }, select: { id: true } })).map(
-          (u) => u.id,
-        ),
+  const [liveCount] = await Match.update(
+    { visibility: 'PUBLIC' },
+    {
+      where: {
+        sport_code: SPORT,
+        status: 'LIVE',
+        kind: 'FRIENDLY',
+        visibility: { [Op.ne]: 'PUBLIC' },
+        created_by_user_id: {
+          [Op.in]: (await User.findAll({ attributes: ['id'], where: { phone_e164: '+919000000001' } })).map(
+            (u) => u.id,
+          ),
+        },
+        scorer_user_id: { [Op.ne]: null },
       },
-      scorer_user_id: { not: null },
     },
-    data: { visibility: 'PUBLIC' },
-  });
-  if (live.count) out.push('live match made PUBLIC');
+  );
+  if (liveCount) out.push('live match made PUBLIC');
   log(`repair: ${out.join('; ') || 'nothing to fix'}`);
   return out;
 }
@@ -458,20 +465,27 @@ export async function ratingSpread(
   app: INestApplicationContext,
   log: (m: string) => void = () => undefined,
 ): Promise<boolean> {
-  const prisma = app.get(PrismaService);
   const vb = app.get(VolleyballService);
   const matches = app.get(MatchesService);
   const rallies = app.get(RalliesService);
   const settle = app.get(SettleService);
-  if (await prisma.matches.count({ where: { sport_code: SPORT, court: MIX_COURT } })) return false;
+  if (await Match.count({ where: { sport_code: SPORT, court: MIX_COURT } })) return false;
   const as = (userId: string): AuthUser => ({ id: userId, roles: ['STUDENT'], sid: 'seed-volleyball' });
   const r = rng(77);
   const pool: { playerId: string; userId: string; s: number }[] = [];
   for (const t of TEAMS) {
-    const team = await prisma.teams.findFirst({
+    const team = await Team.findOne({
       where: { name: t.name, sport_code: SPORT, deleted_at: null },
-      orderBy: { created_at: 'desc' },
-      include: { team_members: { include: { players: true }, orderBy: { sort_order: 'asc' } } },
+      include: [
+        {
+          model: TeamMember,
+          as: 'team_members',
+          separate: true,
+          include: [{ model: Player, as: 'players' }],
+          order: [['sort_order', 'ASC']],
+        },
+      ],
+      order: [['created_at', 'DESC']],
     });
     team?.team_members.forEach((m, i) =>
       pool.push({
@@ -502,10 +516,10 @@ export async function ratingSpread(
         ...b.map((p) => ({ sideNo: 2, role: 'STARTER', playerId: p.playerId })),
       ],
     } as any);
-    await prisma.match_side_players.updateMany({
-      where: { match_id: m.id },
-      data: { status: 'ACCEPTED', parent_approval: 'NOT_REQUIRED', accepted_at: new Date() },
-    });
+    await MatchSidePlayer.update(
+      { status: 'ACCEPTED', parent_approval: 'NOT_REQUIRED', accepted_at: new Date() },
+      { where: { match_id: m.id } },
+    );
     const who = as(a[0].userId);
     await matches.start(who, m.id);
     const lo = () => 12 + Math.floor(r() * 11);
@@ -518,12 +532,12 @@ export async function ratingSpread(
     await settle.submit(who, m.id, {});
     await settle.confirm(as(b[0].userId), m.id);
     if (k === 11) {
-      await prisma.leaderboard_snapshots.deleteMany({ where: { sport_code: SPORT } });
+      await LeaderboardSnapshot.destroy({ where: { sport_code: SPORT } });
       await lb.snapshotAll({ sportCode: SPORT });
-      await prisma.leaderboard_snapshots.updateMany({
-        where: { sport_code: SPORT },
-        data: { taken_at: new Date(Date.now() - 7 * 86_400_000) },
-      });
+      await LeaderboardSnapshot.update(
+        { taken_at: new Date(Date.now() - 7 * 86_400_000) },
+        { where: { sport_code: SPORT } },
+      );
     }
   }
   log('rating spread: 24 mixed friendlies, snapshot dated a week ago');

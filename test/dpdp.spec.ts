@@ -10,6 +10,7 @@ import {
 } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
 import { DpdpService } from '../src/modules/dpdp/dpdp.service';
+import { Assessment, AuditLog, ChatMessage, Coach, Device, Enrolment, Player, User } from '../src/models';
 
 describe('DPDP: export, deletion request, consent withdrawal and the 30-day purge (BR-40)', () => {
   let ctx: TestCtx;
@@ -27,7 +28,7 @@ describe('DPDP: export, deletion request, consent withdrawal and the 30-day purg
   async function family() {
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const batch = (
       await ctx
         .http()
@@ -72,30 +73,26 @@ describe('DPDP: export, deletion request, consent withdrawal and the 30-day purg
 
   it('withdrawing DATA_PROCESSING ends the enrolment at cycle end and the child is purged after 30 days (unless re-granted)', async () => {
     const f = await family();
-    await ctx.prisma.assessments.create({
-      data: {
-        id: (await import('../src/common/ids')).newId(),
-        player_id: f.kid.id,
-        coach_id: f.coach.coachId,
-        sport_code: 'VOLLEYBALL',
-        period_month: new Date('2026-12-01T00:00:00Z'),
-      },
+    await Assessment.create({
+      id: (await import('../src/common/ids')).newId(),
+      player_id: f.kid.id,
+      coach_id: f.coach.coachId,
+      sport_code: 'VOLLEYBALL',
+      period_month: new Date('2026-12-01T00:00:00Z'),
     });
     await withdraw(f.parent, f.kid.id).expect(201);
-    const e = await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: f.enrolment.id } });
+    const e = await Enrolment.findOne({ where: { id: f.enrolment.id }, rejectOnEmpty: true });
     expect(e.status).toBe('ACTIVE');
     expect(e.ends_at_cycle_end).toBe(true);
-    expect(
-      await ctx.prisma.audit_log.count({ where: { action: 'CHILD_DELETION_SCHEDULED', entity_id: f.kid.id } }),
-    ).toBe(1);
+    expect(await AuditLog.count({ where: { action: 'CHILD_DELETION_SCHEDULED', entity_id: f.kid.id } })).toBe(1);
     expect(await dpdp().purgeDue({ playerId: f.kid.id })).toEqual({ accounts: 0, children: 0 }); // too early
     ctx.clock.freeze(new Date(Date.now() + 31 * 86_400_000));
     try {
       expect(await dpdp().purgeDue({ playerId: f.kid.id })).toEqual({ accounts: 0, children: 1 });
-      const p = await ctx.prisma.players.findUniqueOrThrow({ where: { id: f.kid.id } });
+      const p = await Player.findOne({ where: { id: f.kid.id }, rejectOnEmpty: true });
       expect(p).toMatchObject({ first_name: 'Deleted', last_name: 'Player' });
       expect(p.deleted_at).not.toBeNull();
-      expect(await ctx.prisma.assessments.count({ where: { player_id: f.kid.id } })).toBe(0);
+      expect(await Assessment.count({ where: { player_id: f.kid.id } })).toBe(0);
       expect(await dpdp().purgeDue({ playerId: f.kid.id })).toEqual({ accounts: 0, children: 0 }); // once
     } finally {
       ctx.clock.unfreeze();
@@ -112,7 +109,7 @@ describe('DPDP: export, deletion request, consent withdrawal and the 30-day purg
     ctx.clock.freeze(new Date(Date.now() + 31 * 86_400_000));
     try {
       expect(await dpdp().purgeDue({ playerId: g.kid.id })).toEqual({ accounts: 0, children: 0 });
-      expect((await ctx.prisma.players.findUniqueOrThrow({ where: { id: g.kid.id } })).first_name).toBe('Ananya');
+      expect((await Player.findOne({ where: { id: g.kid.id }, rejectOnEmpty: true })).first_name).toBe('Ananya');
     } finally {
       ctx.clock.unfreeze();
     }
@@ -138,33 +135,29 @@ describe('DPDP: export, deletion request, consent withdrawal and the 30-day purg
       .set(f.parent.auth)
       .send({ body: 'Hello coach' })
       .expect(201);
-    await ctx.prisma.devices.create({
-      data: {
-        id: (await import('../src/common/ids')).newId(),
-        user_id: f.parent.userId,
-        platform: 'android',
-        push_token: `tok-${key()}`,
-      },
+    await Device.create({
+      id: (await import('../src/common/ids')).newId(),
+      user_id: f.parent.userId,
+      platform: 'android',
+      push_token: `tok-${key()}`,
     });
     await ctx.http().delete('/v1/me').set(f.parent.auth).expect(202);
-    expect((await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id: f.enrolment.id } })).ends_at_cycle_end).toBe(
+    expect((await Enrolment.findOne({ where: { id: f.enrolment.id }, rejectOnEmpty: true })).ends_at_cycle_end).toBe(
       true,
     );
-    expect(await ctx.prisma.devices.count({ where: { user_id: f.parent.userId } })).toBe(0);
+    expect(await Device.count({ where: { user_id: f.parent.userId } })).toBe(0);
     expect(await dpdp().purgeDue({ userId: f.parent.userId })).toEqual({ accounts: 0, children: 0 });
     ctx.clock.freeze(new Date(Date.now() + 31 * 86_400_000));
     try {
       expect(await dpdp().purgeDue({ userId: f.parent.userId })).toEqual({ accounts: 1, children: 1 });
-      const u = await ctx.prisma.users.findUniqueOrThrow({ where: { id: f.parent.userId } });
+      const u = await User.findOne({ where: { id: f.parent.userId }, rejectOnEmpty: true });
       expect(u).toMatchObject({ name: null, email: null });
       expect(u.phone_e164).toMatch(/^X/);
-      expect((await ctx.prisma.players.findUniqueOrThrow({ where: { id: f.kid.id } })).first_name).toBe('Deleted');
+      expect((await Player.findOne({ where: { id: f.kid.id }, rejectOnEmpty: true })).first_name).toBe('Deleted');
       expect(
-        (await ctx.prisma.chat_messages.findFirstOrThrow({ where: { sender_user_id: f.parent.userId } })).body,
+        (await ChatMessage.findOne({ where: { sender_user_id: f.parent.userId }, rejectOnEmpty: true })).body,
       ).toBe('[message deleted]');
-      expect(
-        await ctx.prisma.audit_log.count({ where: { action: 'ACCOUNT_PURGED', entity_id: f.parent.userId } }),
-      ).toBe(1);
+      expect(await AuditLog.count({ where: { action: 'ACCOUNT_PURGED', entity_id: f.parent.userId } })).toBe(1);
       expect(await dpdp().purgeDue({ userId: f.parent.userId })).toEqual({ accounts: 0, children: 0 });
     } finally {
       ctx.clock.unfreeze();

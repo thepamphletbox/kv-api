@@ -1,5 +1,7 @@
+import { Op } from 'sequelize';
 import { BIO, createTestApp, firstCity, login, makeAdmin, makeCoach, TestCtx, upload } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { AuditLog, Batch, Coach, CoachSport, Credential, Notification, User, Venue } from '../src/models';
 
 describe('coach profile, sports, credentials, payout, KYC, verification (US-COACH-01..03, BE-16)', () => {
   let ctx: TestCtx;
@@ -113,33 +115,29 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
     await ctx.http().delete('/v1/coach/sports/TENNIS').set(c.auth).expect(204);
     expectProblem(await ctx.http().delete('/v1/coach/sports/TENNIS').set(c.auth), 404, 'NOT_FOUND');
     const city = await firstCity(ctx);
-    const venue = await ctx.prisma.venues.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).padStart(12, '0').slice(-12),
-        owner_coach_id: c.coachId,
-        name: 'V',
-        address: 'Addr 1',
-        city_id: city.id,
-        lat: 9.9,
-        lng: 76.2,
-      },
+    const venue = await Venue.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).padStart(12, '0').slice(-12),
+      owner_coach_id: c.coachId,
+      name: 'V',
+      address: 'Addr 1',
+      city_id: city.id,
+      lat: 9.9,
+      lng: 76.2,
     });
-    await ctx.prisma.batches.create({
-      data: {
-        id: venue.id.replace(/0$/, '1'),
-        coach_id: c.coachId,
-        sport_code: 'CRICKET',
-        venue_id: venue.id,
-        title: 'B',
-        level: 'BEGINNER',
-        min_age: 8,
-        max_age: 14,
-        capacity: 10,
-        fee_type: 'MONTHLY',
-        fee_paise: 100000,
-        status: 'ACTIVE',
-        start_date: new Date('2026-01-01'),
-      },
+    await Batch.create({
+      id: venue.id.replace(/0$/, '1'),
+      coach_id: c.coachId,
+      sport_code: 'CRICKET',
+      venue_id: venue.id,
+      title: 'B',
+      level: 'BEGINNER',
+      min_age: 8,
+      max_age: 14,
+      capacity: 10,
+      fee_type: 'MONTHLY',
+      fee_paise: 100000,
+      status: 'ACTIVE',
+      start_date: new Date('2026-01-01'),
     });
     expectProblem(await ctx.http().delete('/v1/coach/sports/CRICKET').set(c.auth), 409, 'ACTIVE_BATCHES_EXIST');
   });
@@ -177,9 +175,9 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
     expect(res.body.verified).toBe(false);
     const other = await makeCoach(ctx);
     expectProblem(await ctx.http().delete(`/v1/coach/credentials/${res.body.id}`).set(other.auth), 404, 'NOT_FOUND');
-    await ctx.prisma.credentials.update({ where: { id: res.body.id }, data: { verified: true } });
+    await Credential.update({ verified: true }, { where: { id: res.body.id } });
     expectProblem(await ctx.http().delete(`/v1/coach/credentials/${res.body.id}`).set(c.auth), 409, 'CONFLICT');
-    await ctx.prisma.credentials.update({ where: { id: res.body.id }, data: { verified: false } });
+    await Credential.update({ verified: false }, { where: { id: res.body.id } });
     await ctx.http().delete(`/v1/coach/credentials/${res.body.id}`).set(c.auth).expect(204);
   });
 
@@ -200,7 +198,7 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
       .send({ method: 'BANK', accountNumber: '123456781234', ifsc: 'HDFC0001234', accountName: 'Ravi Kumar' })
       .expect(202);
     expect(bank.body.masked).toBe('XXXX1234');
-    const row = await ctx.prisma.coaches.findUniqueOrThrow({ where: { id: c.coachId } });
+    const row = await Coach.findOne({ where: { id: c.coachId }, rejectOnEmpty: true });
     expect(JSON.stringify(row)).not.toContain('123456781234');
     const self = (await ctx.http().get('/v1/coach/profile').set(c.auth)).body;
     expect(self.payout).toEqual({ method: 'BANK', masked: 'XXXX1234', verified: true });
@@ -233,7 +231,7 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
     expectContract(start, '/me/kyc', 'post');
     expect(start.body.status).toBe('PENDING');
     expect(start.body.redirectUrl).toMatch(/^https:/);
-    const u = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${s.phone}` } });
+    const u = await User.findOne({ where: { phone_e164: `+91${s.phone}` }, rejectOnEmpty: true });
     expect(u.kyc_ref).toBeTruthy();
     const payload = JSON.stringify({ eventId: `evt-${Date.now()}-${Math.random()}`, ref: u.kyc_ref, status: 'PASSED' });
     const { MockKycProvider } = await import('../src/provider/kyc/mock');
@@ -248,7 +246,7 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
       401,
       'UNAUTHORIZED',
     );
-    expect((await ctx.prisma.users.findUniqueOrThrow({ where: { id: u.id } })).kyc_status).toBe('PENDING');
+    expect((await User.findOne({ where: { id: u.id }, rejectOnEmpty: true })).kyc_status).toBe('PENDING');
     await ctx
       .http()
       .post('/v1/webhooks/kyc')
@@ -272,7 +270,7 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
 
     const s2 = await login(ctx);
     await ctx.http().post('/v1/me/kyc').set(s2.auth).expect(201);
-    const u2 = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${s2.phone}` } });
+    const u2 = await User.findOne({ where: { phone_e164: `+91${s2.phone}` }, rejectOnEmpty: true });
     await ctx.http().post(`/v1/_dev/kyc/${u2.kyc_ref}/fail`).expect(200);
     expect((await ctx.http().get('/v1/me').set(s2.auth)).body.kycStatus).toBe('FAILED');
   });
@@ -322,7 +320,7 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
       .send({ method: 'UPI', upiId: 'ravi@okhdfc' })
       .expect(202);
     expectProblem(await ctx.http().post('/v1/coach/sports/VOLLEYBALL/submit').set(c.auth), 422, 'KYC_REQUIRED');
-    await ctx.prisma.users.update({ where: { id: c.userId }, data: { kyc_status: 'PASSED' } });
+    await User.update({ kyc_status: 'PASSED' }, { where: { id: c.userId } });
     const ok = await ctx.http().post('/v1/coach/sports/VOLLEYBALL/submit').set(c.auth).expect(200);
     expectContract(ok, '/coach/sports/{sportCode}/submit', 'post');
     expect(ok.body.status).toBe('SUBMITTED');
@@ -341,7 +339,7 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
         .send({ type: 'NIS', fileKey: key, sportCode: 'VOLLEYBALL' })
     ).body;
     await ctx.http().put('/v1/coach/payout-account').set(c.auth).send({ method: 'UPI', upiId: 'ravi@okhdfc' });
-    await ctx.prisma.users.update({ where: { id: c.userId }, data: { kyc_status: 'PASSED' } });
+    await User.update({ kyc_status: 'PASSED' }, { where: { id: c.userId } });
     await ctx.http().post('/v1/coach/sports/VOLLEYBALL/submit').set(c.auth).expect(200);
 
     const admin = await makeAdmin(ctx);
@@ -359,11 +357,8 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
       'FORBIDDEN',
     );
 
-    // the shared test DB accumulates SUBMITTED rows from earlier runs; a 50-item page builds every coach profile in parallel and crashes the Prisma engine, so park the old ones first
-    await ctx.prisma.coach_sports.updateMany({
-      where: { status: 'SUBMITTED', NOT: { coach_id: c.coachId } },
-      data: { status: 'DRAFT' },
-    });
+    // the shared test DB accumulates SUBMITTED rows from earlier runs; a 50-item page builds every coach profile in parallel at once, so park the old ones first
+    await CoachSport.update({ status: 'DRAFT' }, { where: { status: 'SUBMITTED', [Op.not]: { coach_id: c.coachId } } });
     let q: any = await ctx.http().get('/v1/admin/verifications?limit=50').set(admin.auth).expect(200);
     expectContract(q, '/admin/verifications', 'get');
     let item = q.body.items.find((i: any) => i.coach.id === c.coachId);
@@ -397,7 +392,7 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
     expect(rej.body).toMatchObject({ status: 'REJECTED', rejectionReason: 'Certificate unreadable' });
     expectProblem(await dec({ decision: 'APPROVE' }), 409, 'CONFLICT'); // not SUBMITTED any more
     expectProblem(await dec({ decision: 'SUSPEND', reason: 'x y z' }), 409, 'CONFLICT');
-    const inbox = await ctx.prisma.notifications.findMany({ where: { user_id: c.userId, event: 'COACH_REJECTED' } });
+    const inbox = await Notification.findAll({ where: { user_id: c.userId, event: 'COACH_REJECTED' } });
     expect(inbox).toHaveLength(1);
 
     await ctx.http().post('/v1/coach/sports/VOLLEYBALL/submit').set(c.auth).expect(200); // REJECTED -> SUBMITTED
@@ -405,27 +400,24 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
     expect(info.body.status).toBe('DRAFT');
     await ctx.http().post('/v1/coach/sports/VOLLEYBALL/submit').set(c.auth).expect(200);
 
-    const before = await ctx.prisma.coaches.findUniqueOrThrow({ where: { id: c.coachId } });
+    const before = await Coach.findOne({ where: { id: c.coachId }, rejectOnEmpty: true });
     expect(before.first_verified_at).toBeNull();
     const ok = await dec({ decision: 'APPROVE', policeVerified: true, verifiedCredentialIds: [cred.id] }).expect(200);
     expect(ok.body).toMatchObject({ status: 'VERIFIED', rejectionReason: null, missingForSubmission: [] });
-    const after = await ctx.prisma.coaches.findUniqueOrThrow({ where: { id: c.coachId } });
+    const after = await Coach.findOne({ where: { id: c.coachId }, rejectOnEmpty: true });
     expect(after.first_verified_at).not.toBeNull();
     expect(after.police_verified).toBe(true);
-    expect((await ctx.prisma.credentials.findUniqueOrThrow({ where: { id: cred.id } })).verified).toBe(true);
+    expect((await Credential.findOne({ where: { id: cred.id }, rejectOnEmpty: true })).verified).toBe(true);
     expect((await ctx.http().get('/v1/coach/profile').set(c.auth)).body.policeVerified).toBe(true);
 
     await dec({ decision: 'SUSPEND', reason: 'Complaint under review' }).expect(200);
     const re = await dec({ decision: 'APPROVE' }).expect(200);
     expect(re.body.status).toBe('VERIFIED');
-    expect((await ctx.prisma.coaches.findUniqueOrThrow({ where: { id: c.coachId } })).first_verified_at).toEqual(
+    expect((await Coach.findOne({ where: { id: c.coachId }, rejectOnEmpty: true })).first_verified_at).toEqual(
       after.first_verified_at,
     ); // window never restarts
 
-    const audit = await ctx.prisma.audit_log.findMany({
-      where: { entity_id: `${c.coachId}:VOLLEYBALL` },
-      orderBy: { id: 'asc' },
-    });
+    const audit = await AuditLog.findAll({ where: { entity_id: `${c.coachId}:VOLLEYBALL` }, order: [['id', 'ASC']] });
     expect(audit.map((a) => a.action)).toEqual([
       'COACH_SPORT_SUBMITTED',
       'COACH_REJECTED',
@@ -437,16 +429,13 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
       'COACH_VERIFIED',
     ]);
     expect(audit.every((a) => a.actor_user_id)).toBe(true);
-    const notes = await ctx.prisma.notifications.findMany({ where: { user_id: c.userId } });
+    const notes = await Notification.findAll({ where: { user_id: c.userId } });
     expect(notes.map((n) => n.event)).toEqual(
       expect.arrayContaining(['COACH_VERIFIED', 'COACH_REJECTED', 'COACH_INFO_REQUESTED', 'COACH_SUSPENDED']),
     );
 
     // the VERIFIED list is oldest-first and each page builds 50 full coach profiles; the shared test DB holds thousands from earlier runs, so scanning it is O(history) and overloads the engine. Park them.
-    await ctx.prisma.coach_sports.updateMany({
-      where: { status: 'VERIFIED', NOT: { coach_id: c.coachId } },
-      data: { status: 'DRAFT' },
-    });
+    await CoachSport.update({ status: 'DRAFT' }, { where: { status: 'VERIFIED', [Op.not]: { coach_id: c.coachId } } });
     let found = false;
     let cursor: string | null = null;
     for (let page = 0; page < 200 && !found; page++) {
@@ -481,9 +470,7 @@ describe('coach profile, sports, credentials, payout, KYC, verification (US-COAC
     const admin = await makeAdmin(ctx);
     for (let i = 0; i < 3; i++) {
       const c = await makeCoach(ctx);
-      await ctx.prisma.coach_sports.create({
-        data: { coach_id: c.coachId, sport_code: 'CRICKET', years_coaching: 1, status: 'SUBMITTED' },
-      });
+      await CoachSport.create({ coach_id: c.coachId, sport_code: 'CRICKET', years_coaching: 1, status: 'SUBMITTED' });
     }
     const p1 = await ctx.http().get('/v1/admin/verifications?limit=2').set(admin.auth).expect(200);
     expect(p1.body.items).toHaveLength(2);

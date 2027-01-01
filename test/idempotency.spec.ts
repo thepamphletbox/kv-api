@@ -3,7 +3,6 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { Idempotent } from '../src/common/idempotency';
-import { PrismaService } from '../src/common/prisma.service';
 import { RedisService } from '../src/common/redis.service';
 import { configureApp } from '../src/setup';
 import { login } from './support/app';
@@ -32,7 +31,7 @@ describe('idempotency interceptor (PRD §13)', () => {
     configureApp(app);
     await app.init();
     http = () => request(app.getHttpServer());
-    ctx = { http, prisma: app.get(PrismaService), redis: app.get(RedisService) };
+    ctx = { http, redis: app.get(RedisService) };
   });
   afterAll(async () => {
     await app.close();

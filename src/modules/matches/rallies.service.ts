@@ -1,10 +1,12 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, QueryTypes, Transaction, literal } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { buildPage, PageParams } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { effectiveTone, Landing, LANDINGS, Line, momentLine, rallyLine } from '../../domain/commentary';
@@ -21,6 +23,7 @@ import {
 } from '../../domain/match-rules';
 import { MatchViewService } from './match-view.service';
 import { VbScoringService } from './vb-scoring.service';
+import { CommentaryLine, Match, MatchGame, MatchSide, RallyAuditLog, RallyEvent, User } from '../../models';
 
 const LAND = z.enum(LANDINGS);
 const SHOTS = ['SMASH', 'CLEAR', 'DROP', 'NET', 'DRIVE', 'LIFT', 'SERVE'] as const;
@@ -84,17 +87,28 @@ const snap = (r: any) => ({
 @Injectable()
 export class RalliesService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(CommentaryLine) private readonly commentaryLineModel: typeof CommentaryLine,
+    @InjectModel(Match) private readonly matchModel: typeof Match,
+    @InjectModel(MatchGame) private readonly matchGameModel: typeof MatchGame,
+    @InjectModel(MatchSide) private readonly matchSideModel: typeof MatchSide,
+    @InjectModel(RallyAuditLog) private readonly rallyAuditLogModel: typeof RallyAuditLog,
+    @InjectModel(RallyEvent) private readonly rallyEventModel: typeof RallyEvent,
+    @InjectModel(User) private readonly userModel: typeof User,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
     private readonly vb: VbScoringService,
   ) {}
 
-  private async lock(tx: any, id: string) {
-    await tx.$queryRaw`SELECT id FROM matches WHERE id = ${id}::uuid FOR UPDATE`;
+  private async lock(tx: Transaction, id: string) {
+    await this.sequelize.query('SELECT id FROM matches WHERE id = $1::uuid FOR UPDATE', {
+      bind: [id],
+      type: QueryTypes.SELECT,
+      transaction: tx,
+    });
   }
 
-  private async scorable(tx: any, user: AuthUser, id: string) {
+  private async scorable(tx: Transaction, user: AuthUser, id: string) {
     await this.lock(tx, id);
     const m = await this.view.load(id, tx);
     if (!this.view.canScore(m, user.id)) throw new AppError('FORBIDDEN', 'You are not the scorer of this match', 403);
@@ -106,7 +120,7 @@ export class RalliesService {
   }
 
   /** persist the derived game rows and counters from the replayed state */
-  private async sync(tx: any, m: any, rallies: any[]) {
+  private async sync(tx: Transaction, m: any, rallies: any[]) {
     const { state } = replay(
       rallies.map((r) => r.point_winner_side as Side),
       this.view.rules(m),
@@ -114,45 +128,44 @@ export class RalliesService {
     );
     const games = state.games.map((g) => ({ n: g.gameNo, a: g.side1, b: g.side2, w: g.winnerSide as number | null }));
     if (!state.over) games.push({ n: state.gameNo, a: state.score[0], b: state.score[1], w: null });
-    await tx.match_games.deleteMany({ where: { match_id: m.id } });
-    await tx.match_games.createMany({
-      data: games.map((g) => ({
+    await this.matchGameModel.destroy({ where: { match_id: m.id }, transaction: tx });
+    await this.matchGameModel.bulkCreate(
+      games.map((g) => ({
         match_id: m.id,
         game_no: g.n,
         side1_points: g.a,
         side2_points: g.b,
         winner_side: g.w,
       })),
-    });
+      { transaction: tx },
+    );
     for (const side of [1, 2]) {
-      await tx.match_sides.update({
-        where: { match_id_side_no: { match_id: m.id, side_no: side } },
-        data: {
-          games_won: state.gamesWon[side - 1],
-          points_won: rallies.filter((r) => r.point_winner_side === side).length,
-        },
-      });
+      await this.matchSideModel.update(
+        { games_won: state.gamesWon[side - 1], points_won: rallies.filter((r) => r.point_winner_side === side).length },
+        { where: { match_id: m.id, side_no: side }, transaction: tx },
+      );
     }
-    await tx.matches.update({
-      where: { id: m.id },
-      data: {
-        rally_version: { increment: 1 },
+    await this.matchModel.update(
+      {
+        rally_version: literal('rally_version + 1'),
         updated_at: this.clock.now(),
         ended_at: state.over ? this.clock.now() : null,
       },
-    });
+      { where: { id: m.id }, transaction: tx },
+    );
   }
 
   async add(user: AuthUser, id: string, raw: unknown) {
-    return this.prisma.$transaction(async (tx) => {
+    return this.sequelize.transaction(async (tx) => {
       const m = await this.scorable(tx, user, id);
       if (m.sport_code === 'VOLLEYBALL') return this.vb.addRally(tx, user, m, raw);
       const b = parse(createSchema, raw);
       const rules = this.view.rules(m);
       const layout = this.view.layout(m);
-      const rallies = await tx.rally_events.findMany({
+      const rallies = await this.rallyEventModel.findAll({
         where: { match_id: id, undone_at: null },
-        orderBy: { seq: 'asc' },
+        order: [['seq', 'ASC']],
+        transaction: tx,
       });
       const { state } = replay(
         rallies.map((r: any) => r.point_winner_side as Side),
@@ -195,7 +208,8 @@ export class RalliesService {
       }
       const { state: next, info } = applyPoint(state, winner, rules, layout);
       const seq =
-        ((await tx.rally_events.aggregate({ where: { match_id: id }, _max: { seq: true } }))._max.seq ?? 0) + 1;
+        ((await this.rallyEventModel.max<number | null, any>('seq', { where: { match_id: id }, transaction: tx })) ??
+          0) + 1;
       const gameNo = state.gameNo;
       const g =
         next.gameNo === gameNo
@@ -204,8 +218,8 @@ export class RalliesService {
       const scoreAfter = { gameNo, side1: g.a, side2: g.b, gamesSide1: next.gamesWon[0], gamesSide2: next.gamesWon[1] };
       const rallyId = newId();
       const now = this.clock.now();
-      const rally = await tx.rally_events.create({
-        data: {
+      const rally = await this.rallyEventModel.create(
+        {
           id: rallyId,
           match_id: id,
           game_no: gameNo,
@@ -222,18 +236,12 @@ export class RalliesService {
           created_by: user.id,
           created_at: now,
         },
-      });
-      await tx.rally_audit_log.create({
-        data: {
-          id: newId(),
-          rally_id: rallyId,
-          match_id: id,
-          action: 'ADD',
-          actor_id: user.id,
-          at: now,
-          after: snap(rally),
-        },
-      });
+        { transaction: tx },
+      );
+      await this.rallyAuditLogModel.create(
+        { id: newId(), rally_id: rallyId, match_id: id, action: 'ADD', actor_id: user.id, at: now, after: snap(rally) },
+        { transaction: tx },
+      );
       // commentary
       const tone = this.tone(m);
       const seed = `${id}:${seq}`;
@@ -268,10 +276,12 @@ export class RalliesService {
       if (info.gameEnded)
         lines.push(momentLine('GAME_END', tone, seed, { side: info.gameWinner!, g: gameNo, score: sc, games }));
       if (info.matchEnded) lines.push(momentLine('MATCH_END', tone, seed, { side: next.winner!, games }));
-      let cseq = (await tx.commentary_lines.aggregate({ where: { match_id: id }, _max: { seq: true } }))._max.seq ?? 0;
+      let cseq =
+        (await this.commentaryLineModel.max<number | null, any>('seq', { where: { match_id: id }, transaction: tx })) ??
+        0;
       if (m.scoring_mode !== 'QUICK')
-        await tx.commentary_lines.createMany({
-          data: lines.map((l) => ({
+        await this.commentaryLineModel.bulkCreate(
+          lines.map((l) => ({
             id: newId(),
             match_id: id,
             rally_id: rallyId,
@@ -282,7 +292,8 @@ export class RalliesService {
             text_hi: l.hi,
             created_at: now,
           })),
-        });
+          { transaction: tx },
+        );
       await this.sync(tx, m, [...rallies, rally]);
       return this.view.liveDto(await this.view.load(id, tx), tx);
     });
@@ -292,33 +303,27 @@ export class RalliesService {
     const count = parse(z.object({ count: z.coerce.number().int().min(1).max(MAX_UNDO).default(1) }), {
       count: q.count || undefined,
     }).count;
-    return this.prisma.$transaction(async (tx) => {
+    return this.sequelize.transaction(async (tx) => {
       const m = await this.scorable(tx, user, id);
       if (m.sport_code === 'VOLLEYBALL') return this.vb.undo(tx, user, m, count);
-      const live = await tx.rally_events.findMany({
+      const live = await this.rallyEventModel.findAll({
         where: { match_id: id, undone_at: null },
-        orderBy: { seq: 'asc' },
+        order: [['seq', 'ASC']],
+        transaction: tx,
       });
       if (!live.length) throw new AppError('CONFLICT', 'Nothing to undo', 409);
       const drop = live.slice(-count).reverse();
       const now = this.clock.now();
       for (const r of drop) {
-        await tx.rally_events.update({ where: { id: r.id }, data: { undone_at: now } });
-        await tx.rally_audit_log.create({
-          data: {
-            id: newId(),
-            rally_id: r.id,
-            match_id: id,
-            action: 'UNDO',
-            actor_id: user.id,
-            at: now,
-            before: snap(r),
-          },
-        });
-        await tx.commentary_lines.updateMany({
-          where: { rally_id: r.id, retracted_at: null },
-          data: { retracted_at: now },
-        });
+        await this.rallyEventModel.update({ undone_at: now }, { where: { id: r.id }, transaction: tx });
+        await this.rallyAuditLogModel.create(
+          { id: newId(), rally_id: r.id, match_id: id, action: 'UNDO', actor_id: user.id, at: now, before: snap(r) },
+          { transaction: tx },
+        );
+        await this.commentaryLineModel.update(
+          { retracted_at: now },
+          { where: { rally_id: r.id, retracted_at: null }, transaction: tx },
+        );
       }
       await this.sync(tx, m, live.slice(0, live.length - drop.length));
       return this.view.liveDto(await this.view.load(id, tx), tx);
@@ -326,8 +331,8 @@ export class RalliesService {
   }
 
   /** volleyball extras: the touch chain, timeouts and substitutions (same scorer rules as a rally) */
-  private vbOp(user: AuthUser, id: string, fn: (tx: any, m: any) => Promise<any>) {
-    return this.prisma.$transaction(async (tx) => {
+  private vbOp(user: AuthUser, id: string, fn: (tx: Transaction, m: any) => Promise<any>) {
+    return this.sequelize.transaction(async (tx) => {
       const m = await this.scorable(tx, user, id);
       if (m.sport_code !== 'VOLLEYBALL')
         throw new AppError('VALIDATION_FAILED', 'This is for volleyball matches only', 422, [
@@ -348,11 +353,14 @@ export class RalliesService {
 
   async edit(user: AuthUser, id: string, rallyId: string, raw: unknown) {
     const b = parse(patchSchema, raw);
-    return this.prisma.$transaction(async (tx) => {
+    return this.sequelize.transaction(async (tx) => {
       const m = await this.scorable(tx, user, id);
       if (m.sport_code === 'VOLLEYBALL')
         throw new AppError('CONFLICT', 'Volleyball rallies cannot be edited: undo and score again', 409);
-      const r = await tx.rally_events.findFirst({ where: { id: rallyId, match_id: id, undone_at: null } });
+      const r = await this.rallyEventModel.findOne({
+        where: { id: rallyId, match_id: id, undone_at: null },
+        transaction: tx,
+      });
       if (!r) throw new AppError('NOT_FOUND', 'Rally not found', 404);
       const layout = this.view.layout(m);
       const all = [...layout[1], ...layout[2]];
@@ -373,9 +381,10 @@ export class RalliesService {
         throw new AppError('VALIDATION_FAILED', 'lastHitterPlayerId is not a player in this match', 400, [
           { field: 'lastHitterPlayerId', message: 'not in match' },
         ]);
-      const before = await tx.rally_events.findMany({
-        where: { match_id: id, undone_at: null, seq: { lt: r.seq } },
-        orderBy: { seq: 'asc' },
+      const before = await this.rallyEventModel.findAll({
+        where: { match_id: id, undone_at: null, seq: { [Op.lt]: r.seq } },
+        order: [['seq', 'ASC']],
+        transaction: tx,
       });
       const { state } = replay(
         before.map((x: any) => x.point_winner_side as Side),
@@ -391,9 +400,8 @@ export class RalliesService {
       if (derived && derived !== r.point_winner_side)
         throw new AppError('CONFLICT', 'This edit would change who won the point: undo the rally instead', 409);
       const now = this.clock.now();
-      const upd = await tx.rally_events.update({
-        where: { id: r.id },
-        data: {
+      const [, [upd]] = await this.rallyEventModel.update(
+        {
           last_hitter_player_id: next.hitter,
           result: next.result,
           shot_type: next.shot,
@@ -401,9 +409,10 @@ export class RalliesService {
           zone_col: next.col,
           landing: next.landing,
         },
-      });
-      await tx.rally_audit_log.create({
-        data: {
+        { where: { id: r.id }, returning: true, transaction: tx },
+      );
+      await this.rallyAuditLogModel.create(
+        {
           id: newId(),
           rally_id: r.id,
           match_id: id,
@@ -413,7 +422,8 @@ export class RalliesService {
           before: snap(r),
           after: snap(upd),
         },
-      });
+        { transaction: tx },
+      );
       const sc = r.score_after as any;
       const line = rallyLine(
         {
@@ -428,11 +438,14 @@ export class RalliesService {
         this.tone(m),
         `${id}:${r.seq}`,
       );
-      await tx.commentary_lines.updateMany({
-        where: { rally_id: r.id, kind: 'RALLY' },
-        data: { text_en: line.en, text_hi: line.hi },
-      });
-      await tx.matches.update({ where: { id }, data: { rally_version: { increment: 1 }, updated_at: now } });
+      await this.commentaryLineModel.update(
+        { text_en: line.en, text_hi: line.hi },
+        { where: { rally_id: r.id, kind: 'RALLY' }, transaction: tx },
+      );
+      await this.matchModel.update(
+        { rally_version: literal('rally_version + 1'), updated_at: now },
+        { where: { id }, transaction: tx },
+      );
       return this.view.liveDto(await this.view.load(id, tx), tx);
     });
   }
@@ -442,14 +455,17 @@ export class RalliesService {
     if (m.created_by_user_id !== user.id && !this.view.isAdmin(user.roles))
       throw new AppError('FORBIDDEN', 'Only the organiser or an admin can read the rally audit log', 403);
     const off = page.cursor?.o ? Number(page.cursor.o) : 0;
-    const rows = await this.prisma.rally_audit_log.findMany({
+    const rows = await this.rallyAuditLogModel.findAll({
       where: { match_id: id },
-      orderBy: [{ at: 'asc' }, { id: 'asc' }],
-      skip: off,
-      take: page.limit + 1,
+      order: [
+        ['at', 'ASC'],
+        ['id', 'ASC'],
+      ],
+      limit: page.limit + 1,
+      offset: off,
     });
-    const users = await this.prisma.users.findMany({
-      where: { id: { in: [...new Set(rows.map((r) => r.actor_id))] } },
+    const users = await this.userModel.findAll({
+      where: { id: { [Op.in]: [...new Set(rows.map((r) => r.actor_id))] } },
     });
     const items = rows.map((r) => ({
       id: r.id,
@@ -483,16 +499,18 @@ export class RalliesService {
     const m = await this.visible(user, id);
     const locale = f.locale ?? (m.locale as 'en' | 'hi');
     const [rows, latest, retracted] = await Promise.all([
-      this.prisma.commentary_lines.findMany({
-        where: { match_id: id, seq: { gt: f.after }, retracted_at: null },
-        orderBy: { seq: 'asc' },
-        take: f.limit,
+      this.commentaryLineModel.findAll({
+        where: { match_id: id, seq: { [Op.gt]: f.after }, retracted_at: null },
+        order: [['seq', 'ASC']],
+        limit: f.limit,
       }),
-      this.prisma.commentary_lines.aggregate({ where: { match_id: id, retracted_at: null }, _max: { seq: true } }),
-      this.prisma.commentary_lines.findMany({
-        where: { match_id: id, retracted_at: { not: null } },
-        select: { seq: true },
-        orderBy: { seq: 'asc' },
+      this.commentaryLineModel.max<number | null, CommentaryLine>('seq', {
+        where: { match_id: id, retracted_at: null },
+      }),
+      this.commentaryLineModel.findAll({
+        attributes: ['seq'],
+        where: { match_id: id, retracted_at: { [Op.ne]: null } },
+        order: [['seq', 'ASC']],
       }),
     ]);
     return {
@@ -505,7 +523,7 @@ export class RalliesService {
         rallyId: r.rally_id,
         createdAt: r.created_at.toISOString(),
       })),
-      latestSeq: latest._max.seq ?? 0,
+      latestSeq: latest ?? 0,
       retractedSeqs: retracted.map((r) => r.seq),
       locale,
     };

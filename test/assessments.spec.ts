@@ -2,6 +2,19 @@ import { batchBody, createTestApp, login, makeVenueCoach, TestCtx, verifyCoach }
 import { expectContract, expectProblem } from './support/contract';
 import { BadgesService } from '../src/modules/assessments/badges.service';
 import { NotificationsService } from '../src/modules/notifications/notifications.service';
+import {
+  Assessment,
+  AssessmentScore,
+  Attendance,
+  Badge,
+  Batch,
+  Coach,
+  CoachSport,
+  PlayerBadge,
+  Session,
+  SportSkill,
+  User,
+} from '../src/models';
 
 describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), badges (BR-48)', () => {
   let ctx: TestCtx;
@@ -9,9 +22,9 @@ describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), ba
   let skills: { code: string; optional: boolean }[] = [];
   beforeAll(async () => {
     ctx = await createTestApp();
-    skills = await ctx.prisma.sport_skills.findMany({
+    skills = await SportSkill.findAll({
+      attributes: ['code', 'optional'],
       where: { sport_code: 'VOLLEYBALL', active: true },
-      select: { code: true, optional: true },
     });
   });
   afterAll(async () => {
@@ -30,7 +43,7 @@ describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), ba
   async function setup(attended = 4) {
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
-    await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const batch = (
       await ctx
         .http()
@@ -59,22 +72,17 @@ describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), ba
       .set('Idempotency-Key', key())
       .send({ batchId: batch.id, playerId: player.playerId, plan: 'MONTHLY' })
       .expect(201);
-    const sessions = await ctx.prisma.sessions.findMany({
-      where: { batch_id: batch.id },
-      orderBy: { starts_at: 'asc' },
-    });
+    const sessions = await Session.findAll({ where: { batch_id: batch.id }, order: [['starts_at', 'ASC']] });
     for (const x of sessions.slice(0, attended))
-      await ctx.prisma.attendance.create({
-        data: {
-          session_id: x.id,
-          player_id: player.playerId,
-          status: 'PRESENT',
-          source: 'COACH',
-          marked_at: new Date(),
-        },
+      await Attendance.create({
+        session_id: x.id,
+        player_id: player.playerId,
+        status: 'PRESENT',
+        source: 'COACH',
+        marked_at: new Date(),
       });
     const customCode = (
-      (await ctx.prisma.batches.findUniqueOrThrow({ where: { id: batch.id } })).custom_skills as any[]
+      (await Batch.findOne({ where: { id: batch.id }, rejectOnEmpty: true })).custom_skills as any[]
     )[0].code as string;
     return { coach, batch, player, sessions, customCode };
   }
@@ -112,9 +120,7 @@ describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), ba
       expect(again.body.id).toBe(r.body.id);
       expect(again.body.note).toBe('Edited');
       expect(again.body.scores.every((s: any) => !s.isCustom && s.score === 7)).toBe(true);
-      expect(
-        await ctx.prisma.assessments.count({ where: { player_id: player.playerId, sport_code: 'VOLLEYBALL' } }),
-      ).toBe(1);
+      expect(await Assessment.count({ where: { player_id: player.playerId, sport_code: 'VOLLEYBALL' } })).toBe(1);
       const miss = await assess(coach, { ...body, scores: all(6).slice(1) });
       expectProblem(miss, 422, 'VALIDATION_FAILED');
       expectProblem(
@@ -159,7 +165,7 @@ describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), ba
       rank: null,
     });
     const ok = await setup(4);
-    await ctx.prisma.users.update({ where: { id: ok.player.userId }, data: { city_id: ok.coach.cityId } });
+    await User.update({ city_id: ok.coach.cityId }, { where: { id: ok.player.userId } });
     await assess(ok.coach, { playerId: ok.player.playerId, sportCode: 'VOLLEYBALL', scores: all(7) }).expect(201);
     const s1 = await ctx
       .http()
@@ -171,10 +177,10 @@ describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), ba
     expect(s1.body.currentCoach.displayName).toBe('Ravi Kumar');
     expect(s1.body.latestAssessment.scores.length).toBeGreaterThan(0);
     // unverified assessing coach -> v = 0.8
-    await ctx.prisma.coach_sports.update({
-      where: { coach_id_sport_code: { coach_id: ok.coach.coachId, sport_code: 'VOLLEYBALL' } },
-      data: { status: 'SUSPENDED' },
-    });
+    await CoachSport.update(
+      { status: 'SUSPENDED' },
+      { where: { coach_id: ok.coach.coachId, sport_code: 'VOLLEYBALL' } },
+    );
     await assess(ok.coach, { playerId: ok.player.playerId, sportCode: 'VOLLEYBALL', scores: all(7) }).expect(201);
     expect(
       (await ctx.http().get(`/v1/players/${ok.player.playerId}/sports/VOLLEYBALL`).set(ok.player.auth)).body.rating,
@@ -204,21 +210,19 @@ describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), ba
     prev.setUTCDate(1);
     prev.setUTCMonth(prev.getUTCMonth() - 1);
     const pid = (
-      await ctx.prisma.assessments.create({
-        data: {
-          id: '0190a000-0000-7000-8000-' + String(Date.now()).padStart(12, '0').slice(-12),
-          player_id: player.playerId,
-          coach_id: coach.coachId,
-          sport_code: 'VOLLEYBALL',
-          period_month: new Date(`${prev.toISOString().slice(0, 7)}-01T00:00:00Z`),
-          created_at: new Date(Date.now() - 30 * 86_400_000),
-          updated_at: new Date(Date.now() - 30 * 86_400_000),
-        },
+      await Assessment.create({
+        id: '0190a000-0000-7000-8000-' + String(Date.now()).padStart(12, '0').slice(-12),
+        player_id: player.playerId,
+        coach_id: coach.coachId,
+        sport_code: 'VOLLEYBALL',
+        period_month: new Date(`${prev.toISOString().slice(0, 7)}-01T00:00:00Z`),
+        created_at: new Date(Date.now() - 30 * 86_400_000),
+        updated_at: new Date(Date.now() - 30 * 86_400_000),
       })
     ).id;
-    await ctx.prisma.assessment_scores.createMany({
-      data: skills.filter((s) => !s.optional).map((s) => ({ assessment_id: pid, skill_code: s.code, score: 5 })),
-    });
+    await AssessmentScore.bulkCreate(
+      skills.filter((s) => !s.optional).map((s) => ({ assessment_id: pid, skill_code: s.code, score: 5 })),
+    );
     const r = await assess(coach, {
       playerId: player.playerId,
       sportCode: 'VOLLEYBALL',
@@ -239,9 +243,7 @@ describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), ba
       sportCode: 'VOLLEYBALL',
       scores: all((c) => (c === code ? 8 : 6)),
     }).expect(201);
-    expect(await ctx.prisma.player_badges.count({ where: { player_id: player.playerId, badge_code: 'SKILL_8' } })).toBe(
-      1,
-    );
+    expect(await PlayerBadge.count({ where: { player_id: player.playerId, badge_code: 'SKILL_8' } })).toBe(1);
     const list = await ctx
       .http()
       .get(`/v1/players/${player.playerId}/assessments?sportCode=VOLLEYBALL&limit=1`)
@@ -264,7 +266,7 @@ describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), ba
   });
 
   it('BR-48: per-sport skill badge and the 10-session streak (nightly job)', async () => {
-    const sb = await ctx.prisma.badges.findFirst({ where: { sport_code: 'VOLLEYBALL' } });
+    const sb = await Badge.findOne({ where: { sport_code: 'VOLLEYBALL' } });
     expect(sb).not.toBeNull();
     const rule: any = sb!.rule;
     const { coach, player, sessions } = await setup(0);
@@ -273,29 +275,25 @@ describe('assessments (BR-47), player rating (BR-22), summary (US-PLAYER-01), ba
       sportCode: 'VOLLEYBALL',
       scores: all((c) => (c === rule.skillCode ? rule.minScore : 4)),
     }).expect(201);
-    expect(
-      (await ctx.prisma.player_badges.findMany({ where: { player_id: player.playerId } })).map((b) => b.badge_code),
-    ).toContain(sb!.code);
+    expect((await PlayerBadge.findAll({ where: { player_id: player.playerId } })).map((b) => b.badge_code)).toContain(
+      sb!.code,
+    );
     const svc = ctx.app.get(BadgesService);
     for (const x of sessions.slice(0, 9))
-      await ctx.prisma.attendance.create({
-        data: {
-          session_id: x.id,
-          player_id: player.playerId,
-          status: 'PRESENT',
-          source: 'COACH',
-          marked_at: new Date(),
-        },
-      });
-    expect(await svc.evaluate(player.playerId, 'VOLLEYBALL')).not.toContain('STREAK_10');
-    await ctx.prisma.attendance.create({
-      data: {
-        session_id: sessions[9].id,
+      await Attendance.create({
+        session_id: x.id,
         player_id: player.playerId,
         status: 'PRESENT',
         source: 'COACH',
         marked_at: new Date(),
-      },
+      });
+    expect(await svc.evaluate(player.playerId, 'VOLLEYBALL')).not.toContain('STREAK_10');
+    await Attendance.create({
+      session_id: sessions[9].id,
+      player_id: player.playerId,
+      status: 'PRESENT',
+      source: 'COACH',
+      marked_at: new Date(),
     });
     expect(await svc.evaluate(player.playerId, 'VOLLEYBALL')).toContain('STREAK_10');
     expect(await svc.evaluate(player.playerId, 'VOLLEYBALL')).toEqual([]);

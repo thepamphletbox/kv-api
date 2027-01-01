@@ -1,3 +1,4 @@
+import { Transaction } from 'sequelize';
 import { ageOn } from '../../common/clock';
 import {
   Lineups,
@@ -13,6 +14,7 @@ import {
 } from '../../domain/vb-engine';
 import { VbRole } from '../../domain/volleyball';
 import { dateStr } from '../me/presenters';
+import { MatchSubstitution, MatchTimeout, RallyEvent, RallyTouch } from '../../models';
 
 export type Side = 1 | 2;
 export const vbConfig = (m: any): VbConfig => ({
@@ -62,12 +64,16 @@ export interface VbLoaded {
   cfg: VbConfig;
   roster: Roster;
 }
-export async function loadVb(db: any, m: any): Promise<VbLoaded> {
+export async function loadVb(db: Transaction | undefined, m: any): Promise<VbLoaded> {
   const [rallies, subs, touches, timeouts] = await Promise.all([
-    db.rally_events.findMany({ where: { match_id: m.id, undone_at: null }, orderBy: { seq: 'asc' } }),
-    db.match_substitutions.findMany({ where: { match_id: m.id, undone_at: null }, orderBy: { created_at: 'asc' } }),
-    db.rally_touches.findMany({ where: { match_id: m.id, undone_at: null }, orderBy: { seq: 'asc' } }),
-    db.match_timeouts.findMany({ where: { match_id: m.id }, orderBy: { created_at: 'asc' } }),
+    RallyEvent.findAll({ where: { match_id: m.id, undone_at: null }, order: [['seq', 'ASC']], transaction: db }),
+    MatchSubstitution.findAll({
+      where: { match_id: m.id, undone_at: null },
+      order: [['created_at', 'ASC']],
+      transaction: db,
+    }),
+    RallyTouch.findAll({ where: { match_id: m.id, undone_at: null }, order: [['seq', 'ASC']], transaction: db }),
+    MatchTimeout.findAll({ where: { match_id: m.id }, order: [['created_at', 'ASC']], transaction: db }),
   ]);
   const cfg = vbConfig(m);
   const roster = vbRoster(m);

@@ -1,8 +1,9 @@
-import { PrismaClient } from '@prisma/client';
+import { Op } from 'sequelize';
 import { uuidV5 as uuidv5 } from '../../src/common/ids';
 import badges from '../data/badges.json';
 import config from '../data/config.json';
 import sports from '../data/sports.json';
+import { AppConfigEntry, Badge, City, Sport, SportSkill } from '../../src/models';
 
 /** sports with match scoring (CC-31); mirrors migration 0015 */
 const SCORING_SPORTS = ['BADMINTON', 'VOLLEYBALL'];
@@ -16,13 +17,9 @@ export const CITIES = [
 ];
 export const cityId = (name: string) => uuidv5(`city:${name}`, NS);
 
-export async function seedReference(prisma: PrismaClient) {
+export async function seedReference() {
   for (const c of CITIES) {
-    await prisma.cities.upsert({
-      where: { id: cityId(c.name) },
-      update: { name: c.name, state: c.state, lat: c.lat, lng: c.lng, is_active: true },
-      create: { id: cityId(c.name), ...c },
-    });
+    await City.upsert({ id: cityId(c.name), name: c.name, state: c.state, lat: c.lat, lng: c.lng, is_active: true });
   }
 
   for (const s of sports.sports as any[]) {
@@ -38,7 +35,7 @@ export async function seedReference(prisma: PrismaClient) {
       attributes: s.attributes ?? [],
       updated_at: new Date(),
     };
-    await prisma.sports.upsert({ where: { code: s.code }, update: data, create: { code: s.code, ...data } });
+    await Sport.upsert({ code: s.code, ...data });
     const codes: string[] = [];
     for (const k of s.skills as any[]) {
       codes.push(k.code);
@@ -49,34 +46,27 @@ export async function seedReference(prisma: PrismaClient) {
         optional: !!k.optional,
         active: true,
       };
-      await prisma.sport_skills.upsert({
-        where: { sport_code_code: { sport_code: s.code, code: k.code } },
-        update: kd,
-        create: { sport_code: s.code, code: k.code, ...kd },
-      });
+      await SportSkill.upsert({ sport_code: s.code, code: k.code, ...kd });
     }
     // skills removed from the template are deactivated, never deleted (assessment history keeps its references)
-    await prisma.sport_skills.updateMany({
-      where: { sport_code: s.code, code: { notIn: codes } },
-      data: { active: false },
-    });
+    await SportSkill.update({ active: false }, { where: { sport_code: s.code, code: { [Op.notIn]: codes } } });
     for (const b of (s.skillBadges ?? []) as any[]) {
       const bd = {
         sport_code: s.code,
         label: b.label,
         rule: { type: 'SKILL_MIN', skillCode: b.skillCode, minScore: b.minScore },
       };
-      await prisma.badges.upsert({ where: { code: b.code }, update: bd, create: { code: b.code, ...bd } });
+      await Badge.upsert({ code: b.code, ...bd });
     }
   }
 
   for (const b of badges.badges as any[]) {
     const bd = { sport_code: null, label: b.label, rule: { type: 'GENERIC', description: b.rule } };
-    await prisma.badges.upsert({ where: { code: b.code }, update: bd, create: { code: b.code, ...bd } });
+    await Badge.upsert({ code: b.code, ...bd });
   }
 
   // config: create missing keys only, so admin edits are never overwritten by a re-seed
   for (const [key, value] of Object.entries(config)) {
-    await prisma.app_config.upsert({ where: { key }, update: {}, create: { key, value: value as any } });
+    await AppConfigEntry.bulkCreate([{ key, value: value as any }], { ignoreDuplicates: true });
   }
 }

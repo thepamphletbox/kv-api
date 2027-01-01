@@ -1,14 +1,17 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, Includeable } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { MAX_BENCH, MAX_TEAM, POSITIONS, positionError } from '../../domain/volleyball';
 import { dateStr } from '../me/presenters';
 import { MatchViewService } from './match-view.service';
+import { Player, Sport, Team, TeamMember, User } from '../../models';
 
 const member = z
   .object({
@@ -39,7 +42,12 @@ const patchSchema = z.object({
 @Injectable()
 export class TeamsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(Team) private readonly teamModel: typeof Team,
+    @InjectModel(TeamMember) private readonly teamMemberModel: typeof TeamMember,
+    @InjectModel(User) private readonly userModel: typeof User,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
   ) {}
@@ -67,7 +75,7 @@ export class TeamsService {
       throw new AppError('VALIDATION_FAILED', 'A player appears twice', 400, [
         { field: 'members', message: 'duplicate player' },
       ]);
-    const ps = await this.prisma.players.findMany({ where: { id: { in: ids }, deleted_at: null } });
+    const ps = await this.playerModel.findAll({ where: { id: { [Op.in]: ids }, deleted_at: null } });
     if (ps.length !== ids.length) throw new AppError('NOT_FOUND', 'Player not found', 404);
     for (const p of ps)
       if (p.owner_user_id !== user.id && ageOn(dateStr(p.dob), this.clock.now()) < 18)
@@ -132,9 +140,17 @@ export class TeamsService {
       }),
     };
   }
-  private readonly include = { team_members: { include: { players: true }, orderBy: { sort_order: 'asc' as const } } };
+  private readonly include: Includeable[] = [
+    {
+      model: TeamMember,
+      as: 'team_members',
+      separate: true,
+      include: [{ model: Player, as: 'players' }],
+      order: [['sort_order', 'ASC']],
+    },
+  ];
   async load(id: string) {
-    const t = await this.prisma.teams.findFirst({ where: { id, deleted_at: null }, include: this.include });
+    const t = await this.teamModel.findOne({ where: { id, deleted_at: null }, include: this.include });
     if (!t) throw new AppError('NOT_FOUND', 'Team not found', 404);
     return t;
   }
@@ -144,35 +160,39 @@ export class TeamsService {
   }
   /** also used by a friendly that saves its ad-hoc side as a team */
   async make(user: AuthUser, b: { name: string; sportCode: string; members: z.infer<typeof member>[] }) {
-    if (!(await this.prisma.sports.findFirst({ where: { code: b.sportCode, scoring_enabled: true } })))
+    if (!(await this.sportModel.findOne({ where: { code: b.sportCode, scoring_enabled: true } })))
       throw new AppError('VALIDATION_FAILED', 'Teams are not available for this sport', 422, [
         { field: 'sportCode', message: 'unsupported sport' },
       ]);
     await this.checkMembers(user, b.members);
-    const me = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
+    const me = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
     const id = newId();
-    await this.prisma.$transaction([
-      this.prisma.teams.create({
-        data: { id, name: b.name, sport_code: b.sportCode, owner_user_id: user.id, city_id: me.city_id },
-      }),
-      this.prisma.team_members.createMany({ data: this.rows(id, b.members) }),
-    ]);
+    await this.sequelize.transaction(async (tx) => {
+      await this.teamModel.create(
+        { id, name: b.name, sport_code: b.sportCode, owner_user_id: user.id, city_id: me.city_id },
+        { transaction: tx },
+      );
+      await this.teamMemberModel.bulkCreate(this.rows(id, b.members), { transaction: tx });
+    });
     return this.dto(await this.load(id), user.id);
   }
 
   /** mine=true: the caller's teams; otherwise teams of the sport, searchable by name (to pick an opponent) */
   async list(user: AuthUser, q: Record<string, any>) {
     const mine = q.mine === 'true';
-    const rows = await this.prisma.teams.findMany({
+    const rows = await this.teamModel.findAll({
       where: {
         deleted_at: null,
         ...(q.sportCode ? { sport_code: String(q.sportCode) } : {}),
         ...(mine ? { owner_user_id: user.id } : {}),
-        ...(q.q ? { name: { contains: String(q.q), mode: 'insensitive' as const } } : {}),
+        ...(q.q ? { name: { [Op.iLike]: `%${String(q.q)}%` } } : {}),
       },
       include: this.include,
-      orderBy: [{ name: 'asc' }, { id: 'asc' }],
-      take: 50,
+      order: [
+        ['name', 'ASC'],
+        ['id', 'ASC'],
+      ],
+      limit: 50,
     });
     return { items: await Promise.all(rows.map((t) => this.dto(t, user.id))) };
   }
@@ -190,22 +210,21 @@ export class TeamsService {
     const b = parse(patchSchema, raw);
     await this.mine(user, id);
     if (b.members) await this.checkMembers(user, b.members);
-    await this.prisma.$transaction([
-      ...(b.name
-        ? [this.prisma.teams.update({ where: { id }, data: { name: b.name, updated_at: this.clock.now() } })]
-        : [this.prisma.teams.update({ where: { id }, data: { updated_at: this.clock.now() } })]),
-      ...(b.members
-        ? [
-            this.prisma.team_members.deleteMany({ where: { team_id: id } }),
-            this.prisma.team_members.createMany({ data: this.rows(id, b.members) }),
-          ]
-        : []),
-    ]);
+    await this.sequelize.transaction(async (tx) => {
+      await this.teamModel.update(
+        { ...(b.name ? { name: b.name } : {}), updated_at: this.clock.now() },
+        { where: { id }, transaction: tx },
+      );
+      if (b.members) {
+        await this.teamMemberModel.destroy({ where: { team_id: id }, transaction: tx });
+        await this.teamMemberModel.bulkCreate(this.rows(id, b.members), { transaction: tx });
+      }
+    });
     return this.dto(await this.load(id), user.id);
   }
   async remove(user: AuthUser, id: string) {
     await this.mine(user, id);
-    await this.prisma.teams.update({ where: { id }, data: { deleted_at: this.clock.now() } });
+    await this.teamModel.update({ deleted_at: this.clock.now() }, { where: { id } });
   }
   async addMember(user: AuthUser, id: string, raw: unknown) {
     const m = parse(member, raw);
@@ -222,14 +241,14 @@ export class TeamsService {
     if (m.playerId && t.team_members.some((x: any) => x.player_id === m.playerId))
       throw new AppError('CONFLICT', 'Already in the team', 409);
     await this.checkMembers(user, all);
-    await this.prisma.team_members.createMany({
-      data: this.rows(id, [m], Math.max(0, ...t.team_members.map((x: any) => x.sort_order))),
-    });
+    await this.teamMemberModel.bulkCreate(
+      this.rows(id, [m], Math.max(0, ...t.team_members.map((x: any) => x.sort_order))),
+    );
     return this.dto(await this.load(id), user.id);
   }
   async removeMember(user: AuthUser, id: string, memberId: string) {
     await this.mine(user, id);
-    await this.prisma.team_members.deleteMany({ where: { id: memberId, team_id: id } });
+    await this.teamMemberModel.destroy({ where: { id: memberId, team_id: id } });
     return this.dto(await this.load(id), user.id);
   }
 }

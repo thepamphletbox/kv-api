@@ -1,6 +1,7 @@
 import { batchBody, createTestApp, login, makeVenueCoach, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
 import { SessionsService } from '../src/modules/batches/sessions.service';
+import { Attendance, AuditLog, Coach, Notification, Player, Session, SessionParticipant } from '../src/models';
 
 describe('batches and session generation (US-BATCH-01/02, BR-15/16/41)', () => {
   let ctx: TestCtx;
@@ -25,7 +26,7 @@ describe('batches and session generation (US-BATCH-01/02, BR-15/16/41)', () => {
     });
     expect(res.body.coach.id).toBe(c.coachId);
     expect(res.body.venue.id).toBe(c.venueId);
-    const n = await ctx.prisma.sessions.count({ where: { batch_id: res.body.id } });
+    const n = await Session.count({ where: { batch_id: res.body.id } });
     expect(n).toBeGreaterThanOrEqual(15);
     expect(n).toBeLessThanOrEqual(17);
     const list = await ctx.http().get(`/v1/batches/${res.body.id}/sessions`).set(c.auth).expect(200);
@@ -52,12 +53,12 @@ describe('batches and session generation (US-BATCH-01/02, BR-15/16/41)', () => {
         .expect(201)
     ).body;
     expect(b.status).toBe('DRAFT');
-    expect(await ctx.prisma.sessions.count({ where: { batch_id: b.id } })).toBe(0);
+    expect(await Session.count({ where: { batch_id: b.id } })).toBe(0);
     const other = await makeVenueCoach(ctx);
     expectProblem(await ctx.http().get(`/v1/batches/${b.id}`).set(other.auth), 404, 'NOT_FOUND'); // drafts are private
     const pub = await ctx.http().post(`/v1/batches/${b.id}/status`).set(c.auth).send({ status: 'ACTIVE' }).expect(200);
     expectContract(pub, '/batches/{batchId}/status', 'post');
-    expect(await ctx.prisma.sessions.count({ where: { batch_id: b.id } })).toBeGreaterThan(10);
+    expect(await Session.count({ where: { batch_id: b.id } })).toBeGreaterThan(10);
     await ctx.http().get(`/v1/batches/${b.id}`).set(other.auth).expect(200); // public once active
   });
 
@@ -131,7 +132,7 @@ describe('batches and session generation (US-BATCH-01/02, BR-15/16/41)', () => {
       422,
       'POLICE_VERIFICATION_REQUIRED',
     );
-    await ctx.prisma.coaches.update({ where: { id: c.coachId }, data: { police_verified: true } });
+    await Coach.update({ police_verified: true }, { where: { id: c.coachId } });
     await ctx.http().post(`/v1/batches/${draft.body.id}/status`).set(c.auth).send({ status: 'ACTIVE' }).expect(200);
     await ctx
       .http()
@@ -174,7 +175,7 @@ describe('batches and session generation (US-BATCH-01/02, BR-15/16/41)', () => {
   it('PATCH: edits fee/title; schedule change regenerates future sessions without touching past or marked ones (BR-16)', async () => {
     const c = await makeVenueCoach(ctx);
     const b = (await ctx.http().post('/v1/batches').set(c.auth).send(batchBody(c.venueId))).body;
-    const before = await ctx.prisma.sessions.findMany({ where: { batch_id: b.id }, orderBy: { starts_at: 'asc' } });
+    const before = await Session.findAll({ where: { batch_id: b.id }, order: [['starts_at', 'ASC']] });
     const fee = await ctx
       .http()
       .patch(`/v1/batches/${b.id}`)
@@ -183,30 +184,26 @@ describe('batches and session generation (US-BATCH-01/02, BR-15/16/41)', () => {
       .expect(200);
     expectContract(fee, '/batches/{batchId}', 'patch');
     expect(fee.body).toMatchObject({ feePaise: 300000, title: 'Evening Pro' });
-    expect(await ctx.prisma.sessions.count({ where: { batch_id: b.id } })).toBe(before.length);
+    expect(await Session.count({ where: { batch_id: b.id } })).toBe(before.length);
     // protect the first Monday session with a participant (cancelled, not deleted) and mark another with attendance (kept)
-    const player = await ctx.prisma.players.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
-        owner_user_id: c.userId,
-        is_self: true,
-        first_name: 'A',
-        last_name: 'B',
-        dob: new Date('1990-01-01'),
-        gender: 'MALE',
-      },
+    const player = await Player.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
+      owner_user_id: c.userId,
+      is_self: true,
+      first_name: 'A',
+      last_name: 'B',
+      dob: new Date('1990-01-01'),
+      gender: 'MALE',
     });
     const monday = before.find((s) => new Date(s.starts_at.getTime() + 330 * 60_000).getUTCDay() === 1)!;
     const wed = before.find((s) => new Date(s.starts_at.getTime() + 330 * 60_000).getUTCDay() === 3)!;
-    await ctx.prisma.session_participants.create({ data: { session_id: monday.id, player_id: player.id } });
-    await ctx.prisma.attendance.create({
-      data: {
-        session_id: wed.id,
-        player_id: player.id,
-        status: 'PRESENT',
-        source: 'COACH',
-        marked_by_user_id: c.userId,
-      },
+    await SessionParticipant.create({ session_id: monday.id, player_id: player.id });
+    await Attendance.create({
+      session_id: wed.id,
+      player_id: player.id,
+      status: 'PRESENT',
+      source: 'COACH',
+      marked_by_user_id: c.userId,
     });
     const upd = await ctx
       .http()
@@ -215,16 +212,14 @@ describe('batches and session generation (US-BATCH-01/02, BR-15/16/41)', () => {
       .send({ schedule: [{ weekday: 5, startTime: '07:00', durationMin: 60 }] })
       .expect(200);
     expect(upd.body.scheduleLabel).toBe('Fri  7–8 AM');
-    const after = await ctx.prisma.sessions.findMany({ where: { batch_id: b.id, status: 'SCHEDULED' } });
+    const after = await Session.findAll({ where: { batch_id: b.id, status: 'SCHEDULED' } });
     const days = new Set(after.map((s) => new Date(s.starts_at.getTime() + 330 * 60_000).getUTCDay()));
     expect(days.has(5)).toBe(true);
     expect(after.some((s) => s.id === wed.id)).toBe(true); // attendance kept it
-    const mon = await ctx.prisma.sessions.findUniqueOrThrow({ where: { id: monday.id } });
+    const mon = await Session.findOne({ where: { id: monday.id }, rejectOnEmpty: true });
     expect(mon.status).toBe('CANCELLED'); // had a participant
     expect(mon.cancel_reason).toBe('Schedule changed');
-    expect(
-      (await ctx.prisma.notifications.findMany({ where: { user_id: c.userId, event: 'SESSION_CANCELLED' } })).length,
-    ).toBe(1);
+    expect((await Notification.findAll({ where: { user_id: c.userId, event: 'SESSION_CANCELLED' } })).length).toBe(1);
     expect(
       after.filter((s) => s.id !== wed.id && new Date(s.starts_at.getTime() + 330 * 60_000).getUTCDay() !== 5),
     ).toHaveLength(0);
@@ -243,7 +238,7 @@ describe('batches and session generation (US-BATCH-01/02, BR-15/16/41)', () => {
     const end = new Date(Date.now() + 14 * 86_400_000).toISOString().slice(0, 10);
     const closed = await st({ status: 'CLOSED', endDate: end, reason: 'Season over' }).expect(200);
     expect(closed.body).toMatchObject({ status: 'CLOSED', endDate: end });
-    const sessions = await ctx.prisma.sessions.findMany({ where: { batch_id: b.id } });
+    const sessions = await Session.findAll({ where: { batch_id: b.id } });
     const afterEnd = sessions.filter(
       (s) => new Date(s.starts_at.getTime() + 330 * 60_000).toISOString().slice(0, 10) > end,
     );
@@ -252,7 +247,7 @@ describe('batches and session generation (US-BATCH-01/02, BR-15/16/41)', () => {
     expect(sessions.filter((s) => !afterEnd.includes(s)).every((s) => s.status === 'SCHEDULED')).toBe(true);
     expectProblem(await st({ status: 'ACTIVE' }), 409, 'CONFLICT');
     expectProblem(await ctx.http().patch(`/v1/batches/${b.id}`).set(c.auth).send({ title: 'x' }), 409, 'CONFLICT');
-    const audit = await ctx.prisma.audit_log.findMany({ where: { entity_type: 'batch', entity_id: b.id } });
+    const audit = await AuditLog.findAll({ where: { entity_type: 'batch', entity_id: b.id } });
     expect(audit.map((a) => a.action)).toEqual(
       expect.arrayContaining(['BATCH_PAUSED', 'BATCH_ACTIVE', 'BATCH_CLOSED']),
     );
@@ -286,14 +281,14 @@ describe('batches and session generation (US-BATCH-01/02, BR-15/16/41)', () => {
     const c = await makeVenueCoach(ctx);
     const b = (await ctx.http().post('/v1/batches').set(c.auth).send(batchBody(c.venueId))).body;
     const svc = ctx.app.get(SessionsService);
-    const n0 = await ctx.prisma.sessions.count({ where: { batch_id: b.id } });
+    const n0 = await Session.count({ where: { batch_id: b.id } });
     expect((await svc.generateForBatch(b.id)).created).toBe(0); // idempotent
     ctx.clock.freeze(new Date(Date.now() + 14 * 86_400_000));
     try {
       const r = await svc.generateForBatch(b.id);
       expect(r.created).toBeGreaterThanOrEqual(3);
       expect(r.created).toBeLessThanOrEqual(5);
-      expect(await ctx.prisma.sessions.count({ where: { batch_id: b.id } })).toBe(n0 + r.created);
+      expect(await Session.count({ where: { batch_id: b.id } })).toBe(n0 + r.created);
       expect((await svc.generateForBatch(b.id)).created).toBe(0);
       const all = await svc.generateAll();
       expect(all.batches).toBeGreaterThan(0);

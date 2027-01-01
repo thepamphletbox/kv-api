@@ -10,9 +10,6 @@ echo "Installing dependencies..."
 # pnpm ships with the base image and switches to package.json's packageManager version
 pnpm install --frozen-lockfile
 
-echo "Generating the Prisma client..."
-pnpm exec prisma generate
-
 echo "Applying migrations..."
 pnpm migration:run
 

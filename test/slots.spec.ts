@@ -1,5 +1,7 @@
+import { Op } from 'sequelize';
 import { batchBody, createTestApp, login, makeVenueCoach, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { Booking, Notification, Player, Session, SessionParticipant, Slot, User } from '../src/models';
 
 // Next Monday at the given IST wall time, at least 3 days ahead, as an ISO instant
 function nextMonday(hhmm: string, weeksAhead = 1): { iso: string; date: string } {
@@ -125,7 +127,7 @@ describe('slots, time off and schedule (US-SLOT-01, US-SCHED-01, BR-17/18)', () 
       'SLOT_OVERLAP',
     );
     // a series is all-or-nothing: one clashing week rejects the whole request and creates nothing
-    const before = await ctx.prisma.slots.count({ where: { coach_id: c.coachId } });
+    const before = await Slot.count({ where: { coach_id: c.coachId } });
     const r = await ctx
       .http()
       .post('/v1/slots')
@@ -133,7 +135,7 @@ describe('slots, time off and schedule (US-SLOT-01, US-SCHED-01, BR-17/18)', () 
       .send(slotBody(c.venueId, nextMonday('17:00').iso, { durationMin: 90, repeatWeeklyUntil: addWeeks(m.date, 2) }));
     expectProblem(r, 409, 'SLOT_OVERLAP'); // 17:00-18:30 hits the 18:00 batch
     expect(r.body.errors.length).toBe(3);
-    expect(await ctx.prisma.slots.count({ where: { coach_id: c.coachId } })).toBe(before);
+    expect(await Slot.count({ where: { coach_id: c.coachId } })).toBe(before);
   });
 
   it('concurrent creates for the same time: exactly one wins', async () => {
@@ -158,13 +160,13 @@ describe('slots, time off and schedule (US-SLOT-01, US-SCHED-01, BR-17/18)', () 
         .send(slotBody(c.venueId, m.iso, { repeatWeeklyUntil: addWeeks(m.date, 3) }))
     ).body;
     expectProblem(await ctx.http().delete(`/v1/slots/${series[0].id}`).set(other.auth), 404, 'NOT_FOUND');
-    await ctx.prisma.slots.update({ where: { id: series[1].id }, data: { status: 'BOOKED' } });
+    await Slot.update({ status: 'BOOKED' }, { where: { id: series[1].id } });
     expectProblem(await ctx.http().delete(`/v1/slots/${series[1].id}`).set(c.auth), 409, 'CONFLICT');
     await ctx.http().delete(`/v1/slots/${series[0].id}`).set(c.auth).expect(204);
     await ctx.http().delete(`/v1/slots/${series[2].id}?allInSeries=true`).set(c.auth).expect(204);
-    const rows = await ctx.prisma.slots.findMany({
+    const rows = await Slot.findAll({
       where: { repeat_group_id: series[0].repeatGroupId },
-      orderBy: { starts_at: 'asc' },
+      order: [['starts_at', 'ASC']],
     });
     expect(rows.map((r) => r.status)).toEqual(['CANCELLED', 'BOOKED', 'CANCELLED', 'CANCELLED']);
     await ctx.http().post('/v1/slots').set(c.auth).send(slotBody(c.venueId, m.iso)).expect(201); // cancelled slot frees the time
@@ -173,23 +175,19 @@ describe('slots, time off and schedule (US-SLOT-01, US-SCHED-01, BR-17/18)', () 
   it('time off: cancels sessions + notifies parents, blocks slots, cancels bookings, idempotent (BR-17)', async () => {
     const c = await makeVenueCoach(ctx);
     const parent = await login(ctx);
-    const parentUser = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${parent.phone}` } });
-    const player = await ctx.prisma.players.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
-        owner_user_id: parentUser.id,
-        is_self: false,
-        first_name: 'Ananya',
-        last_name: 'S',
-        dob: new Date('2014-01-01'),
-        gender: 'FEMALE',
-      },
+    const parentUser = await User.findOne({ where: { phone_e164: `+91${parent.phone}` }, rejectOnEmpty: true });
+    const player = await Player.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
+      owner_user_id: parentUser.id,
+      is_self: false,
+      first_name: 'Ananya',
+      last_name: 'S',
+      dob: new Date('2014-01-01'),
+      gender: 'FEMALE',
     });
     const b = (await ctx.http().post('/v1/batches').set(c.auth).send(batchBody(c.venueId))).body;
-    const sessions = await ctx.prisma.sessions.findMany({ where: { batch_id: b.id }, orderBy: { starts_at: 'asc' } });
-    await ctx.prisma.session_participants.createMany({
-      data: sessions.slice(0, 4).map((s) => ({ session_id: s.id, player_id: player.id })),
-    });
+    const sessions = await Session.findAll({ where: { batch_id: b.id }, order: [['starts_at', 'ASC']] });
+    await SessionParticipant.bulkCreate(sessions.slice(0, 4).map((s) => ({ session_id: s.id, player_id: player.id })));
     const m = nextMonday('06:00', 2);
     const slots = (
       await ctx
@@ -198,18 +196,16 @@ describe('slots, time off and schedule (US-SLOT-01, US-SCHED-01, BR-17/18)', () 
         .set(c.auth)
         .send(slotBody(c.venueId, m.iso, { repeatWeeklyUntil: addWeeks(m.date, 1) }))
     ).body;
-    await ctx.prisma.slots.update({ where: { id: slots[0].id }, data: { status: 'BOOKED' } });
-    const booking = await ctx.prisma.bookings.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-11) + '1',
-        type: 'ONE_ON_ONE',
-        player_id: player.id,
-        booked_by_user_id: parentUser.id,
-        coach_id: c.coachId,
-        sport_code: 'VOLLEYBALL',
-        slot_id: slots[0].id,
-        status: 'CONFIRMED',
-      },
+    await Slot.update({ status: 'BOOKED' }, { where: { id: slots[0].id } });
+    const booking = await Booking.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-11) + '1',
+      type: 'ONE_ON_ONE',
+      player_id: player.id,
+      booked_by_user_id: parentUser.id,
+      coach_id: c.coachId,
+      sport_code: 'VOLLEYBALL',
+      slot_id: slots[0].id,
+      status: 'CONFIRMED',
     });
 
     const from = sessions[0].starts_at;
@@ -243,11 +239,9 @@ describe('slots, time off and schedule (US-SLOT-01, US-SCHED-01, BR-17/18)', () 
     const replay = await send('toff-key-0001').expect(201);
     expect(replay.headers['idempotent-replayed']).toBe('true');
     expect(replay.body).toEqual(res.body);
-    const cancelled = await ctx.prisma.sessions.findMany({ where: { id: { in: res.body.cancelledSessionIds } } });
+    const cancelled = await Session.findAll({ where: { id: { [Op.in]: res.body.cancelledSessionIds } } });
     expect(cancelled.every((s) => s.status === 'CANCELLED' && s.cancel_reason === 'Family emergency')).toBe(true);
-    const notes = await ctx.prisma.notifications.findMany({
-      where: { user_id: parentUser.id, event: 'SESSION_CANCELLED' },
-    });
+    const notes = await Notification.findAll({ where: { user_id: parentUser.id, event: 'SESSION_CANCELLED' } });
     expect(notes).toHaveLength(2);
 
     // second block covers the slots (booked + open)
@@ -257,14 +251,14 @@ describe('slots, time off and schedule (US-SLOT-01, US-SCHED-01, BR-17/18)', () 
       reason: 'Tournament',
     }).expect(201);
     expect(res2.body.blockedSlotIds).toEqual([slots[0].id]);
-    expect((await ctx.prisma.slots.findUniqueOrThrow({ where: { id: slots[0].id } })).status).toBe('BLOCKED');
-    expect((await ctx.prisma.slots.findUniqueOrThrow({ where: { id: slots[1].id } })).status).toBe('OPEN');
-    expect((await ctx.prisma.bookings.findUniqueOrThrow({ where: { id: booking.id } })).status).toBe(
+    expect((await Slot.findOne({ where: { id: slots[0].id }, rejectOnEmpty: true })).status).toBe('BLOCKED');
+    expect((await Slot.findOne({ where: { id: slots[1].id }, rejectOnEmpty: true })).status).toBe('OPEN');
+    expect((await Booking.findOne({ where: { id: booking.id }, rejectOnEmpty: true })).status).toBe(
       'CANCELLED_BY_COACH',
     );
-    expect(
-      await ctx.prisma.notifications.count({ where: { user_id: parentUser.id, event: 'BOOKING_CANCELLED_BY_COACH' } }),
-    ).toBe(1);
+    expect(await Notification.count({ where: { user_id: parentUser.id, event: 'BOOKING_CANCELLED_BY_COACH' } })).toBe(
+      1,
+    );
 
     // generation skips blocked time; new slots cannot be created inside it
     expectProblem(
@@ -329,7 +323,7 @@ describe('slots, time off and schedule (US-SLOT-01, US-SCHED-01, BR-17/18)', () 
       .send(win)
       .expect(201);
     expect(r.body.blockedSlotIds).toEqual([s1.id]);
-    expect((await ctx.prisma.slots.findUniqueOrThrow({ where: { id: s2.id } })).status).toBe('OPEN');
+    expect((await Slot.findOne({ where: { id: s2.id }, rejectOnEmpty: true })).status).toBe('OPEN');
     expectProblem(
       await ctx
         .http()
@@ -371,7 +365,7 @@ describe('slots, time off and schedule (US-SLOT-01, US-SCHED-01, BR-17/18)', () 
         .set(c.auth)
         .send(slotBody(c.venueId, nextMonday('07:30').iso, { pricePaise: 90000 }))
     ).body[0];
-    await ctx.prisma.slots.update({ where: { id: booked.id }, data: { status: 'BOOKED' } });
+    await Slot.update({ status: 'BOOKED' }, { where: { id: booked.id } });
     await ctx
       .http()
       .post('/v1/coach/time-off')
@@ -449,10 +443,7 @@ describe('slots, time off and schedule (US-SLOT-01, US-SCHED-01, BR-17/18)', () 
       'FORBIDDEN',
     );
     // cancelled sessions show as muted
-    await ctx.prisma.sessions.updateMany({
-      where: { batch_id: b.id },
-      data: { status: 'CANCELLED', cancel_reason: 'Rain' },
-    });
+    await Session.update({ status: 'CANCELLED', cancel_reason: 'Rain' }, { where: { batch_id: b.id } });
     const cancelled = await ctx.http().get(`/v1/coach/schedule?from=${m.date}&to=${m.date}`).set(c.auth).expect(200);
     expect(cancelled.body.find((i: any) => i.type === 'BATCH_SESSION')).toMatchObject({
       tone: 'muted',

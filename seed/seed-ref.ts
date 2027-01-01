@@ -1,24 +1,25 @@
 import 'reflect-metadata';
-import { PrismaClient } from '@prisma/client';
 import { seedReference } from './lib/ref';
+import { AppConfigEntry, Badge, City, Sport, SportSkill } from '../src/models';
+import { createSequelize } from '../src/config/database.config';
 
 // Demo data never talks to real providers (SMS, WhatsApp, push, payments) unless asked to
 process.env.ADAPTER_MODE ??= 'mock';
 
 async function main() {
-  const prisma = new PrismaClient();
+  const sequelize = createSequelize();
   try {
-    await seedReference(prisma);
+    await seedReference();
     const [s, k, b, c, cfg] = await Promise.all([
-      prisma.sports.count(),
-      prisma.sport_skills.count(),
-      prisma.badges.count(),
-      prisma.cities.count(),
-      prisma.app_config.count(),
+      Sport.count(),
+      SportSkill.count(),
+      Badge.count(),
+      City.count(),
+      AppConfigEntry.count(),
     ]);
     console.log(`seed:ref done: ${s} sports, ${k} skills, ${b} badges, ${c} cities, ${cfg} config keys`);
   } finally {
-    await prisma.$disconnect();
+    await sequelize.close();
   }
 }
 main().catch((e) => {

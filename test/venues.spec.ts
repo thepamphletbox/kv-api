@@ -1,5 +1,6 @@
 import { createTestApp, firstCity, login, makeCoach, TestCtx, upload } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { Academy, Coach } from '../src/models';
 
 describe('venues (US-VENUE-01)', () => {
   let ctx: TestCtx;
@@ -113,18 +114,16 @@ describe('venues (US-VENUE-01)', () => {
     const city = await firstCity(ctx);
     const adminUser = await makeCoach(ctx, 'Academy Owner');
     await ctx.http().post('/v1/me/roles').set(adminUser.auth).send({ role: 'ACADEMY_ADMIN' }).expect(201);
-    const academy = await ctx.prisma.academies.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
-        name: 'Kochi Volley',
-        admin_user_id: adminUser.userId,
-        city_id: city.id,
-      },
+    const academy = await Academy.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
+      name: 'Kochi Volley',
+      admin_user_id: adminUser.userId,
+      city_id: city.id,
     });
-    await ctx.prisma.coaches.update({ where: { id: adminUser.coachId }, data: { academy_id: academy.id } });
+    await Coach.update({ academy_id: academy.id }, { where: { id: adminUser.coachId } });
     const member = await makeCoach(ctx);
     const outsider = await makeCoach(ctx);
-    await ctx.prisma.coaches.update({ where: { id: member.coachId }, data: { academy_id: academy.id } });
+    await Coach.update({ academy_id: academy.id }, { where: { id: member.coachId } });
     expectProblem(
       await ctx
         .http()

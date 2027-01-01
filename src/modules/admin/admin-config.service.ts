@@ -1,12 +1,15 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { AppConfig } from '../../common/app-config.service';
 import { Clock } from '../../common/clock';
 import { AppError } from '../../common/problem';
-import { PrismaService } from '../../common/prisma.service';
 import { parse } from '../../common/validation';
 import defaults from '../../../seed/data/config.json';
+import { AppConfigEntry, AuditLog, City, Sport, SportCityOverride, SportSkill } from '../../models';
 
 const DEFAULTS = defaults as Record<string, unknown>;
 const skill = z.object({
@@ -59,13 +62,19 @@ function sameShape(v: unknown, d: unknown): boolean {
 @Injectable()
 export class AdminConfigService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(AppConfigEntry) private readonly appConfigEntryModel: typeof AppConfigEntry,
+    @InjectModel(AuditLog) private readonly auditLogModel: typeof AuditLog,
+    @InjectModel(City) private readonly cityModel: typeof City,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    @InjectModel(SportCityOverride) private readonly sportCityOverrideModel: typeof SportCityOverride,
+    @InjectModel(SportSkill) private readonly sportSkillModel: typeof SportSkill,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly cfg: AppConfig,
   ) {}
 
   async listConfig() {
-    const rows = await this.prisma.app_config.findMany();
+    const rows = await this.appConfigEntryModel.findAll();
     const byKey = new Map(rows.map((r) => [r.key, r]));
     const keys = [...new Set([...Object.keys(DEFAULTS), ...byKey.keys()])].sort();
     return keys.map((key) => {
@@ -91,16 +100,16 @@ export class AdminConfigService {
         { field: 'value', message: 'wrong type or shape' },
       ]);
     }
-    const before = await this.prisma.app_config.findUnique({ where: { key } });
+    const before = await this.appConfigEntryModel.findOne({ where: { key } });
     const value = b.value as any;
-    await this.prisma.$transaction([
-      this.prisma.app_config.upsert({
-        where: { key },
-        update: { value, updated_by: actor.id, updated_at: this.clock.now() },
-        create: { key, value, updated_by: actor.id, updated_at: this.clock.now() },
-      }),
-      this.prisma.audit_log.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.appConfigEntryModel.bulkCreate([{ key, value, updated_by: actor.id, updated_at: this.clock.now() }], {
+        updateOnDuplicate: ['value', 'updated_by', 'updated_at'],
+        conflictAttributes: ['key'],
+        transaction: tx,
+      });
+      await this.auditLogModel.create(
+        {
           actor_user_id: actor.id,
           action: 'CONFIG_UPDATED',
           entity_type: 'app_config',
@@ -108,8 +117,9 @@ export class AdminConfigService {
           before: (before?.value ?? DEFAULTS[key]) as any,
           after: value,
         },
-      }),
-    ]);
+        { transaction: tx },
+      );
+    });
     this.cfg.invalidate();
   }
 
@@ -128,8 +138,8 @@ export class AdminConfigService {
       throw new AppError('VALIDATION_FAILED', 'Duplicate skill codes', 422, [
         { field: 'skills', message: 'duplicate code' },
       ]);
-    const existing = await this.prisma.sports.findUnique({ where: { code } });
-    const maxSort = (await this.prisma.sports.aggregate({ _max: { sort_order: true } }))._max.sort_order ?? 0;
+    const existing = await this.sportModel.findOne({ where: { code } });
+    const maxSort = (await this.sportModel.max<number | null, any>('sort_order', {})) ?? 0;
     const data = {
       name: b.name,
       name_hi: b.nameHi ?? null,
@@ -141,23 +151,19 @@ export class AdminConfigService {
       attributes: (b.attributes ?? existing?.attributes ?? []) as any,
       updated_at: this.clock.now(),
     };
-    await this.prisma.$transaction(async (tx) => {
-      await tx.sports.upsert({ where: { code }, update: data, create: { code, ...data } });
+    await this.sequelize.transaction(async (tx) => {
+      await this.sportModel.upsert({ code, ...data }, { transaction: tx });
       for (const [i, k] of skills.entries()) {
         const kd = { label: k.label, sort_order: k.sortOrder ?? i + 1, optional: !!k.optional, active: true };
-        await tx.sport_skills.upsert({
-          where: { sport_code_code: { sport_code: code, code: k.code } },
-          update: kd,
-          create: { sport_code: code, code: k.code, ...kd },
-        });
+        await this.sportSkillModel.upsert({ sport_code: code, code: k.code, ...kd }, { transaction: tx });
       }
       // removed skills are deactivated, never deleted (assessment history references them)
-      await tx.sport_skills.updateMany({
-        where: { sport_code: code, code: { notIn: skills.map((s) => s.code) } },
-        data: { active: false },
-      });
-      await tx.audit_log.create({
-        data: {
+      await this.sportSkillModel.update(
+        { active: false },
+        { where: { sport_code: code, code: { [Op.notIn]: skills.map((s) => s.code) } }, transaction: tx },
+      );
+      await this.auditLogModel.create(
+        {
           actor_user_id: actor.id,
           action: existing ? 'SPORT_UPDATED' : 'SPORT_CREATED',
           entity_type: 'sport',
@@ -165,11 +171,21 @@ export class AdminConfigService {
           before: existing ? { name: existing.name, enabled: existing.enabled } : undefined,
           after: { name: b.name, enabled: data.enabled, skills: skills.map((s) => s.code) },
         },
-      });
+        { transaction: tx },
+      );
     });
-    const row = await this.prisma.sports.findUniqueOrThrow({
+    const row = await this.sportModel.findOne({
       where: { code },
-      include: { sport_skills: { where: { active: true }, orderBy: { sort_order: 'asc' } } },
+      include: [
+        {
+          model: SportSkill,
+          as: 'sport_skills',
+          separate: true,
+          where: { active: true },
+          order: [['sort_order', 'ASC']],
+        },
+      ],
+      rejectOnEmpty: true,
     });
     return {
       code: row.code,
@@ -192,20 +208,18 @@ export class AdminConfigService {
 
   async putSportCity(actor: AuthUser, code: string, cityId: string, body: unknown) {
     const b = parse(z.object({ forceEnabled: z.boolean() }), body);
-    if (!(await this.prisma.sports.findUnique({ where: { code } })))
-      throw new AppError('NOT_FOUND', 'Unknown sport', 404);
-    if (!(await this.prisma.cities.findUnique({ where: { id: cityId } })))
+    if (!(await this.sportModel.findOne({ where: { code } }))) throw new AppError('NOT_FOUND', 'Unknown sport', 404);
+    if (!(await this.cityModel.findOne({ where: { id: cityId } })))
       throw new AppError('NOT_FOUND', 'Unknown city', 404);
-    const key = { sport_code_city_id: { sport_code: code, city_id: cityId } };
-    const before = await this.prisma.sport_city_overrides.findUnique({ where: key });
-    await this.prisma.$transaction([
-      this.prisma.sport_city_overrides.upsert({
-        where: key,
-        update: { force_enabled: b.forceEnabled },
-        create: { sport_code: code, city_id: cityId, force_enabled: b.forceEnabled },
-      }),
-      this.prisma.audit_log.create({
-        data: {
+    const key = { sport_code: code, city_id: cityId };
+    const before = await this.sportCityOverrideModel.findOne({ where: key });
+    await this.sequelize.transaction(async (tx) => {
+      await this.sportCityOverrideModel.bulkCreate(
+        [{ sport_code: code, city_id: cityId, force_enabled: b.forceEnabled }],
+        { updateOnDuplicate: ['force_enabled'], conflictAttributes: ['sport_code', 'city_id'], transaction: tx },
+      );
+      await this.auditLogModel.create(
+        {
           actor_user_id: actor.id,
           action: 'SPORT_CITY_OVERRIDE',
           entity_type: 'sport_city',
@@ -213,7 +227,8 @@ export class AdminConfigService {
           before: before ? { forceEnabled: before.force_enabled } : undefined,
           after: { forceEnabled: b.forceEnabled },
         },
-      }),
-    ]);
+        { transaction: tx },
+      );
+    });
   }
 }

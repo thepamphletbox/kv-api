@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, Transaction, Includeable } from 'sequelize';
 import { ageOn, Clock } from '../../common/clock';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { effectiveTone } from '../../domain/commentary';
 import {
@@ -18,24 +19,70 @@ import {
 import { AWARDS, QUICK_AWARDS_HINT } from '../../domain/vb-awards';
 import { dateStr } from '../me/presenters';
 import { loadVb, spOf, vbLiveBlock, vbRallyExtra } from './vb-live';
+import {
+  City,
+  CommentaryLine,
+  Competition,
+  Consent,
+  FixtureRound,
+  Follow,
+  Match,
+  MatchAward,
+  MatchConfirmation,
+  MatchGame,
+  MatchSetLineup,
+  MatchSide,
+  MatchSidePlayer,
+  PlaySession,
+  Player,
+  PlayerCareerStats,
+  RallyEvent,
+  RatingHistory,
+  SessionMember,
+  User,
+  VbMatchStats,
+} from '../../models';
 
-export const MATCH_INCLUDE = {
-  match_side_players: {
-    include: { players: true },
-    orderBy: [{ side_no: 'asc' as const }, { slot_no: 'asc' as const }],
+export const MATCH_INCLUDE: Includeable[] = [
+  {
+    model: MatchSidePlayer,
+    as: 'match_side_players',
+    separate: true,
+    include: [{ model: Player, as: 'players' }],
+    order: [
+      ['side_no', 'ASC'],
+      ['slot_no', 'ASC'],
+    ],
   },
-  match_games: { orderBy: { game_no: 'asc' as const } },
-  match_sides: true,
-  match_set_lineups: {
-    orderBy: [{ set_no: 'asc' as const }, { side_no: 'asc' as const }, { position: 'asc' as const }],
+  { model: MatchGame, as: 'match_games', separate: true, order: [['game_no', 'ASC']] },
+  { model: MatchSide, as: 'match_sides', separate: true },
+  {
+    model: MatchSetLineup,
+    as: 'match_set_lineups',
+    separate: true,
+    order: [
+      ['set_no', 'ASC'],
+      ['side_no', 'ASC'],
+      ['position', 'ASC'],
+    ],
   },
-  match_confirmations: true,
-  users_matches_scorer_user_idTousers: true,
-  competitions: { select: { name: true, venue_name: true, cities: { select: { name: true } } } },
-  fixtures_rounds: { select: { name: true } },
-  play_sessions: { select: { name: true, venue: true } },
-  users_matches_created_by_user_idTousers: { select: { cities: { select: { name: true } } } },
-};
+  { model: MatchConfirmation, as: 'match_confirmations', separate: true },
+  { model: User, as: 'scorer_user' },
+  {
+    model: Competition,
+    as: 'competitions',
+    attributes: ['name', 'venue_name'],
+    include: [{ model: City, as: 'cities', attributes: ['name'] }],
+  },
+  { model: FixtureRound, as: 'fixtures_rounds', attributes: ['name'] },
+  { model: PlaySession, as: 'play_sessions', attributes: ['name', 'venue'] },
+  {
+    model: User,
+    as: 'created_by_user',
+    attributes: ['id'],
+    include: [{ model: City, as: 'cities', attributes: ['name'] }],
+  },
+];
 export type MatchRow = any;
 export const DEADLINE_MS = 48 * 3_600_000;
 const maskPhone = (e164: string) => `+91 ${e164.replace(/^\+91/, '').slice(0, 2)}•••••${e164.slice(-3)}`;
@@ -46,12 +93,23 @@ const nameOf = (u: { name: string | null } | null) =>
 @Injectable()
 export class MatchViewService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(CommentaryLine) private readonly commentaryLineModel: typeof CommentaryLine,
+    @InjectModel(Consent) private readonly consentModel: typeof Consent,
+    @InjectModel(Follow) private readonly followModel: typeof Follow,
+    @InjectModel(Match) private readonly matchModel: typeof Match,
+    @InjectModel(MatchAward) private readonly matchAwardModel: typeof MatchAward,
+    @InjectModel(PlaySession) private readonly playSessionModel: typeof PlaySession,
+    @InjectModel(PlayerCareerStats) private readonly playerCareerStatsModel: typeof PlayerCareerStats,
+    @InjectModel(RallyEvent) private readonly rallyEventModel: typeof RallyEvent,
+    @InjectModel(RatingHistory) private readonly ratingHistoryModel: typeof RatingHistory,
+    @InjectModel(SessionMember) private readonly sessionMemberModel: typeof SessionMember,
+    @InjectModel(User) private readonly userModel: typeof User,
+    @InjectModel(VbMatchStats) private readonly vbMatchStatsModel: typeof VbMatchStats,
     private readonly clock: Clock,
   ) {}
 
-  async load(id: string, db: any = this.prisma): Promise<MatchRow> {
-    const m = await db.matches.findUnique({ where: { id }, include: MATCH_INCLUDE });
+  async load(id: string, db?: Transaction): Promise<MatchRow> {
+    const m = await this.matchModel.findOne({ where: { id }, include: MATCH_INCLUDE, transaction: db });
     if (!m) throw new AppError('NOT_FOUND', 'Match not found', 404);
     return m;
   }
@@ -84,7 +142,7 @@ export class MatchViewService {
     const s =
       session === undefined
         ? m.session_id
-          ? await this.prisma.play_sessions.findUnique({ where: { id: m.session_id } })
+          ? await this.playSessionModel.findOne({ where: { id: m.session_id } })
           : null
         : session;
     if (s && s.visibility === 'PRIVATE') v = 'PRIVATE';
@@ -106,15 +164,14 @@ export class MatchViewService {
     );
   }
   async canView(m: MatchRow, uid: string) {
-    const u = await this.prisma.users.findUnique({ where: { id: uid } });
+    const u = await this.userModel.findOne({ where: { id: uid } });
     if (this.isBase(m, uid, u?.phone_e164)) return true;
-    const s = m.session_id ? await this.prisma.play_sessions.findUnique({ where: { id: m.session_id } }) : null;
+    const s = m.session_id ? await this.playSessionModel.findOne({ where: { id: m.session_id } }) : null;
     const inSession =
       !!s &&
-      (s.creator_id === uid ||
-        !!(await this.prisma.session_members.count({ where: { session_id: s.id, user_id: uid } })));
+      (s.creator_id === uid || !!(await this.sessionMemberModel.count({ where: { session_id: s.id, user_id: uid } })));
     const sessionFollower =
-      !!s && !!(await this.prisma.follows.count({ where: { user_id: uid, target_type: 'SESSION', target_id: s.id } }));
+      !!s && !!(await this.followModel.count({ where: { user_id: uid, target_type: 'SESSION', target_id: s.id } }));
     if (m.status === 'SCHEDULED') return !!s && (s.visibility === 'PUBLIC' || inSession || sessionFollower); // queued matches: session people only
     if (inSession || (sessionFollower && m.visibility !== 'PRIVATE')) return true;
     const eff = await this.effectiveVisibility(m, s);
@@ -126,15 +183,15 @@ export class MatchViewService {
         .filter((x: any) => x.players && ageOn(dateStr(x.players.dob), this.clock.now()) >= 18)
         .map((x: any) => ({ target_type: 'USER', target_id: x.players.owner_user_id })),
     ].filter(Boolean) as any[];
-    return targets.length > 0 && (await this.prisma.follows.count({ where: { user_id: uid, OR: targets } })) > 0;
+    return targets.length > 0 && (await this.followModel.count({ where: { user_id: uid, [Op.or]: targets } })) > 0;
   }
 
   /** BR-24: owners see their own; minors show initials unless LEADERBOARD_PUBLIC consent */
   async publicSet(playerIds: string[]): Promise<Set<string>> {
     if (!playerIds.length) return new Set();
-    const cs = await this.prisma.consents.findMany({
-      where: { player_id: { in: playerIds }, type: 'LEADERBOARD_PUBLIC' },
-      orderBy: { created_at: 'desc' },
+    const cs = await this.consentModel.findAll({
+      where: { player_id: { [Op.in]: playerIds }, type: 'LEADERBOARD_PUBLIC' },
+      order: [['created_at', 'DESC']],
     });
     const seen = new Set<string>();
     const ok = new Set<string>();
@@ -157,12 +214,12 @@ export class MatchViewService {
   }
 
   async dto(m: MatchRow, viewerId: string, roles: string[] = []) {
-    const viewer = await this.prisma.users.findUnique({ where: { id: viewerId } });
+    const viewer = await this.userModel.findOne({ where: { id: viewerId } });
     const pids = m.match_side_players.map((s: any) => s.player_id).filter(Boolean) as string[];
     const [pub, career] = await Promise.all([
       this.publicSet(pids),
       pids.length
-        ? this.prisma.player_career_stats.findMany({ where: { player_id: { in: pids }, sport_code: m.sport_code } })
+        ? this.playerCareerStatsModel.findAll({ where: { player_id: { [Op.in]: pids }, sport_code: m.sport_code } })
         : [],
     ]);
     const creator = m.created_by_user_id === viewerId;
@@ -237,7 +294,7 @@ export class MatchViewService {
       : null;
     let ratingDeltas: any[] | undefined;
     if (m.status === 'CONFIRMED' && m.rated) {
-      const rh = await this.prisma.rating_history.findMany({ where: { match_id: m.id } });
+      const rh = await this.ratingHistoryModel.findAll({ where: { match_id: m.id } });
       ratingDeltas = rh.map((r) => ({
         playerId: r.player_id,
         before: Math.round(r.rating_before),
@@ -248,9 +305,9 @@ export class MatchViewService {
     void confirmedSides;
     const vbAwards =
       isVb && ['SUBMITTED', 'CONFIRMED'].includes(m.status) ? await this.vbAwards(m, viewerId, pub) : null;
-    const scorerUser = m.users_matches_scorer_user_idTousers;
+    const scorerUser = m.scorer_user;
     const pu = m.pending_scorer_user_id
-      ? await this.prisma.users.findUnique({ where: { id: m.pending_scorer_user_id } })
+      ? await this.userModel.findOne({ where: { id: m.pending_scorer_user_id } })
       : null;
     const pendingScorer = pu ? { userId: pu.id, displayName: nameOf(pu) } : null;
     const live = ['SCHEDULED', 'LIVE'].includes(m.status);
@@ -276,7 +333,7 @@ export class MatchViewService {
       sessionId: m.session_id,
       sessionName: m.play_sessions?.name ?? null,
       venueName: m.competitions?.venue_name ?? m.play_sessions?.venue ?? null,
-      cityName: m.competitions?.cities?.name ?? m.users_matches_created_by_user_idTousers?.cities?.name ?? null,
+      cityName: m.competitions?.cities?.name ?? m.created_by_user?.cities?.name ?? null,
       queuePos: m.queue_pos,
       pendingScorer,
       sportCode: m.sport_code,
@@ -343,8 +400,8 @@ export class MatchViewService {
   async vbAwards(m: MatchRow, viewerId: string, pub: Set<string>) {
     if (m.scoring_mode === 'QUICK') return { awards: [], awardsHint: QUICK_AWARDS_HINT };
     const [rows, stats] = await Promise.all([
-      this.prisma.match_awards.findMany({ where: { match_id: m.id } }),
-      this.prisma.vb_match_stats.findMany({ where: { match_id: m.id } }),
+      this.matchAwardModel.findAll({ where: { match_id: m.id } }),
+      this.vbMatchStatsModel.findAll({ where: { match_id: m.id } }),
     ]);
     const order = AWARDS as readonly string[];
     return {
@@ -409,11 +466,12 @@ export class MatchViewService {
   }
 
   /** MatchLive from the persisted non-undone rallies */
-  async liveDto(m: MatchRow, db: any = this.prisma) {
+  async liveDto(m: MatchRow, db?: Transaction) {
     if (m.sport_code === 'VOLLEYBALL') return this.vbLiveDto(m, db);
-    const rallies = await db.rally_events.findMany({
+    const rallies = await this.rallyEventModel.findAll({
       where: { match_id: m.id, undone_at: null },
-      orderBy: { seq: 'asc' },
+      order: [['seq', 'ASC']],
+      transaction: db,
     });
     const rules = this.rules(m);
     const layout = this.layout(m);
@@ -423,9 +481,10 @@ export class MatchViewService {
       layout,
     );
     const last = rallies[rallies.length - 1] ?? null;
-    const lastCommentary = await db.commentary_lines.findFirst({
+    const lastCommentary = await this.commentaryLineModel.findOne({
       where: { match_id: m.id, retracted_at: null },
-      orderBy: { seq: 'desc' },
+      order: [['seq', 'DESC']],
+      transaction: db,
     });
     const finished = ['SUBMITTED', 'CONFIRMED'].includes(m.status);
     const over = state.over || (finished && m.result_reason !== 'COMPLETED');
@@ -477,15 +536,16 @@ export class MatchViewService {
     };
   }
   /** volleyball: same MatchLive shape (sets as games), plus the `volleyball` block */
-  async vbLiveDto(m: MatchRow, db: any) {
+  async vbLiveDto(m: MatchRow, db?: Transaction) {
     const l = await loadVb(db, m);
     const st = l.replay.state;
     const now = this.clock.now();
     const last = l.rallies[l.rallies.length - 1] ?? null;
     const lastInfo = l.replay.infos[l.replay.infos.length - 1];
-    const lastCommentary = await db.commentary_lines.findFirst({
+    const lastCommentary = await this.commentaryLineModel.findOne({
       where: { match_id: m.id, retracted_at: null },
-      orderBy: { seq: 'desc' },
+      order: [['seq', 'DESC']],
+      transaction: db,
     });
     const finished = ['SUBMITTED', 'CONFIRMED'].includes(m.status);
     const over = st.over || (finished && m.result_reason !== 'COMPLETED');

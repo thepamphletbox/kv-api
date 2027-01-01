@@ -1,8 +1,32 @@
 import { execSync } from 'child_process';
 import { Client } from 'pg';
-import { PrismaClient } from '@prisma/client';
+import { Op, QueryTypes, fn, col } from 'sequelize';
 import { adminDatabaseUrl } from './support/env';
 import { DEMO_LOGINS, seedDemo } from '../seed/lib/demo';
+import {
+  Academy,
+  Assessment,
+  Attendance,
+  Batch,
+  City,
+  Coach,
+  CoachScore,
+  CoachSport,
+  Enrolment,
+  Invoice,
+  Payment,
+  Player,
+  PlayerRating,
+  Review,
+  Session,
+  Sport,
+  SportCityOverride,
+  User,
+  UserRole,
+  Venue,
+} from '../src/models';
+import { Sequelize } from 'sequelize-typescript';
+import { createSequelize } from '../src/config/database.config';
 
 /** Runs the whole demo seed against its own throw-away database so the shared test DB stays clean. */
 describe('seed:demo (PRD section 16, BE-29)', () => {
@@ -12,7 +36,7 @@ describe('seed:demo (PRD section 16, BE-29)', () => {
     u.pathname = `/${DB}`;
     return u.toString();
   })();
-  let prisma: PrismaClient;
+  let sequelize: Sequelize;
   let result: any;
   jest.setTimeout(240_000);
 
@@ -22,16 +46,16 @@ describe('seed:demo (PRD section 16, BE-29)', () => {
     await admin.query(`DROP DATABASE IF EXISTS ${DB} WITH (FORCE)`);
     await admin.query(`CREATE DATABASE ${DB}`);
     await admin.end();
-    execSync('npx prisma migrate deploy', {
+    execSync('node src/database/scripts/run-migrations.js', {
       stdio: 'pipe',
       env: { ...process.env, DATABASE_URL: url },
       cwd: process.cwd(),
     });
-    prisma = new PrismaClient({ datasourceUrl: url });
-    result = await seedDemo(prisma);
+    sequelize = createSequelize(url);
+    result = await seedDemo();
   });
   afterAll(async () => {
-    await prisma.$disconnect();
+    await sequelize.close();
     const admin = new Client({ connectionString: adminDatabaseUrl() });
     await admin.connect();
     await admin.query(`DROP DATABASE IF EXISTS ${DB} WITH (FORCE)`);
@@ -39,110 +63,173 @@ describe('seed:demo (PRD section 16, BE-29)', () => {
   });
 
   it("keeps every enrolment in the enrolled player's own city", async () => {
-    const es = await prisma.enrolments.findMany({ include: { players: true, batches: { include: { venues: true } } } });
+    const es = await Enrolment.findAll({
+      include: [
+        { model: Player, as: 'players' },
+        { model: Batch, as: 'batches', include: [{ model: Venue, as: 'venues' }] },
+      ],
+    });
     expect(es.filter((e) => e.batches.venues.city_id !== e.players.city_id)).toHaveLength(0);
   });
 
   it('creates the PRD volumes', async () => {
     expect(result.skipped).toBe(false);
-    expect(await prisma.cities.count()).toBe(3);
-    expect(await prisma.sports.count({ where: { enabled: true } })).toBe(10);
-    const freshCoach = {
-      OR: [{ users: { phone_e164: '+919000000005' } }, { academies: { name: 'Kochi Smash Academy' } }],
-    };
-    expect(await prisma.coaches.count({ where: { NOT: freshCoach } })).toBe(60);
-    for (const s of await prisma.sports.findMany())
-      expect(await prisma.coach_sports.count({ where: { sport_code: s.code, coaches: { NOT: freshCoach } } })).toBe(6);
-    expect(await prisma.coach_sports.count({ where: { status: 'VERIFIED' } })).toBeGreaterThan(40);
+    expect(await City.count()).toBe(3);
+    expect(await Sport.count({ where: { enabled: true } })).toBe(10);
+    // the volume counts leave out the fresh login and the academy demo
+    const extra = await Coach.findAll({
+      attributes: ['id'],
+      where: { [Op.or]: { '$users.phone_e164$': '+919000000005', '$academies.name$': 'Kochi Smash Academy' } },
+      include: [
+        { model: User, as: 'users', attributes: [] },
+        { model: Academy, as: 'academies', attributes: [] },
+      ],
+    });
+    const others = { [Op.notIn]: extra.map((c) => c.id) };
+    expect(await Coach.count({ where: { id: others } })).toBe(60);
+    for (const s of await Sport.findAll())
+      expect(
+        await CoachSport.count({
+          where: { sport_code: s.code, coach_id: others },
+        }),
+      ).toBe(6);
+    expect(await CoachSport.count({ where: { status: 'VERIFIED' } })).toBeGreaterThan(40);
     expect(
-      await prisma.coach_sports.count({ where: { status: { not: 'VERIFIED' }, coaches: { NOT: freshCoach } } }),
+      await CoachSport.count({
+        where: { status: { [Op.ne]: 'VERIFIED' }, coach_id: others },
+        include: [{ model: Coach, as: 'coaches', attributes: [] }],
+      }),
     ).toBeGreaterThan(0);
     expect(
-      await prisma.coaches.count({
-        where: { academy_id: { not: null }, academies: { name: { not: 'Kochi Smash Academy' } } },
+      await Coach.count({
+        where: { academy_id: { [Op.ne]: null }, '$academies.name$': { [Op.ne]: 'Kochi Smash Academy' } },
+        include: [{ model: Academy, as: 'academies', attributes: [] }],
       }),
     ).toBe(4);
     expect(
-      await prisma.batches.count({ where: { coaches: { NOT: { academies: { name: 'Kochi Smash Academy' } } } } }),
+      await Batch.count({
+        where: { '$coaches.academies.name$': { [Op.or]: [null, { [Op.ne]: 'Kochi Smash Academy' }] } },
+        include: [
+          {
+            model: Coach,
+            as: 'coaches',
+            attributes: [],
+            include: [{ model: Academy, as: 'academies', attributes: [] }],
+          },
+        ],
+      }),
     ).toBe(80);
     const freshPlayer = {
-      users: {
-        phone_e164: { notIn: ['+919000000004', ...[121, 122, 123, 124, 125, 126].map((n) => `+919000000${n}`)] },
+      '$users.phone_e164$': {
+        [Op.notIn]: ['+919000000004', ...[121, 122, 123, 124, 125, 126].map((n) => `+919000000${n}`)],
       },
     };
-    expect(await prisma.players.count({ where: freshPlayer })).toBe(300);
-    expect(await prisma.players.count({ where: { is_self: false } })).toBe(40);
-    expect(await prisma.venues.count({ where: { academies: { name: 'Kochi Smash Academy' } } })).toBe(2);
-    expect(await prisma.venues.count()).toBeGreaterThanOrEqual(25);
-    const kids = await prisma.players.groupBy({ by: ['owner_user_id'], where: { is_self: false }, _count: true });
-    expect(Math.max(...kids.map((k) => k._count))).toBeLessThanOrEqual(6); // BR-40 limit holds in the demo data too
-    expect(await prisma.sport_city_overrides.count({ where: { force_enabled: true } })).toBe(30); // every sport live in every city (BR-01)
+    expect(await Player.count({ where: freshPlayer, include: [{ model: User, as: 'users', attributes: [] }] })).toBe(
+      300,
+    );
+    expect(await Player.count({ where: { is_self: false } })).toBe(40);
+    expect(
+      await Venue.count({
+        where: { '$academies.name$': 'Kochi Smash Academy' },
+        include: [{ model: Academy, as: 'academies', attributes: [] }],
+      }),
+    ).toBe(2);
+    expect(await Venue.count()).toBeGreaterThanOrEqual(25);
+    const kids = (await Player.findAll({
+      attributes: ['owner_user_id', [fn('COUNT', col('*')), 'n']],
+      where: { is_self: false },
+      group: ['owner_user_id'],
+      raw: true,
+    })) as unknown as { n: number }[];
+    expect(Math.max(...kids.map((k) => k.n))).toBeLessThanOrEqual(6); // BR-40 limit holds in the demo data too
+    expect(await SportCityOverride.count({ where: { force_enabled: true } })).toBe(30); // every sport live in every city (BR-01)
   });
 
   it('has history: sessions, attendance, payments with invoices, reviews, assessments, scores', async () => {
-    const past = await prisma.sessions.count({ where: { status: 'COMPLETED' } });
+    const past = await Session.count({ where: { status: 'COMPLETED' } });
     expect(past).toBeGreaterThan(500);
-    expect(
-      await prisma.sessions.count({ where: { status: 'SCHEDULED', starts_at: { gt: new Date() } } }),
-    ).toBeGreaterThan(100);
-    expect(await prisma.attendance.count({ where: { status: 'PRESENT' } })).toBeGreaterThan(1000);
-    expect(await prisma.attendance.count({ where: { status: { in: ['ABSENT', 'EXCUSED'] } } })).toBeGreaterThan(50);
-    const pay = await prisma.payments.count({
-      where: { status: 'CAPTURED', coaches: { NOT: { academies: { name: 'Kochi Smash Academy' } } } },
+    expect(await Session.count({ where: { status: 'SCHEDULED', starts_at: { [Op.gt]: new Date() } } })).toBeGreaterThan(
+      100,
+    );
+    expect(await Attendance.count({ where: { status: 'PRESENT' } })).toBeGreaterThan(1000);
+    expect(await Attendance.count({ where: { status: { [Op.in]: ['ABSENT', 'EXCUSED'] } } })).toBeGreaterThan(50);
+    const pay = await Payment.count({
+      where: {
+        status: 'CAPTURED',
+        '$coaches.academies.name$': { [Op.or]: [null, { [Op.ne]: 'Kochi Smash Academy' }] },
+      },
+      include: [
+        { model: Coach, as: 'coaches', attributes: [], include: [{ model: Academy, as: 'academies', attributes: [] }] },
+      ],
     });
     expect(pay).toBeGreaterThan(200);
-    expect(await prisma.invoices.count()).toBe(pay);
+    expect(await Invoice.count()).toBe(pay);
     expect(
-      await prisma.payments.count({
-        where: { status: 'CAPTURED', coaches: { academies: { name: 'Kochi Smash Academy' } } },
+      await Payment.count({
+        where: { status: 'CAPTURED', '$coaches.academies.name$': 'Kochi Smash Academy' },
+        include: [
+          {
+            model: Coach,
+            as: 'coaches',
+            attributes: [],
+            include: [{ model: Academy, as: 'academies', attributes: [] }],
+          },
+        ],
       }),
     ).toBe(12);
-    expect(await prisma.reviews.count()).toBeGreaterThan(50);
-    expect(await prisma.assessments.count()).toBeGreaterThan(100);
-    expect(await prisma.coach_scores.count()).toBeGreaterThan(40);
-    expect(await prisma.player_ratings.count()).toBeGreaterThan(50);
-    const rating = await prisma.player_ratings.findMany({ select: { rating: true } });
+    expect(await Review.count()).toBeGreaterThan(50);
+    expect(await Assessment.count()).toBeGreaterThan(100);
+    expect(await CoachScore.count()).toBeGreaterThan(40);
+    expect(await PlayerRating.count()).toBeGreaterThan(50);
+    const rating = await PlayerRating.findAll({ attributes: ['rating'] });
     expect(rating.every((r) => r.rating != null && r.rating > 300 && r.rating < 1800)).toBe(true);
-    const scores = await prisma.coach_scores.findMany();
+    const scores = await CoachScore.findAll();
     expect(Math.max(...scores.map((s) => s.score))).toBeGreaterThan(Math.min(...scores.map((s) => s.score))); // realistic spread
-    expect(await prisma.enrolments.count({ where: { status: 'WAITLISTED' } })).toBeGreaterThan(0);
-    expect(await prisma.enrolments.count({ where: { status: 'RENEWAL_DUE' } })).toBeGreaterThan(0);
+    expect(await Enrolment.count({ where: { status: 'WAITLISTED' } })).toBeGreaterThan(0);
+    expect(await Enrolment.count({ where: { status: 'RENEWAL_DUE' } })).toBeGreaterThan(0);
     // seats never exceed capacity
-    const over = await prisma.$queryRaw<
-      { n: bigint }[]
-    >`SELECT COUNT(*)::bigint AS n FROM batches b WHERE b.capacity < (SELECT COUNT(*) FROM enrolments e WHERE e.batch_id = b.id AND e.status IN ('ACTIVE','RENEWAL_DUE','PENDING_PAYMENT','OFFERED'))`;
+    const over = await sequelize.query<{ n: bigint }>(
+      `SELECT COUNT(*)::bigint AS n FROM batches b WHERE b.capacity < (SELECT COUNT(*) FROM enrolments e WHERE e.batch_id = b.id AND e.status IN ('ACTIVE','RENEWAL_DUE','PENDING_PAYMENT','OFFERED'))`,
+      { type: QueryTypes.SELECT },
+    );
     expect(Number(over[0].n)).toBe(0);
   });
 
   it('demo logins and mock names are in place', async () => {
     for (const p of Object.values(DEMO_LOGINS))
-      expect(await prisma.users.findUnique({ where: { phone_e164: `+91${p}` } })).toBeTruthy();
-    const ravi = await prisma.coaches.findFirstOrThrow({
-      where: { users: { phone_e164: `+91${DEMO_LOGINS.coach}` } },
-      include: { coach_sports: true, batches: true },
+      expect(await User.findOne({ where: { phone_e164: `+91${p}` } })).toBeTruthy();
+    const ravi = await Coach.findOne({
+      where: { '$users.phone_e164$': `+91${DEMO_LOGINS.coach}` },
+      include: [
+        { model: CoachSport, as: 'coach_sports', separate: true },
+        { model: Batch, as: 'batches', separate: true },
+        { model: User, as: 'users', attributes: [] },
+      ],
+      rejectOnEmpty: true,
     });
     expect(ravi.display_name).toBe('Ravi Kumar');
     expect(ravi.coach_sports.map((c) => [c.sport_code, c.status])).toEqual([['VOLLEYBALL', 'VERIFIED']]);
     expect(ravi.batches.map((b) => b.title).sort()).toEqual(['Evening Advanced', 'Weekend Juniors']);
-    const parent = await prisma.users.findUniqueOrThrow({
+    const parent = await User.findOne({
       where: { phone_e164: `+91${DEMO_LOGINS.parent}` },
-      include: { players: true },
+      include: [{ model: Player, as: 'players', separate: true }],
+      rejectOnEmpty: true,
     });
     expect(parent.players.map((p) => p.first_name).sort()).toEqual(['Ananya', 'Kabir']);
     for (const n of ['Sneha', 'Arjun', 'Thomas'])
-      expect(await prisma.players.count({ where: { first_name: n } })).toBeGreaterThan(0);
-    expect(await prisma.coaches.count({ where: { display_name: 'Prakash K' } })).toBe(1);
+      expect(await Player.count({ where: { first_name: n } })).toBeGreaterThan(0);
+    expect(await Coach.count({ where: { display_name: 'Prakash K' } })).toBe(1);
     // the demo coach's evening batch is full with a waitlist, and the student is enrolled
     const eve = ravi.batches.find((b) => b.title === 'Evening Advanced')!;
-    expect(await prisma.enrolments.count({ where: { batch_id: eve.id, status: 'ACTIVE' } })).toBe(12);
-    expect(await prisma.enrolments.count({ where: { batch_id: eve.id, status: 'WAITLISTED' } })).toBe(3);
-    expect(await prisma.user_roles.count({ where: { role: 'PLATFORM_ADMIN' } })).toBe(1);
+    expect(await Enrolment.count({ where: { batch_id: eve.id, status: 'ACTIVE' } })).toBe(12);
+    expect(await Enrolment.count({ where: { batch_id: eve.id, status: 'WAITLISTED' } })).toBe(3);
+    expect(await UserRole.count({ where: { role: 'PLATFORM_ADMIN' } })).toBe(1);
   });
 
   it('is safe to run twice', async () => {
-    const before = await prisma.users.count();
-    const again = await seedDemo(prisma);
+    const before = await User.count();
+    const again = await seedDemo();
     expect(again.skipped).toBe(true);
-    expect(await prisma.users.count()).toBe(before);
+    expect(await User.count()).toBe(before);
   });
 });

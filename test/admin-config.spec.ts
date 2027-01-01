@@ -1,5 +1,6 @@
 import { createTestApp, login, makeAdmin, TestCtx } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
+import { AuditLog, Sport, SportSkill } from '../src/models';
 
 describe('admin sports and config (US-ADMIN-04, BE-16b)', () => {
   let ctx: TestCtx;
@@ -23,9 +24,9 @@ describe('admin sports and config (US-ADMIN-04, BE-16b)', () => {
         (c: any) => c.key === 'ENROLMENT_HOLD_MINUTES',
       );
       expect(again).toMatchObject({ value: 12, updatedBy: admin.userId });
-      const audit = await ctx.prisma.audit_log.findFirst({
+      const audit = await AuditLog.findOne({
         where: { action: 'CONFIG_UPDATED', entity_id: 'ENROLMENT_HOLD_MINUTES' },
-        orderBy: { id: 'desc' },
+        order: [['id', 'DESC']],
       });
       expect(audit?.after).toBe(12);
       expect(audit?.actor_user_id).toBe(admin.userId);
@@ -81,7 +82,7 @@ describe('admin sports and config (US-ADMIN-04, BE-16b)', () => {
       .expect(200);
     expect(r2.body).toMatchObject({ name: 'Renamed', enabled: false });
     expect(r2.body.skills).toHaveLength(1);
-    expect(await ctx.prisma.sport_skills.count({ where: { sport_code: code, active: false } })).toBe(1);
+    expect(await SportSkill.count({ where: { sport_code: code, active: false } })).toBe(1);
     expect((await ctx.http().get('/v1/sports').set(admin.auth)).body.some((s: any) => s.code === code)).toBe(false); // disabled sports are hidden
     expectProblem(
       await ctx
@@ -171,9 +172,7 @@ describe('admin sports and config (US-ADMIN-04, BE-16b)', () => {
       400,
       'VALIDATION_FAILED',
     );
-    await ctx.prisma.sports.update({ where: { code }, data: { enabled: false } }); // keep the shared catalogue at the seeded sports
-    expect(
-      await ctx.prisma.audit_log.count({ where: { action: 'SPORT_CITY_OVERRIDE', entity_id: `${code}:${city}` } }),
-    ).toBe(2);
+    await Sport.update({ enabled: false }, { where: { code } }); // keep the shared catalogue at the seeded sports
+    expect(await AuditLog.count({ where: { action: 'SPORT_CITY_OVERRIDE', entity_id: `${code}:${city}` } })).toBe(2);
   });
 });

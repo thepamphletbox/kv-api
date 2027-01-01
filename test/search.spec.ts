@@ -1,13 +1,26 @@
 import { batchBody, createTestApp, istInstant, login, makeVenueCoach, TestCtx, verifyCoach } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
 import { cityId } from '../seed/lib/ref';
+import {
+  Batch,
+  Booking,
+  Coach,
+  CoachScore,
+  Credential,
+  Enrolment,
+  Favourite,
+  Player,
+  Review,
+  SportCityOverride,
+  User,
+} from '../src/models';
 
 describe('discovery: coach search (BR-55, BR-01) and public profile (US-DISC-01, US-COACH-04)', () => {
   let ctx: TestCtx;
   beforeAll(async () => {
     ctx = await createTestApp();
     // park venues left by earlier runs far away so the random test spots stay isolated
-    await ctx.prisma.$executeRaw`UPDATE venues SET lat = 0, lng = 0 WHERE lat >= 20`;
+    await ctx.sequelize.query('UPDATE venues SET lat = 0, lng = 0 WHERE lat >= 20');
   });
   afterAll(async () => {
     await ctx.app.close();
@@ -35,19 +48,17 @@ describe('discovery: coach search (BR-55, BR-01) and public profile (US-DISC-01,
           .expect(201)
       ).body;
     if (o.score != null)
-      await ctx.prisma.coach_scores.create({
-        data: {
-          coach_id: c.coachId,
-          sport_code: 'VOLLEYBALL',
-          score: o.score,
-          r_reviews: 0.5,
-          r_retention: 0.5,
-          r_improvement: 0.5,
-          r_verification: 1,
-          r_responsiveness: 0.5,
-          review_count: 0,
-          active_students: 0,
-        },
+      await CoachScore.create({
+        coach_id: c.coachId,
+        sport_code: 'VOLLEYBALL',
+        score: o.score,
+        r_reviews: 0.5,
+        r_retention: 0.5,
+        r_improvement: 0.5,
+        r_verification: 1,
+        r_responsiveness: 0.5,
+        review_count: 0,
+        active_students: 0,
       });
     return { ...c, batch };
   }
@@ -139,39 +150,33 @@ describe('discovery: coach search (BR-55, BR-01) and public profile (US-DISC-01,
     expect(await q({ q: 'alpha' })).toEqual([adv.coachId]);
     expect(await q({ q: 'nobody' })).toEqual([]);
     // rating filter from published reviews only
-    const p = await ctx.prisma.players.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
-        owner_user_id: adv.userId,
-        is_self: true,
-        first_name: 'R',
-        last_name: 'V',
-        dob: new Date('1990-01-01'),
-        gender: 'MALE',
-      },
+    const p = await Player.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
+      owner_user_id: adv.userId,
+      is_self: true,
+      first_name: 'R',
+      last_name: 'V',
+      dob: new Date('1990-01-01'),
+      gender: 'MALE',
     });
-    const enrol = await ctx.prisma.enrolments.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-11) + '2',
-        batch_id: beg.batch.id,
-        player_id: p.id,
-        enrolled_by_user_id: adv.userId,
-        status: 'ACTIVE',
-        plan: 'MONTHLY',
-      },
+    const enrol = await Enrolment.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-11) + '2',
+      batch_id: beg.batch.id,
+      player_id: p.id,
+      enrolled_by_user_id: adv.userId,
+      status: 'ACTIVE',
+      plan: 'MONTHLY',
     });
-    await ctx.prisma.reviews.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-11) + '3',
-        coach_id: beg.coachId,
-        sport_code: 'VOLLEYBALL',
-        player_id: p.id,
-        author_user_id: adv.userId,
-        enrolment_id: enrol.id,
-        stars: 5,
-        tags: ['PUNCTUAL'],
-        editable_until: new Date(Date.now() + 86_400_000),
-      },
+    await Review.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-11) + '3',
+      coach_id: beg.coachId,
+      sport_code: 'VOLLEYBALL',
+      player_id: p.id,
+      author_user_id: adv.userId,
+      enrolment_id: enrol.id,
+      stars: 5,
+      tags: ['PUNCTUAL'],
+      editable_until: new Date(Date.now() + 86_400_000),
     });
     expect(await q({ minRating: 4 })).toEqual([beg.coachId]);
     const card = (await search(v, g).expect(200)).body.items.find((i: any) => i.coachId === beg.coachId);
@@ -207,26 +212,22 @@ describe('discovery: coach search (BR-55, BR-01) and public profile (US-DISC-01,
         pricePaise: 60000,
       })
       .expect(201);
-    const p = await ctx.prisma.players.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
-        owner_user_id: full.userId,
-        is_self: true,
-        first_name: 'F',
-        last_name: 'F',
-        dob: new Date('1990-01-01'),
-        gender: 'FEMALE',
-      },
+    const p = await Player.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
+      owner_user_id: full.userId,
+      is_self: true,
+      first_name: 'F',
+      last_name: 'F',
+      dob: new Date('1990-01-01'),
+      gender: 'FEMALE',
     });
-    await ctx.prisma.enrolments.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-11) + '4',
-        batch_id: full.batch.id,
-        player_id: p.id,
-        enrolled_by_user_id: full.userId,
-        status: 'ACTIVE',
-        plan: 'MONTHLY',
-      },
+    await Enrolment.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-11) + '4',
+      batch_id: full.batch.id,
+      player_id: p.id,
+      enrolled_by_user_id: full.userId,
+      status: 'ACTIVE',
+      plan: 'MONTHLY',
     });
     const all = (await search(v, g).expect(200)).body.items;
     const f = all.find((i: any) => i.coachId === full.coachId);
@@ -277,20 +278,17 @@ describe('discovery: coach search (BR-55, BR-01) and public profile (US-DISC-01,
     const pune = { lat: 18.5204 + (Math.random() - 0.5) * 0.24, lng: 73.8567 + (Math.random() - 0.5) * 0.24 }; // wide jitter: earlier runs leave coaches in the shared test DB
     const v = await login(ctx);
     const c = await coachAt(pune, 'Pune Pia');
-    await ctx.prisma.sport_city_overrides.deleteMany({ where: { sport_code: 'VOLLEYBALL', city_id: cityId('Pune') } });
+    await SportCityOverride.destroy({ where: { sport_code: 'VOLLEYBALL', city_id: cityId('Pune') } });
     expect(ids(await search(v, pune).expect(200))).not.toContain(c.coachId);
     expect((await search(v, pune).expect(200)).body.items).toEqual([]);
-    await ctx.prisma.sport_city_overrides.upsert({
-      where: { sport_code_city_id: { sport_code: 'VOLLEYBALL', city_id: cityId('Pune') } },
-      update: { force_enabled: true },
-      create: { sport_code: 'VOLLEYBALL', city_id: cityId('Pune'), force_enabled: true },
+    await SportCityOverride.bulkCreate([{ sport_code: 'VOLLEYBALL', city_id: cityId('Pune'), force_enabled: true }], {
+      updateOnDuplicate: ['force_enabled'],
+      conflictAttributes: ['sport_code', 'city_id'],
     });
     try {
       expect(ids(await search(v, pune, { radiusKm: 2 }).expect(200))).toContain(c.coachId);
     } finally {
-      await ctx.prisma.sport_city_overrides.deleteMany({
-        where: { sport_code: 'VOLLEYBALL', city_id: cityId('Pune') },
-      });
+      await SportCityOverride.destroy({ where: { sport_code: 'VOLLEYBALL', city_id: cityId('Pune') } });
     }
   });
 
@@ -298,33 +296,29 @@ describe('discovery: coach search (BR-55, BR-01) and public profile (US-DISC-01,
     const g = spot();
     const v = await login(ctx);
     const c = await coachAt(g, 'Ravi Kumar', { score: 862 });
-    await ctx.prisma.coaches.update({
-      where: { id: c.coachId },
-      data: {
+    await Coach.update(
+      {
         police_verified: true,
         bio: 'Setter specialist with a decade of coaching.',
         languages: ['English', 'Malayalam'],
       },
+      { where: { id: c.coachId } },
+    );
+    await Credential.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
+      coach_id: c.coachId,
+      sport_code: 'VOLLEYBALL',
+      type: 'NIS',
+      file_key: 'credential/x.pdf',
+      verified: true,
     });
-    await ctx.prisma.credentials.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
-        coach_id: c.coachId,
-        sport_code: 'VOLLEYBALL',
-        type: 'NIS',
-        file_key: 'credential/x.pdf',
-        verified: true,
-      },
-    });
-    await ctx.prisma.credentials.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-11) + '5',
-        coach_id: c.coachId,
-        sport_code: 'VOLLEYBALL',
-        type: 'FIRST_AID',
-        file_key: 'credential/y.pdf',
-        verified: false,
-      },
+    await Credential.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-11) + '5',
+      coach_id: c.coachId,
+      sport_code: 'VOLLEYBALL',
+      type: 'FIRST_AID',
+      file_key: 'credential/y.pdf',
+      verified: false,
     });
     await ctx
       .http()
@@ -363,8 +357,8 @@ describe('discovery: coach search (BR-55, BR-01) and public profile (US-DISC-01,
     });
     expect(res.body.venues).toHaveLength(1);
     // favourite + trial used flags for the caller
-    const u = await ctx.prisma.users.findUniqueOrThrow({ where: { phone_e164: `+91${v.phone}` } });
-    await ctx.prisma.favourites.create({ data: { user_id: u.id, coach_id: c.coachId } });
+    const u = await User.findOne({ where: { phone_e164: `+91${v.phone}` }, rejectOnEmpty: true });
+    await Favourite.create({ user_id: u.id, coach_id: c.coachId });
     const me = await ctx
       .http()
       .post('/v1/me/roles')
@@ -403,7 +397,7 @@ describe('discovery: coach search (BR-55, BR-01) and public profile (US-DISC-01,
     const city = (await ctx.http().get('/v1/cities')).body.find((x: any) => x.name === 'Bengaluru').id;
     const hi = await coachAt(spot(), 'Hi Score', { score: 900 });
     const lo = await coachAt(spot(), 'Lo Score', { score: 800 });
-    for (const c of [hi, lo]) await ctx.prisma.users.update({ where: { id: c.userId }, data: { city_id: city } });
+    for (const c of [hi, lo]) await User.update({ city_id: city }, { where: { id: c.userId } });
     const rank = async (c: any) =>
       (await ctx.http().get(`/v1/coaches/${c.coachId}`).set(v.auth).expect(200)).body.sports[0].cityRank as number;
     const rh = await rank(hi);
@@ -472,92 +466,78 @@ describe('discovery: coach search (BR-55, BR-01) and public profile (US-DISC-01,
       'VALIDATION_FAILED',
     );
     // reviews: published only, newest first, cursor
-    const p = await ctx.prisma.players.create({
-      data: {
-        id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
-        owner_user_id: c.userId,
-        is_self: true,
-        first_name: 'Ananya',
-        last_name: 'Sharma',
-        dob: new Date('2012-01-01'),
-        gender: 'FEMALE',
-      },
+    const p = await Player.create({
+      id: '0190a000-0000-7000-8000-' + String(Date.now()).slice(-12),
+      owner_user_id: c.userId,
+      is_self: true,
+      first_name: 'Ananya',
+      last_name: 'Sharma',
+      dob: new Date('2012-01-01'),
+      gender: 'FEMALE',
     });
     const mk = async (i: number, status: 'PUBLISHED' | 'HIDDEN') => {
-      const b = await ctx.prisma.bookings
-        .create({
-          data: {
-            id: `0190a000-0000-7000-8000-${String(Date.now()).slice(-9)}${String(i).padStart(3, '0')}`,
-            type: 'TRIAL',
-            player_id: p.id,
-            booked_by_user_id: c.userId,
-            coach_id: c.coachId,
-            sport_code: 'VOLLEYBALL',
-            slot_id: slots.body[0].id,
-            status: 'COMPLETED',
-          },
-        })
-        .catch(() => null);
+      const b = await Booking.create({
+        id: `0190a000-0000-7000-8000-${String(Date.now()).slice(-9)}${String(i).padStart(3, '0')}`,
+        type: 'TRIAL',
+        player_id: p.id,
+        booked_by_user_id: c.userId,
+        coach_id: c.coachId,
+        sport_code: 'VOLLEYBALL',
+        slot_id: slots.body[0].id,
+        status: 'COMPLETED',
+      }).catch(() => null);
       void b;
-      await ctx.prisma.reviews.create({
-        data: {
-          id: `0190a000-0000-7000-8001-${String(Date.now()).slice(-9)}${String(i).padStart(3, '0')}`,
-          coach_id: c.coachId,
-          sport_code: 'VOLLEYBALL',
-          player_id: p.id,
-          author_user_id: c.userId,
-          booking_id: b?.id ?? null,
-          enrolment_id: b ? null : undefined,
-          stars: 5 - i,
-          tags: ['PUNCTUAL'],
-          body: `Review ${i}`,
-          status,
-          created_at: new Date(Date.now() - i * 60_000),
-          editable_until: new Date(Date.now() + 86_400_000),
-        },
+      await Review.create({
+        id: `0190a000-0000-7000-8001-${String(Date.now()).slice(-9)}${String(i).padStart(3, '0')}`,
+        coach_id: c.coachId,
+        sport_code: 'VOLLEYBALL',
+        player_id: p.id,
+        author_user_id: c.userId,
+        booking_id: b?.id ?? null,
+        enrolment_id: b ? null : undefined,
+        stars: 5 - i,
+        tags: ['PUNCTUAL'],
+        body: `Review ${i}`,
+        status,
+        created_at: new Date(Date.now() - i * 60_000),
+        editable_until: new Date(Date.now() + 86_400_000),
       });
     };
     void mk;
     // reviews need a booking or enrolment each; build them through enrolments in separate batches for brevity
     const e = [] as string[];
     for (let i = 0; i < 3; i++) {
-      const bt = await ctx.prisma.batches.findFirstOrThrow({ where: { coach_id: c.coachId, status: 'ACTIVE' } });
-      const pl = await ctx.prisma.players.create({
-        data: {
-          id: `0190a000-0000-7000-8002-${String(Date.now()).slice(-9)}${String(i).padStart(3, '0')}`,
-          owner_user_id: c.userId,
-          is_self: false,
-          first_name: `Kid${i}`,
-          last_name: 'Z',
-          dob: new Date('2012-01-01'),
-          gender: 'FEMALE',
-        },
+      const bt = await Batch.findOne({ where: { coach_id: c.coachId, status: 'ACTIVE' }, rejectOnEmpty: true });
+      const pl = await Player.create({
+        id: `0190a000-0000-7000-8002-${String(Date.now()).slice(-9)}${String(i).padStart(3, '0')}`,
+        owner_user_id: c.userId,
+        is_self: false,
+        first_name: `Kid${i}`,
+        last_name: 'Z',
+        dob: new Date('2012-01-01'),
+        gender: 'FEMALE',
       });
-      const en = await ctx.prisma.enrolments.create({
-        data: {
-          id: `0190a000-0000-7000-8003-${String(Date.now()).slice(-9)}${String(i).padStart(3, '0')}`,
-          batch_id: bt.id,
-          player_id: pl.id,
-          enrolled_by_user_id: c.userId,
-          status: 'ACTIVE',
-          plan: 'MONTHLY',
-        },
+      const en = await Enrolment.create({
+        id: `0190a000-0000-7000-8003-${String(Date.now()).slice(-9)}${String(i).padStart(3, '0')}`,
+        batch_id: bt.id,
+        player_id: pl.id,
+        enrolled_by_user_id: c.userId,
+        status: 'ACTIVE',
+        plan: 'MONTHLY',
       });
-      await ctx.prisma.reviews.create({
-        data: {
-          id: `0190a000-0000-7000-8004-${String(Date.now()).slice(-9)}${String(i).padStart(3, '0')}`,
-          coach_id: c.coachId,
-          sport_code: 'VOLLEYBALL',
-          player_id: pl.id,
-          author_user_id: c.userId,
-          enrolment_id: en.id,
-          stars: 5 - i,
-          tags: ['PUNCTUAL', 'SAFE'],
-          body: `Review ${i}`,
-          status: i === 2 ? 'HIDDEN' : 'PUBLISHED',
-          created_at: new Date(Date.now() - i * 60_000),
-          editable_until: new Date(Date.now() + 86_400_000),
-        },
+      await Review.create({
+        id: `0190a000-0000-7000-8004-${String(Date.now()).slice(-9)}${String(i).padStart(3, '0')}`,
+        coach_id: c.coachId,
+        sport_code: 'VOLLEYBALL',
+        player_id: pl.id,
+        author_user_id: c.userId,
+        enrolment_id: en.id,
+        stars: 5 - i,
+        tags: ['PUNCTUAL', 'SAFE'],
+        body: `Review ${i}`,
+        status: i === 2 ? 'HIDDEN' : 'PUBLISHED',
+        created_at: new Date(Date.now() - i * 60_000),
+        editable_until: new Date(Date.now() + 86_400_000),
       });
       e.push(en.id);
     }

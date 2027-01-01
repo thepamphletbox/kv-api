@@ -17,15 +17,16 @@ kv-api is at parity with or ahead of pb-api on runtime, framework and tooling ve
 | Deployment runbook | None | `docs/deployment-prod.md` | Missing |
 | UPI AutoPay and KYC | Cashfree is live for orders, refunds, penny-drop and payouts; UPI AutoPay needs the in-app mandate authorisation; KYC (OQ-3) is mock | No AutoPay; no KYC provider | kv-api ahead on scope, AutoPay pending |
 | Database metrics | No connection-pool metrics | Pool metrics over OTLP | Behind |
-| Migration rollback | Forward-only (Prisma) | Down-migrations with rollback scripts | Behind |
+| Database access | Sequelize 6, sequelize-typescript | Same | Level |
+| Migration rollback | `migration:revert` (local only); the starting migration can't be undone | Down-migrations with rollback scripts | Level |
 
 ## Recommendations
 
 Ordered by risk to a production launch.
 
-1. **Choose the production target and add a deploy job.** Add it after `publish-image` in `ci.yml`, with an approval gate and OIDC, as pb-api does. The job runs `./node_modules/.bin/prisma migrate deploy` from the new image, then replaces the API and worker containers. Add infrastructure to `pb-terraform` or a new whistleup-terraform, and write the deployment runbook.
-2. **Add Prisma connection-pool metrics**, with production dashboards and alerts.
-3. **Smaller items.** Add ESLint import rules and a TypeScript 7 native type-check as pb-api has. UPI AutoPay on Cashfree Subscriptions needs kv-app's mandate authorisation screen; KYC waits on OQ-3. Prisma migrations stay forward-only by design: undo with a new migration.
+1. **Choose the production target and add a deploy job.** Add it after `publish-image` in `ci.yml`, with an approval gate and OIDC, as pb-api does. The job runs `node src/database/scripts/run-migrations.js` from the new image, then replaces the API and worker containers. Add infrastructure to `pb-terraform` or a new whistleup-terraform, and write the deployment runbook.
+2. **Add database connection-pool metrics**, with production dashboards and alerts.
+3. **Smaller items.** Add ESLint import rules and a TypeScript 7 native type-check as pb-api has. UPI AutoPay on Cashfree Subscriptions needs kv-app's mandate authorisation screen; KYC waits on OQ-3.
 
 ## Open questions
 

@@ -4,7 +4,7 @@
  *
  * Started by `start-api.ts` / `start-worker.ts`, which must be the first
  * import of `main.ts` / `worker.ts`: auto-instrumentation only patches
- * modules (http, express, ioredis, Prisma) loaded after it starts.
+ * modules (http, express, ioredis, pg) loaded after it starts.
  *
  * Configured by the standard OpenTelemetry environment variables:
  * - OTEL_EXPORTER_OTLP_ENDPOINT   e.g. http://lgtm:4318 or the Grafana Cloud OTLP gateway
@@ -19,7 +19,8 @@
  * Nothing starts unless an OTLP endpoint or an exporter is set, so tests and
  * local runs without one never try to export.
  *
- * Personal data: Prisma spans carry parameterised SQL ($1, never values);
+ * Personal data: Postgres spans carry the SQL with its values replaced by `?`
+ * (Sequelize writes most values into the SQL text);
  * Redis spans carry the command name only (keys hold phone numbers); URLs on
  * HTTP spans have invite tokens, signatures and phone numbers redacted.
  */
@@ -38,12 +39,13 @@ import {
   type SpanProcessor,
 } from '@opentelemetry/sdk-trace';
 import {
+  ATTR_DB_QUERY_TEXT,
   ATTR_SERVICE_NAME,
   ATTR_SERVICE_VERSION,
   ATTR_URL_PATH,
   ATTR_URL_QUERY,
 } from '@opentelemetry/semantic-conventions';
-import { PrismaInstrumentation } from '@prisma/instrumentation';
+import { stripSqlLiterals } from '../common/sql-redact';
 import { RedactingSpanProcessor, redactPath, redactUrl, redisStatement, SENSITIVE_QUERY_PARAMS } from './redact';
 
 /** Load balancer and container health checks hit this every few seconds */
@@ -152,9 +154,14 @@ export function startTelemetry(defaultServiceName: string): NodeSDK | undefined 
           // BullMQ polls Redis constantly; only trace Redis calls made inside a request or job
           requireParentSpan: true,
         },
+        '@opentelemetry/instrumentation-pg': {
+          // Never the query's values (the default, kept explicit)
+          enhancedDatabaseReporting: false,
+          requestHook: (span, { query }) => {
+            if (query.text) span.setAttribute(ATTR_DB_QUERY_TEXT, stripSqlLiterals(query.text));
+          },
+        },
       }),
-      // Prisma query spans (prisma:client:operation, prisma:engine:db_query)
-      new PrismaInstrumentation(),
     ],
   });
 

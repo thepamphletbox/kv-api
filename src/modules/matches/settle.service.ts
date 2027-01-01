@@ -1,9 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, QueryTypes, Transaction, literal } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { deriveStats, replay, Side } from '../../domain/match-rules';
@@ -14,6 +16,18 @@ import { rateMatch, START_RATING } from '../../domain/match-rating';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CompetitionsService } from './competitions.service';
 import { DEADLINE_MS, MatchViewService } from './match-view.service';
+import {
+  LeaderboardSnapshot,
+  Match,
+  MatchAward,
+  MatchConfirmation,
+  MatchGame,
+  PlayerCareerStats,
+  PlayerMatchStats,
+  RallyEvent,
+  RatingHistory,
+  VbMatchStats,
+} from '../../models';
 
 const submitSchema = z.object({
   resultReason: z.enum(['COMPLETED', 'RETIREMENT', 'WALKOVER']).default('COMPLETED'),
@@ -28,15 +42,29 @@ const resolveSchema = z.object({ action: z.enum(['CONFIRM', 'VOID']), note: z.st
 @Injectable()
 export class SettleService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(LeaderboardSnapshot) private readonly leaderboardSnapshotModel: typeof LeaderboardSnapshot,
+    @InjectModel(Match) private readonly matchModel: typeof Match,
+    @InjectModel(MatchAward) private readonly matchAwardModel: typeof MatchAward,
+    @InjectModel(MatchConfirmation) private readonly matchConfirmationModel: typeof MatchConfirmation,
+    @InjectModel(MatchGame) private readonly matchGameModel: typeof MatchGame,
+    @InjectModel(PlayerCareerStats) private readonly playerCareerStatsModel: typeof PlayerCareerStats,
+    @InjectModel(PlayerMatchStats) private readonly playerMatchStatsModel: typeof PlayerMatchStats,
+    @InjectModel(RallyEvent) private readonly rallyEventModel: typeof RallyEvent,
+    @InjectModel(RatingHistory) private readonly ratingHistoryModel: typeof RatingHistory,
+    @InjectModel(VbMatchStats) private readonly vbMatchStatsModel: typeof VbMatchStats,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly view: MatchViewService,
     private readonly notifications: NotificationsService,
     private readonly competitions: CompetitionsService,
   ) {}
 
-  private async lock(tx: any, id: string) {
-    await tx.$queryRaw`SELECT id FROM matches WHERE id = ${id}::uuid FOR UPDATE`;
+  private async lock(tx: Transaction, id: string) {
+    await this.sequelize.query('SELECT id FROM matches WHERE id = $1::uuid FOR UPDATE', {
+      bind: [id],
+      type: QueryTypes.SELECT,
+      transaction: tx,
+    });
   }
   private notify(userId: string, event: string, title: string, body: string, matchId: string, key: string) {
     return this.notifications
@@ -61,21 +89,22 @@ export class SettleService {
   }
 
   /** the volleyball replay shaped like the badminton state the submit code reads */
-  private async vbState(tx: any, m: any) {
+  private async vbState(tx: Transaction, m: any) {
     const st = (await loadVb(tx, m)).replay.state;
     return { over: st.over, winner: st.winner, sets: st.sets };
   }
 
   async submit(user: AuthUser, id: string, raw: unknown) {
     const b = parse(submitSchema, raw);
-    await this.prisma.$transaction(async (tx) => {
+    await this.sequelize.transaction(async (tx) => {
       await this.lock(tx, id);
       const m = await this.view.load(id, tx);
       if (!this.view.canScore(m, user.id))
         throw new AppError('FORBIDDEN', 'Only the scorer can submit this match', 403);
-      const rallies = await tx.rally_events.findMany({
+      const rallies = await this.rallyEventModel.findAll({
         where: { match_id: id, undone_at: null },
-        orderBy: { seq: 'asc' },
+        order: [['seq', 'ASC']],
+        transaction: tx,
       });
       const layout = this.view.layout(m);
       const isVb = m.sport_code === 'VOLLEYBALL';
@@ -141,17 +170,20 @@ export class SettleService {
           )[0]?.playerId ?? null;
       const now = this.clock.now();
       const gamesWon = (s: Side) => (isVb ? state.sets : state.games).filter((g: any) => g.winnerSide === s).length;
-      await tx.player_match_stats.deleteMany({ where: { match_id: id } });
+      await this.playerMatchStatsModel.destroy({ where: { match_id: id }, transaction: tx });
       if (vbd) {
-        await tx.vb_match_stats.deleteMany({ where: { match_id: id } });
-        await tx.match_awards.deleteMany({ where: { match_id: id } });
-        await tx.player_match_stats.createMany({ data: vbd.pms });
-        if (vbd.vbRows.length) await tx.vb_match_stats.createMany({ data: vbd.vbRows });
+        await this.vbMatchStatsModel.destroy({ where: { match_id: id }, transaction: tx });
+        await this.matchAwardModel.destroy({ where: { match_id: id }, transaction: tx });
+        await this.playerMatchStatsModel.bulkCreate(vbd.pms, { transaction: tx });
+        if (vbd.vbRows.length) await this.vbMatchStatsModel.bulkCreate(vbd.vbRows, { transaction: tx });
         if (vbd.awards.length)
-          await tx.match_awards.createMany({ data: vbd.awards.map((a) => ({ ...a, created_at: now })) });
+          await this.matchAwardModel.bulkCreate(
+            vbd.awards.map((a) => ({ ...a, created_at: now })),
+            { transaction: tx },
+          );
       }
-      await tx.player_match_stats.createMany({
-        data: stats.map((s) => ({
+      await this.playerMatchStatsModel.bulkCreate(
+        stats.map((s) => ({
           match_id: id,
           player_id: s.playerId,
           side_no: s.sideNo,
@@ -167,10 +199,10 @@ export class SettleService {
           service_faults: s.serviceFaults,
           longest_streak: s.longestStreak,
         })),
-      });
-      await tx.matches.update({
-        where: { id },
-        data: {
+        { transaction: tx },
+      );
+      await this.matchModel.update(
+        {
           status: 'SUBMITTED',
           submitted_at: now,
           submitted_by_user_id: user.id,
@@ -180,15 +212,16 @@ export class SettleService {
           player_of_match_id: pom,
           ended_at: m.ended_at ?? now,
           updated_at: now,
-          rally_version: { increment: 1 },
+          rally_version: literal('rally_version + 1'),
         },
-      });
+        { where: { id }, transaction: tx },
+      );
       // self-scored: the submitter's side is implicitly confirmed (the other side confirms)
       if (!m.scorer_user_id) {
         const mine = this.view.ownerOf(m, user.id)[0];
         if (mine)
-          await tx.match_confirmations.create({
-            data: {
+          await this.matchConfirmationModel.create(
+            {
               id: newId(),
               match_id: id,
               side_no: mine.side_no,
@@ -196,7 +229,8 @@ export class SettleService {
               player_id: mine.player_id,
               decision: 'CONFIRM',
             },
-          });
+            { transaction: tx },
+          );
       }
     });
     const m = await this.view.load(id);
@@ -213,7 +247,7 @@ export class SettleService {
   }
 
   async confirm(user: AuthUser, id: string) {
-    await this.prisma.$transaction(async (tx) => {
+    await this.sequelize.transaction(async (tx) => {
       await this.lock(tx, id);
       const m = await this.view.load(id, tx);
       if (m.status !== 'SUBMITTED') throw new AppError('CONFLICT', 'The match is not waiting for confirmation', 409);
@@ -223,8 +257,8 @@ export class SettleService {
       const sides = [...new Set<number>(mine.map((s: any) => s.side_no))];
       if (sides.length > 1) throw new AppError('FORBIDDEN', 'You cannot confirm for both sides', 403);
       if (m.match_confirmations.some((c: any) => c.side_no === sides[0])) return; // idempotent
-      await tx.match_confirmations.create({
-        data: {
+      await this.matchConfirmationModel.create(
+        {
           id: newId(),
           match_id: id,
           side_no: sides[0],
@@ -232,7 +266,8 @@ export class SettleService {
           player_id: mine[0].player_id,
           decision: 'CONFIRM',
         },
-      });
+        { transaction: tx },
+      );
       const confirmed = new Set([...m.match_confirmations.map((c: any) => c.side_no), sides[0]]);
       if (confirmed.has(1) && confirmed.has(2)) await this.finalise(tx, m, true);
     });
@@ -241,7 +276,7 @@ export class SettleService {
 
   async dispute(user: AuthUser, id: string, raw: unknown) {
     const b = parse(disputeSchema, raw);
-    await this.prisma.$transaction(async (tx) => {
+    await this.sequelize.transaction(async (tx) => {
       await this.lock(tx, id);
       const m = await this.view.load(id, tx);
       if (m.status !== 'SUBMITTED') throw new AppError('CONFLICT', 'Only a submitted result can be disputed', 409);
@@ -251,8 +286,8 @@ export class SettleService {
       const side = mine[0].side_no;
       if (m.match_confirmations.some((c: any) => c.side_no === side))
         throw new AppError('CONFLICT', 'Your side already confirmed this result', 409);
-      await tx.match_confirmations.create({
-        data: {
+      await this.matchConfirmationModel.create(
+        {
           id: newId(),
           match_id: id,
           side_no: side,
@@ -261,16 +296,12 @@ export class SettleService {
           decision: 'DISPUTE',
           reason: b.reason,
         },
-      });
-      await tx.matches.update({
-        where: { id },
-        data: {
-          status: 'DISPUTED',
-          dispute_reason: b.reason,
-          disputed_by_user_id: user.id,
-          updated_at: this.clock.now(),
-        },
-      });
+        { transaction: tx },
+      );
+      await this.matchModel.update(
+        { status: 'DISPUTED', dispute_reason: b.reason, disputed_by_user_id: user.id, updated_at: this.clock.now() },
+        { where: { id }, transaction: tx },
+      );
     });
     const m = await this.view.load(id);
     for (const uid of new Set([m.created_by_user_id, m.scorer_user_id].filter(Boolean) as string[]))
@@ -287,7 +318,7 @@ export class SettleService {
 
   async resolve(user: AuthUser, id: string, raw: unknown) {
     const b = parse(resolveSchema, raw);
-    await this.prisma.$transaction(async (tx) => {
+    await this.sequelize.transaction(async (tx) => {
       await this.lock(tx, id);
       const m = await this.view.load(id, tx);
       if (m.status !== 'DISPUTED') throw new AppError('CONFLICT', 'The match is not disputed', 409);
@@ -302,12 +333,15 @@ export class SettleService {
           'Only an admin, the scorer or a non-playing organiser can resolve a dispute',
           403,
         );
-      await tx.matches.update({
-        where: { id },
-        data: { resolved_by_user_id: user.id, result_note: b.note ?? m.result_note },
-      });
+      await this.matchModel.update(
+        { resolved_by_user_id: user.id, result_note: b.note ?? m.result_note },
+        { where: { id }, transaction: tx },
+      );
       if (b.action === 'VOID')
-        await tx.matches.update({ where: { id }, data: { status: 'VOIDED', updated_at: this.clock.now() } });
+        await this.matchModel.update(
+          { status: 'VOIDED', updated_at: this.clock.now() },
+          { where: { id }, transaction: tx },
+        );
       else await this.finalise(tx, m, true);
     });
     const m = await this.view.load(id);
@@ -326,13 +360,13 @@ export class SettleService {
   /** 48 h without an answer: unrated for friendlies (D-86), auto-confirm (rated) for tournaments. */
   async autoConfirmDue(): Promise<{ confirmed: number }> {
     const cutoff = new Date(this.clock.now().getTime() - DEADLINE_MS);
-    const due = await this.prisma.matches.findMany({
-      where: { status: 'SUBMITTED', submitted_at: { lte: cutoff } },
-      select: { id: true },
+    const due = await this.matchModel.findAll({
+      attributes: ['id'],
+      where: { status: 'SUBMITTED', submitted_at: { [Op.lte]: cutoff } },
     });
     let n = 0;
     for (const d of due) {
-      await this.prisma.$transaction(async (tx) => {
+      await this.sequelize.transaction(async (tx) => {
         await this.lock(tx, d.id);
         const m = await this.view.load(d.id, tx);
         if (m.status !== 'SUBMITTED') return;
@@ -344,24 +378,24 @@ export class SettleService {
   }
 
   /** CONFIRMED: rate (unless walkover / unrated), then recompute career stats of every player. */
-  private async finalise(tx: any, m: any, rate: boolean) {
+  private async finalise(tx: Transaction, m: any, rate: boolean) {
     const now = this.clock.now();
     const rated =
       rate && m.result_reason !== 'WALKOVER' && (m.sport_code !== 'VOLLEYBALL' || (await this.vbRated(tx, m)));
-    await tx.matches.update({
-      where: { id: m.id },
-      data: { status: 'CONFIRMED', confirmed_at: now, rated, updated_at: now },
-    });
+    await this.matchModel.update(
+      { status: 'CONFIRMED', confirmed_at: now, rated, updated_at: now },
+      { where: { id: m.id }, transaction: tx },
+    );
     await this.competitions.onMatchConfirmed(tx, m);
     if (!rated) return;
     await this.rate(tx, m);
   }
 
   /** D-166/D-168: N <= 6 only, guests never count; a side needs 2 rated players when N > 2 (else 1) */
-  private async vbRated(tx: any, m: any) {
-    const ids = (await tx.player_match_stats.findMany({ where: { match_id: m.id }, select: { side_no: true } })).map(
-      (x: any) => x.side_no,
-    );
+  private async vbRated(tx: Transaction, m: any) {
+    const ids = (
+      await this.playerMatchStatsModel.findAll({ attributes: ['side_no'], where: { match_id: m.id }, transaction: tx })
+    ).map((x: any) => x.side_no);
     return vbRateable(m.team_size, [
       ids.filter((n: number) => n === 1).length,
       ids.filter((n: number) => n === 2).length,
@@ -370,29 +404,34 @@ export class SettleService {
 
   /** Replays every rated, confirmed match in confirmation order from the start rating (used after demo data is cleaned). */
   async rebuildRatings() {
-    await this.prisma.$transaction(
-      async (tx) => {
-        await tx.rating_history.deleteMany({});
-        await tx.player_career_stats.deleteMany({});
-        const ms = await tx.matches.findMany({
-          where: { status: 'CONFIRMED', rated: true },
-          orderBy: [{ confirmed_at: 'asc' }, { id: 'asc' }],
-        });
-        for (const m of ms) await this.rate(tx, m);
-        await tx.leaderboard_snapshots.deleteMany({});
-      },
-      { timeout: 120_000 },
-    );
-    return this.prisma.player_career_stats.count();
+    await this.sequelize.transaction(async (tx) => {
+      await this.ratingHistoryModel.destroy({ where: {}, transaction: tx });
+      await this.playerCareerStatsModel.destroy({ where: {}, transaction: tx });
+      const ms = await this.matchModel.findAll({
+        where: { status: 'CONFIRMED', rated: true },
+        order: [
+          ['confirmed_at', 'ASC'],
+          ['id', 'ASC'],
+        ],
+        transaction: tx,
+      });
+      for (const m of ms) await this.rate(tx, m);
+      await this.leaderboardSnapshotModel.destroy({ where: {}, transaction: tx });
+    });
+    return this.playerCareerStatsModel.count();
   }
 
-  private async rate(tx: any, m: any) {
+  private async rate(tx: Transaction, m: any) {
     const now = m.confirmed_at ?? this.clock.now();
-    const stats = await tx.player_match_stats.findMany({ where: { match_id: m.id } });
-    const games = await tx.match_games.findMany({ where: { match_id: m.id, winner_side: { not: null } } });
+    const stats = await this.playerMatchStatsModel.findAll({ where: { match_id: m.id }, transaction: tx });
+    const games = await this.matchGameModel.findAll({
+      where: { match_id: m.id, winner_side: { [Op.ne]: null } },
+      transaction: tx,
+    });
     const side = (n: number) => stats.filter((s: any) => s.side_no === n);
-    const careers = await tx.player_career_stats.findMany({
-      where: { player_id: { in: stats.map((s: any) => s.player_id) }, sport_code: m.sport_code },
+    const careers = await this.playerCareerStatsModel.findAll({
+      where: { player_id: { [Op.in]: stats.map((s: any) => s.player_id) }, sport_code: m.sport_code },
+      transaction: tx,
     });
     const input = (n: number) => ({
       ratings: side(n).map((s: any) => careers.find((c: any) => c.player_id === s.player_id)?.rating ?? START_RATING),
@@ -414,23 +453,24 @@ export class SettleService {
       const r = n === 1 ? res.side1 : res.side2;
       for (const s of side(n)) {
         const before = careers.find((c: any) => c.player_id === s.player_id)?.rating ?? START_RATING;
-        await tx.rating_history.upsert({
-          where: { match_id_player_id: { match_id: m.id, player_id: s.player_id } },
-          update: {},
-          create: {
-            id: newId(),
-            player_id: s.player_id,
-            sport_code: m.sport_code,
-            match_id: m.id,
-            rating_before: before,
-            rating_after: before + r.delta,
-            delta: r.delta,
-            k: r.k,
-            expected: r.expected,
-            margin_mult: res.margin,
-            created_at: now,
-          },
-        });
+        await this.ratingHistoryModel.bulkCreate(
+          [
+            {
+              id: newId(),
+              player_id: s.player_id,
+              sport_code: m.sport_code,
+              match_id: m.id,
+              rating_before: before,
+              rating_after: before + r.delta,
+              delta: r.delta,
+              k: r.k,
+              expected: r.expected,
+              margin_mult: res.margin,
+              created_at: now,
+            },
+          ],
+          { ignoreDuplicates: true, transaction: tx },
+        );
         after.set(s.player_id, before + r.delta);
       }
     }
@@ -438,14 +478,22 @@ export class SettleService {
   }
 
   /** career row = sums over rated, confirmed matches; rating = last rating_after (idempotent) */
-  async recomputeCareer(tx: any, playerId: string, sportCode: string, rating?: number) {
-    const rows = await tx.player_match_stats.findMany({
-      where: { player_id: playerId, matches: { status: 'CONFIRMED', rated: true, sport_code: sportCode } },
+  async recomputeCareer(tx: Transaction, playerId: string, sportCode: string, rating?: number) {
+    const rows = await this.playerMatchStatsModel.findAll({
+      where: {
+        player_id: playerId,
+        '$matches.status$': 'CONFIRMED',
+        '$matches.rated$': true,
+        '$matches.sport_code$': sportCode,
+      },
+      include: [{ model: Match, as: 'matches', attributes: [] }],
+      transaction: tx,
     });
-    const hist = await tx.rating_history.findMany({
+    const hist = await this.ratingHistoryModel.findAll({
       where: { player_id: playerId, sport_code: sportCode },
-      orderBy: { created_at: 'desc' },
-      take: 1,
+      order: [['created_at', 'DESC']],
+      limit: 1,
+      transaction: tx,
     });
     const sum = (k: string) => rows.reduce((a: number, r: any) => a + r[k], 0);
     const data = {
@@ -460,13 +508,15 @@ export class SettleService {
       unforced_errors: sum('unforced_errors'),
       service_faults: sum('service_faults'),
       rating: rating ?? hist[0]?.rating_after ?? START_RATING,
-      rated_matches: await tx.rating_history.count({ where: { player_id: playerId, sport_code: sportCode } }),
+      rated_matches: await this.ratingHistoryModel.count({
+        where: { player_id: playerId, sport_code: sportCode },
+        transaction: tx,
+      }),
       updated_at: this.clock.now(),
     };
-    await tx.player_career_stats.upsert({
-      where: { player_id_sport_code: { player_id: playerId, sport_code: sportCode } },
-      update: data,
-      create: { player_id: playerId, sport_code: sportCode, ...data },
-    });
+    await this.playerCareerStatsModel.upsert(
+      { player_id: playerId, sport_code: sportCode, ...data },
+      { transaction: tx },
+    );
   }
 }

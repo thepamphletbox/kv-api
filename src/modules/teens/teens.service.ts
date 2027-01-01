@@ -1,18 +1,31 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { SMS_SENDER, SmsSender } from '../../provider/sms/sms.sender';
 import { AuthUser } from '../../common/auth';
 import { AppConfig } from '../../common/app-config.service';
 import { ageOn, Clock } from '../../common/clock';
 import { Hooks } from '../../common/hooks';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { AppError } from '../../common/problem';
 import { parse } from '../../common/validation';
 import { CONSENT_TEXT_VERSION, TEEN_MIN_AGE } from '../../domain/teen';
 import { dateStr, maskPhone } from '../me/presenters';
 import { NotificationsService } from '../notifications/notifications.service';
+import {
+  AuditLog,
+  City,
+  Consent,
+  ParentLink,
+  ParentLinkInvite,
+  Player,
+  RefreshToken,
+  User,
+  UserRole,
+} from '../../models';
 
 const phoneSchema = z.string().regex(/^[6-9][0-9]{9}$/, 'Enter a 10-digit Indian mobile number');
 const dobSchema = z
@@ -43,7 +56,15 @@ const MAX_INVITES_PER_DAY = 5;
 @Injectable()
 export class TeensService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(AuditLog) private readonly auditLogModel: typeof AuditLog,
+    @InjectModel(Consent) private readonly consentModel: typeof Consent,
+    @InjectModel(ParentLink) private readonly parentLinkModel: typeof ParentLink,
+    @InjectModel(ParentLinkInvite) private readonly parentLinkInviteModel: typeof ParentLinkInvite,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(RefreshToken) private readonly refreshTokenModel: typeof RefreshToken,
+    @InjectModel(User) private readonly userModel: typeof User,
+    @InjectModel(UserRole) private readonly userRoleModel: typeof UserRole,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly cfg: AppConfig,
     private readonly notifications: NotificationsService,
@@ -60,7 +81,7 @@ export class TeensService {
   // ---------- age check (after OTP) ----------
   async ageCheck(user: AuthUser, body: unknown) {
     const b = parse(ageCheckSchema, body);
-    const me = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
+    const me = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
     const now = this.clock.now();
     if (me.age_status !== 'ADULT') {
       if (b.over18) throw new AppError('CONFLICT', 'This account is a teen account', 409); // a teen cannot flip to adult through the API
@@ -75,7 +96,7 @@ export class TeensService {
         throw new AppError('VALIDATION_FAILED', 'Date of birth does not match "18 or older"', 422, [
           { field: 'dob', message: 'under 18' },
         ]);
-      await this.prisma.users.update({ where: { id: me.id }, data: { age_declared_adult: true, updated_at: now } });
+      await this.userModel.update({ age_declared_adult: true, updated_at: now }, { where: { id: me.id } });
       return { ageStatus: 'ADULT' };
     }
     if (!b.dob)
@@ -90,49 +111,48 @@ export class TeensService {
       throw new AppError('VALIDATION_FAILED', 'firstName is required', 422, [
         { field: 'firstName', message: 'required' },
       ]);
-    if (
-      await this.prisma.players.findFirst({ where: { owner_user_id: me.id, deleted_at: null }, select: { id: true } })
-    ) {
+    if (await this.playerModel.findOne({ attributes: ['id'], where: { owner_user_id: me.id, deleted_at: null } })) {
       throw new AppError('CONFLICT', 'This account already has a player profile', 409);
     }
     const pid = newId();
-    await this.prisma.$transaction([
-      this.prisma.players.create({
-        data: {
+    const firstName = b.firstName;
+    await this.sequelize.transaction(async (tx) => {
+      await this.playerModel.create(
+        {
           id: pid,
           owner_user_id: me.id,
           user_id: me.id,
           is_self: true,
-          first_name: b.firstName,
+          first_name: firstName,
           last_name: b.lastName ?? '',
           dob: new Date(`${b.dob}T00:00:00Z`),
           gender: b.gender ?? 'UNDISCLOSED',
           city_id: me.city_id,
         },
-      }),
-      this.prisma.user_roles.upsert({
-        where: { user_id_role: { user_id: me.id, role: 'STUDENT' } },
-        update: {},
-        create: { user_id: me.id, role: 'STUDENT' },
-      }),
-      this.prisma.users.update({
-        where: { id: me.id },
-        data: {
+        { transaction: tx },
+      );
+      await this.userRoleModel.bulkCreate([{ user_id: me.id, role: 'STUDENT' }], {
+        ignoreDuplicates: true,
+        transaction: tx,
+      });
+      await this.userModel.update(
+        {
           age_status: 'TEEN_PENDING',
           age_declared_adult: false,
           name: me.name ?? b.firstName,
           last_active_role: 'STUDENT',
           updated_at: now,
         },
-      }),
-    ]);
+        { where: { id: me.id }, transaction: tx },
+      );
+    });
     return { ageStatus: 'TEEN_PENDING' };
   }
 
   // ---------- teen asks a parent ----------
   async parentInvite(user: AuthUser, body: unknown) {
     const b = parse(inviteSchema, body);
-    const me = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
+    const me = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
     if (me.age_status !== 'TEEN_PENDING')
       throw new AppError('CONFLICT', 'No parent approval is pending for this account', 409);
     const phone = `+91${b.parentPhone}`;
@@ -142,31 +162,24 @@ export class TeensService {
       ]);
     const now = this.clock.now();
     if (
-      (await this.prisma.parent_link_invites.count({
-        where: { teen_user_id: me.id, created_at: { gt: new Date(now.getTime() - DAY) } },
+      (await this.parentLinkInviteModel.count({
+        where: { teen_user_id: me.id, created_at: { [Op.gt]: new Date(now.getTime() - DAY) } },
       })) >= MAX_INVITES_PER_DAY
     ) {
       throw new AppError('RATE_LIMITED', 'Too many invites today', 429);
     }
     const token = randomBytes(24).toString('hex');
     const expiresAt = new Date(now.getTime() + (await this.ttlMs()));
-    await this.prisma.$transaction([
-      this.prisma.parent_link_invites.updateMany({
-        where: { teen_user_id: me.id, kind: 'TEEN_SIGNUP', status: 'PENDING' },
-        data: { status: 'CANCELLED' },
-      }),
-      this.prisma.parent_link_invites.create({
-        data: {
-          id: newId(),
-          token,
-          kind: 'TEEN_SIGNUP',
-          teen_user_id: me.id,
-          phone,
-          expires_at: expiresAt,
-          created_at: now,
-        },
-      }),
-    ]);
+    await this.sequelize.transaction(async (tx) => {
+      await this.parentLinkInviteModel.update(
+        { status: 'CANCELLED' },
+        { where: { teen_user_id: me.id, kind: 'TEEN_SIGNUP', status: 'PENDING' }, transaction: tx },
+      );
+      await this.parentLinkInviteModel.create(
+        { id: newId(), token, kind: 'TEEN_SIGNUP', teen_user_id: me.id, phone, expires_at: expiresAt, created_at: now },
+        { transaction: tx },
+      );
+    });
     const name = me.name ?? 'Your child';
     await this.sms
       .send({
@@ -179,8 +192,8 @@ export class TeensService {
   }
 
   private async openInvite(parent: AuthUser, token: string) {
-    const inv = await this.prisma.parent_link_invites.findUnique({ where: { token } });
-    const u = await this.prisma.users.findUniqueOrThrow({ where: { id: parent.id } });
+    const inv = await this.parentLinkInviteModel.findOne({ where: { token } });
+    const u = await this.userModel.findOne({ where: { id: parent.id }, rejectOnEmpty: true });
     // an invite is visible only to the number it was sent to; everyone else sees 404
     if (!inv || inv.kind !== 'TEEN_SIGNUP' || inv.phone !== u.phone_e164)
       throw new AppError('NOT_FOUND', 'Invite not found', 404);
@@ -191,9 +204,9 @@ export class TeensService {
 
   async getInvite(parent: AuthUser, token: string) {
     const { inv, parentUser } = await this.openInvite(parent, token);
-    const teen = await this.prisma.players.findFirst({
+    const teen = await this.playerModel.findOne({
       where: { owner_user_id: inv.teen_user_id!, is_self: true, deleted_at: null },
-      include: { cities: true },
+      include: [{ model: City, as: 'cities' }],
     });
     if (!teen) throw new AppError('NOT_FOUND', 'Invite not found', 404);
     return {
@@ -216,22 +229,22 @@ export class TeensService {
       throw new AppError('CONSENT_REQUIRED', 'DATA_PROCESSING consent is required', 422, [
         { field: 'consents', message: 'DATA_PROCESSING must be granted' },
       ]);
-    const teen = await this.prisma.users.findUniqueOrThrow({ where: { id: inv.teen_user_id! } });
-    const player = await this.prisma.players.findFirst({
+    const teen = await this.userModel.findOne({ where: { id: inv.teen_user_id! }, rejectOnEmpty: true });
+    const player = await this.playerModel.findOne({
       where: { owner_user_id: teen.id, is_self: true, deleted_at: null },
     });
     if (teen.age_status !== 'TEEN_PENDING' || !player)
       throw new AppError('CONFLICT', 'This account no longer needs approval', 409);
     const now = this.clock.now();
     const cleanIp = ip && /^[0-9a-f:.]+$/i.test(ip) ? ip.replace(/^::ffff:/, '') : null;
-    const claimed = await this.prisma.parent_link_invites.updateMany({
-      where: { id: inv.id, status: 'PENDING' },
-      data: { status: 'APPROVED' },
-    });
-    if (claimed.count !== 1) throw new AppError('INVITE_EXPIRED', 'This invite was already used', 410);
-    await this.prisma.$transaction([
-      this.prisma.parent_links.create({
-        data: {
+    const [claimedCount] = await this.parentLinkInviteModel.update(
+      { status: 'APPROVED' },
+      { where: { id: inv.id, status: 'PENDING' } },
+    );
+    if (claimedCount !== 1) throw new AppError('INVITE_EXPIRED', 'This invite was already used', 410);
+    await this.sequelize.transaction(async (tx) => {
+      await this.parentLinkModel.create(
+        {
           id: newId(),
           teen_user_id: teen.id,
           parent_user_id: parentUser.id,
@@ -239,9 +252,10 @@ export class TeensService {
           consent_version: b.textVersion,
           created_at: now,
         },
-      }),
-      this.prisma.consents.createMany({
-        data: b.consents.map((c) => ({
+        { transaction: tx },
+      );
+      await this.consentModel.bulkCreate(
+        b.consents.map((c) => ({
           id: newId(),
           player_id: player.id,
           parent_user_id: parentUser.id,
@@ -253,15 +267,18 @@ export class TeensService {
           device_id: deviceId ?? null,
           created_at: now,
         })),
-      }),
-      this.prisma.users.update({ where: { id: teen.id }, data: { age_status: 'TEEN_ACTIVE', updated_at: now } }),
-      this.prisma.user_roles.upsert({
-        where: { user_id_role: { user_id: parentUser.id, role: 'PARENT' } },
-        update: {},
-        create: { user_id: parentUser.id, role: 'PARENT' },
-      }),
-      this.prisma.audit_log.create({
-        data: {
+        { transaction: tx },
+      );
+      await this.userModel.update(
+        { age_status: 'TEEN_ACTIVE', updated_at: now },
+        { where: { id: teen.id }, transaction: tx },
+      );
+      await this.userRoleModel.bulkCreate([{ user_id: parentUser.id, role: 'PARENT' }], {
+        ignoreDuplicates: true,
+        transaction: tx,
+      });
+      await this.auditLogModel.create(
+        {
           actor_user_id: parentUser.id,
           action: 'TEEN_PARENT_APPROVED',
           entity_type: 'user',
@@ -269,8 +286,9 @@ export class TeensService {
           after: { textVersion: b.textVersion } as any,
           created_at: now,
         },
-      }),
-    ]);
+        { transaction: tx },
+      );
+    });
     await this.notifications
       .notify({
         userId: teen.id,
@@ -284,15 +302,15 @@ export class TeensService {
 
   // ---------- parent views / revokes ----------
   async listTeens(user: AuthUser) {
-    const links = await this.prisma.parent_links.findMany({
+    const links = await this.parentLinkModel.findAll({
       where: { parent_user_id: user.id },
-      orderBy: { created_at: 'desc' },
+      order: [['created_at', 'DESC']],
     });
     const out = [];
     for (const l of links) {
       const [t, p] = await Promise.all([
-        this.prisma.users.findUnique({ where: { id: l.teen_user_id } }),
-        this.prisma.players.findFirst({ where: { owner_user_id: l.teen_user_id, is_self: true } }),
+        this.userModel.findOne({ where: { id: l.teen_user_id } }),
+        this.playerModel.findOne({ where: { owner_user_id: l.teen_user_id, is_self: true } }),
       ]);
       out.push({
         teenUserId: l.teen_user_id,
@@ -308,65 +326,70 @@ export class TeensService {
 
   /** Revoke: the teen account is frozen at once, activity stops, data is purged after 30 days (DpdpService). */
   async revoke(user: AuthUser, teenUserId: string) {
-    const l = await this.prisma.parent_links.findFirst({
+    const l = await this.parentLinkModel.findOne({
       where: { teen_user_id: teenUserId, parent_user_id: user.id, status: 'ACTIVE' },
     });
     if (!l) throw new AppError('NOT_FOUND', 'Linked teen not found', 404);
     const now = this.clock.now();
-    const player = await this.prisma.players.findFirst({
+    const player = await this.playerModel.findOne({
       where: { owner_user_id: teenUserId, is_self: true, deleted_at: null },
     });
-    await this.prisma.$transaction([
-      this.prisma.parent_links.update({ where: { id: l.id }, data: { status: 'REVOKED', revoked_at: now } }),
-      this.prisma.users.update({ where: { id: teenUserId }, data: { age_status: 'TEEN_SUSPENDED', updated_at: now } }),
-      this.prisma.refresh_tokens.updateMany({
-        where: { user_id: teenUserId, revoked_at: null },
-        data: { revoked_at: now },
-      }),
-      ...(player
-        ? [
-            this.prisma.consents.createMany({
-              data: (['DATA_PROCESSING', 'LEADERBOARD_PUBLIC', 'MEDIA_PUBLIC'] as const).map((type) => ({
-                id: newId(),
-                player_id: player.id,
-                parent_user_id: user.id,
-                type: type as any,
-                granted: false,
-                text_version: l.consent_version,
-                method: 'PARENT_REVOKE',
-                created_at: now,
-              })),
-            }),
-          ]
-        : []),
-      this.prisma.audit_log.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.parentLinkModel.update(
+        { status: 'REVOKED', revoked_at: now },
+        { where: { id: l.id }, transaction: tx },
+      );
+      await this.userModel.update(
+        { age_status: 'TEEN_SUSPENDED', updated_at: now },
+        { where: { id: teenUserId }, transaction: tx },
+      );
+      await this.refreshTokenModel.update(
+        { revoked_at: now },
+        { where: { user_id: teenUserId, revoked_at: null }, transaction: tx },
+      );
+      if (player)
+        await this.consentModel.bulkCreate(
+          (['DATA_PROCESSING', 'LEADERBOARD_PUBLIC', 'MEDIA_PUBLIC'] as const).map((type) => ({
+            id: newId(),
+            player_id: player.id,
+            parent_user_id: user.id,
+            type: type as any,
+            granted: false,
+            text_version: l.consent_version,
+            method: 'PARENT_REVOKE',
+            created_at: now,
+          })),
+          { transaction: tx },
+        );
+      await this.auditLogModel.create(
+        {
           actor_user_id: user.id,
           action: 'TEEN_CONSENT_REVOKED',
           entity_type: 'user',
           entity_id: teenUserId,
           created_at: now,
         },
-      }),
-    ]);
+        { transaction: tx },
+      );
+    });
     if (player) await Hooks.emit('consent.withdrawn', player.id); // stop enrolments/AutoPay, schedule the 30 day purge
   }
 
   // ---------- give an existing managed child their own login ----------
   async giveLogin(user: AuthUser, playerId: string, body: unknown) {
     const b = parse(giveLoginSchema, body);
-    const p = await this.prisma.players.findFirst({
+    const p = await this.playerModel.findOne({
       where: { id: playerId, owner_user_id: user.id, is_self: false, deleted_at: null },
     });
     if (!p) throw new AppError('NOT_FOUND', 'Player not found', 404);
-    const parentUser = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
+    const parentUser = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
     if (parentUser.kyc_status !== 'PASSED') throw new AppError('KYC_REQUIRED', 'Verify your identity first', 403);
     const age = ageOn(dateStr(p.dob), this.clock.now());
     if (age < TEEN_MIN_AGE || age >= 18)
       throw new AppError('NOT_ELIGIBLE_AGE', 'Only children aged 13 to 17 can have their own login', 422);
-    const dp = await this.prisma.consents.findFirst({
+    const dp = await this.consentModel.findOne({
       where: { player_id: p.id, type: 'DATA_PROCESSING' },
-      orderBy: { created_at: 'desc' },
+      order: [['created_at', 'DESC']],
     });
     if (!dp?.granted) throw new AppError('CONSENT_REQUIRED', 'Grant the data processing consent first', 422);
     const phone = `+91${b.phone}`;
@@ -377,13 +400,13 @@ export class TeensService {
     const now = this.clock.now();
     const token = randomBytes(24).toString('hex');
     const expiresAt = new Date(now.getTime() + (await this.ttlMs()));
-    await this.prisma.$transaction([
-      this.prisma.parent_link_invites.updateMany({
-        where: { player_id: p.id, kind: 'GIVE_LOGIN', status: 'PENDING' },
-        data: { status: 'CANCELLED' },
-      }),
-      this.prisma.parent_link_invites.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.parentLinkInviteModel.update(
+        { status: 'CANCELLED' },
+        { where: { player_id: p.id, kind: 'GIVE_LOGIN', status: 'PENDING' }, transaction: tx },
+      );
+      await this.parentLinkInviteModel.create(
+        {
           id: newId(),
           token,
           kind: 'GIVE_LOGIN',
@@ -393,8 +416,9 @@ export class TeensService {
           expires_at: expiresAt,
           created_at: now,
         },
-      }),
-    ]);
+        { transaction: tx },
+      );
+    });
     await this.sms
       .send({
         phoneE164: phone,
@@ -408,8 +432,8 @@ export class TeensService {
   /** The teen logs in with the invited number and takes over the existing player (same id, stats, ratings, consents). */
   async claimLogin(user: AuthUser, body: unknown) {
     const b = parse(claimSchema, body);
-    const me = await this.prisma.users.findUniqueOrThrow({ where: { id: user.id } });
-    const inv = await this.prisma.parent_link_invites.findUnique({ where: { token: b.token } });
+    const me = await this.userModel.findOne({ where: { id: user.id }, rejectOnEmpty: true });
+    const inv = await this.parentLinkInviteModel.findOne({ where: { token: b.token } });
     if (!inv || inv.kind !== 'GIVE_LOGIN' || inv.phone !== me.phone_e164)
       throw new AppError('NOT_FOUND', 'Invite not found', 404);
     const now = this.clock.now();
@@ -417,34 +441,33 @@ export class TeensService {
       throw new AppError('INVITE_EXPIRED', 'This invite has expired. Ask your parent to send a new one', 410);
     if (
       me.age_status !== 'ADULT' ||
-      (await this.prisma.players.count({ where: { owner_user_id: me.id, deleted_at: null } }))
+      (await this.playerModel.count({ where: { owner_user_id: me.id, deleted_at: null } }))
     )
       throw new AppError('CONFLICT', 'This number already has an account with a profile', 409);
-    const p = await this.prisma.players.findFirst({
+    const p = await this.playerModel.findOne({
       where: { id: inv.player_id!, owner_user_id: inv.parent_user_id!, is_self: false, deleted_at: null },
     });
     if (!p) throw new AppError('NOT_FOUND', 'Invite not found', 404);
     const age = ageOn(dateStr(p.dob), now);
     if (age < TEEN_MIN_AGE || age >= 18)
       throw new AppError('NOT_ELIGIBLE_AGE', 'Only children aged 13 to 17 can have their own login', 422);
-    const dp = await this.prisma.consents.findFirst({
+    const dp = await this.consentModel.findOne({
       where: { player_id: p.id, type: 'DATA_PROCESSING' },
-      orderBy: { created_at: 'desc' },
+      order: [['created_at', 'DESC']],
     });
     if (!dp?.granted) throw new AppError('CONSENT_REQUIRED', 'The parent consent is no longer active', 422);
-    const claimed = await this.prisma.parent_link_invites.updateMany({
-      where: { id: inv.id, status: 'PENDING' },
-      data: { status: 'APPROVED' },
-    });
-    if (claimed.count !== 1) throw new AppError('INVITE_EXPIRED', 'This invite was already used', 410);
-    await this.prisma.$transaction([
-      this.prisma.players.update({
-        where: { id: p.id },
-        data: { owner_user_id: me.id, user_id: me.id, is_self: true, updated_at: now },
-      }),
-      this.prisma.users.update({
-        where: { id: me.id },
-        data: {
+    const [claimedCount] = await this.parentLinkInviteModel.update(
+      { status: 'APPROVED' },
+      { where: { id: inv.id, status: 'PENDING' } },
+    );
+    if (claimedCount !== 1) throw new AppError('INVITE_EXPIRED', 'This invite was already used', 410);
+    await this.sequelize.transaction(async (tx) => {
+      await this.playerModel.update(
+        { owner_user_id: me.id, user_id: me.id, is_self: true, updated_at: now },
+        { where: { id: p.id }, transaction: tx },
+      );
+      await this.userModel.update(
+        {
           age_status: 'TEEN_ACTIVE',
           age_declared_adult: false,
           name: me.name ?? p.first_name,
@@ -452,14 +475,14 @@ export class TeensService {
           last_active_role: 'STUDENT',
           updated_at: now,
         },
-      }),
-      this.prisma.user_roles.upsert({
-        where: { user_id_role: { user_id: me.id, role: 'STUDENT' } },
-        update: {},
-        create: { user_id: me.id, role: 'STUDENT' },
-      }),
-      this.prisma.parent_links.create({
-        data: {
+        { where: { id: me.id }, transaction: tx },
+      );
+      await this.userRoleModel.bulkCreate([{ user_id: me.id, role: 'STUDENT' }], {
+        ignoreDuplicates: true,
+        transaction: tx,
+      });
+      await this.parentLinkModel.create(
+        {
           id: newId(),
           teen_user_id: me.id,
           parent_user_id: inv.parent_user_id!,
@@ -467,9 +490,10 @@ export class TeensService {
           consent_version: dp.text_version,
           created_at: now,
         },
-      }),
-      this.prisma.audit_log.create({
-        data: {
+        { transaction: tx },
+      );
+      await this.auditLogModel.create(
+        {
           actor_user_id: inv.parent_user_id,
           action: 'TEEN_LOGIN_GIVEN',
           entity_type: 'player',
@@ -477,8 +501,9 @@ export class TeensService {
           after: { teenUserId: me.id } as any,
           created_at: now,
         },
-      }),
-    ]);
+        { transaction: tx },
+      );
+    });
     await this.notifications
       .notify({
         userId: inv.parent_user_id!,
@@ -494,15 +519,15 @@ export class TeensService {
   /** Invites unanswered after 48 h expire; the teen is told so they can resend. */
   async expireInvites() {
     const now = this.clock.now();
-    const due = await this.prisma.parent_link_invites.findMany({
-      where: { status: 'PENDING', expires_at: { lte: now } },
+    const due = await this.parentLinkInviteModel.findAll({
+      where: { status: 'PENDING', expires_at: { [Op.lte]: now } },
     });
     for (const i of due) {
-      const r = await this.prisma.parent_link_invites.updateMany({
-        where: { id: i.id, status: 'PENDING' },
-        data: { status: 'EXPIRED' },
-      });
-      if (r.count !== 1) continue;
+      const [rCount] = await this.parentLinkInviteModel.update(
+        { status: 'EXPIRED' },
+        { where: { id: i.id, status: 'PENDING' } },
+      );
+      if (rCount !== 1) continue;
       const target = i.kind === 'TEEN_SIGNUP' ? i.teen_user_id : i.parent_user_id;
       if (target)
         await this.notifications
@@ -529,8 +554,8 @@ export class TeensService {
     const md = today.slice(5);
     const thirteen = [`${y - TEEN_MIN_AGE}-${md}`];
     if (md === '02-28' && (y % 4 !== 0 || (y % 100 === 0 && y % 400 !== 0))) thirteen.push(`${y - TEEN_MIN_AGE}-02-29`);
-    const kids = await this.prisma.players.findMany({
-      where: { is_self: false, deleted_at: null, dob: { in: thirteen.map((d) => new Date(`${d}T00:00:00Z`)) } },
+    const kids = await this.playerModel.findAll({
+      where: { is_self: false, deleted_at: null, dob: { [Op.in]: thirteen.map((d) => new Date(`${d}T00:00:00Z`)) } },
     });
     for (const k of kids) {
       await this.notifications
@@ -545,34 +570,35 @@ export class TeensService {
         .catch(() => undefined);
     }
     let converted = 0;
-    const teens = await this.prisma.users.findMany({
-      where: { age_status: { in: ['TEEN_PENDING', 'TEEN_ACTIVE'] } },
-      select: { id: true },
+    const teens = await this.userModel.findAll({
+      attributes: ['id'],
+      where: { age_status: { [Op.in]: ['TEEN_PENDING', 'TEEN_ACTIVE'] } },
     });
     for (const t of teens) {
-      const p = await this.prisma.players.findFirst({
-        where: { owner_user_id: t.id, is_self: true, deleted_at: null },
-      });
+      const p = await this.playerModel.findOne({ where: { owner_user_id: t.id, is_self: true, deleted_at: null } });
       if (!p || ageOn(dateStr(p.dob), now) < 18) continue;
-      const link = await this.prisma.parent_links.findFirst({ where: { teen_user_id: t.id, status: 'ACTIVE' } });
-      await this.prisma.$transaction([
-        this.prisma.users.update({
-          where: { id: t.id },
-          data: { age_status: 'ADULT', age_declared_adult: true, updated_at: now },
-        }),
-        ...(link
-          ? [this.prisma.parent_links.update({ where: { id: link.id }, data: { status: 'ENDED', ended_at: now } })]
-          : []),
-        this.prisma.audit_log.create({
-          data: {
+      const link = await this.parentLinkModel.findOne({ where: { teen_user_id: t.id, status: 'ACTIVE' } });
+      await this.sequelize.transaction(async (tx) => {
+        await this.userModel.update(
+          { age_status: 'ADULT', age_declared_adult: true, updated_at: now },
+          { where: { id: t.id }, transaction: tx },
+        );
+        if (link)
+          await this.parentLinkModel.update(
+            { status: 'ENDED', ended_at: now },
+            { where: { id: link.id }, transaction: tx },
+          );
+        await this.auditLogModel.create(
+          {
             actor_user_id: null,
             action: 'TEEN_CONVERTED_TO_ADULT',
             entity_type: 'user',
             entity_id: t.id,
             created_at: now,
           },
-        }),
-      ]);
+          { transaction: tx },
+        );
+      });
       converted++;
       await this.notifications
         .notify({

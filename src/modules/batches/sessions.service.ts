@@ -1,28 +1,39 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, literal } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AppConfig } from '../../common/app-config.service';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
-import { PrismaService } from '../../common/prisma.service';
 import { generateSessions, ScheduleEntry } from '../../domain/sessions-gen';
 import { istDateOf, overlaps } from '../../domain/time';
 import { NotificationsService } from '../notifications/notifications.service';
+import { Batch, BatchSchedule, CoachTimeOff, Player, Session, SessionParticipant } from '../../models';
+import { insertNew } from '../../database/insert-new';
 
 const hhmm = (d: Date) => d.toISOString().slice(11, 16); // TIME columns come back as 1970-01-01T HH:MM Z
 
 @Injectable()
 export class SessionsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Batch) private readonly batchModel: typeof Batch,
+    @InjectModel(BatchSchedule) private readonly batchScheduleModel: typeof BatchSchedule,
+    @InjectModel(CoachTimeOff) private readonly coachTimeOffModel: typeof CoachTimeOff,
+    @InjectModel(Session) private readonly sessionModel: typeof Session,
+    @InjectModel(SessionParticipant) private readonly sessionParticipantModel: typeof SessionParticipant,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly cfg: AppConfig,
     private readonly notifications: NotificationsService,
   ) {}
 
   async scheduleOf(batchId: string): Promise<ScheduleEntry[]> {
-    const rows = await this.prisma.batch_schedule.findMany({
+    const rows = await this.batchScheduleModel.findAll({
       where: { batch_id: batchId },
-      orderBy: [{ weekday: 'asc' }, { start_time: 'asc' }],
+      order: [
+        ['weekday', 'ASC'],
+        ['start_time', 'ASC'],
+      ],
     });
     return rows.map((r) => ({ weekday: r.weekday, startTime: hhmm(r.start_time), durationMin: r.duration_min }));
   }
@@ -34,7 +45,7 @@ export class SessionsService {
    * Sessions inside a coach time-off block are not created.
    */
   async generateForBatch(batchId: string, opts: { regenerate?: boolean } = {}) {
-    const b = await this.prisma.batches.findUnique({ where: { id: batchId } });
+    const b = await this.batchModel.findOne({ where: { id: batchId } });
     if (!b || b.status !== 'ACTIVE') return { created: 0, removed: 0, cancelled: 0 };
     const now = this.clock.now();
     const weeks = await this.cfg.get<number>('SESSION_GENERATION_WEEKS', 8);
@@ -46,8 +57,12 @@ export class SessionsService {
       now,
       weeks,
     );
-    const off = await this.prisma.coach_time_off.findMany({
-      where: { coach_id: b.coach_id, ends_at: { gt: now }, OR: [{ venue_id: null }, { venue_id: b.venue_id }] },
+    const off = await this.coachTimeOffModel.findAll({
+      where: {
+        coach_id: b.coach_id,
+        ends_at: { [Op.gt]: now },
+        [Op.or]: [{ venue_id: null }, { venue_id: b.venue_id }],
+      },
     });
     const allowed = wanted.filter((w) => !off.some((o) => overlaps(w.startsAt, w.endsAt, o.starts_at, o.ends_at)));
 
@@ -55,23 +70,31 @@ export class SessionsService {
     let cancelled = 0;
     if (opts.regenerate) {
       const keep = new Set(wanted.map((w) => `${w.startsAt.getTime()}:${w.endsAt.getTime()}`));
-      const future = await this.prisma.sessions.findMany({
-        where: { batch_id: batchId, status: 'SCHEDULED', starts_at: { gt: now } },
-        include: { _count: { select: { attendance: true, session_participants: true } } },
-      });
+      const future = (await this.sessionModel.findAll({
+        attributes: [
+          'id',
+          'starts_at',
+          'ends_at',
+          [literal('(SELECT COUNT(*) FROM attendance a WHERE a.session_id = "Session"."id")'), 'marked'],
+          [literal('(SELECT COUNT(*) FROM session_participants p WHERE p.session_id = "Session"."id")'), 'expected'],
+        ],
+        where: { batch_id: batchId, status: 'SCHEDULED', starts_at: { [Op.gt]: now } },
+        raw: true,
+      })) as unknown as { id: string; starts_at: Date; ends_at: Date; marked: number; expected: number }[];
       for (const s of future) {
         if (keep.has(`${s.starts_at.getTime()}:${s.ends_at.getTime()}`)) continue;
-        if (s._count.attendance === 0 && s._count.session_participants === 0) {
-          await this.prisma.sessions.delete({ where: { id: s.id } });
+        if (s.marked === 0 && s.expected === 0) {
+          await this.sessionModel.destroy({ where: { id: s.id } });
           removed += 1;
-        } else if (s._count.attendance === 0) {
+        } else if (s.marked === 0) {
           await this.cancelSessions([s.id], 'Schedule changed', { notify: true });
           cancelled += 1;
         }
       }
     }
-    const res = await this.prisma.sessions.createMany({
-      data: allowed.map((w) => ({
+    const created = await insertNew(
+      this.sessionModel,
+      allowed.map((w) => ({
         id: newId(),
         kind: 'BATCH' as const,
         batch_id: b.id,
@@ -81,11 +104,10 @@ export class SessionsService {
         starts_at: w.startsAt,
         ends_at: w.endsAt,
         created_at: now,
-      })),
-      skipDuplicates: true, // unique (batch_id, starts_at)
-    });
+      })), // unique (batch_id, starts_at)
+    );
     await this.syncParticipants(batchId);
-    return { created: res.count, removed, cancelled };
+    return { created, removed, cancelled };
   }
 
   /**
@@ -94,33 +116,39 @@ export class SessionsService {
    */
   async syncParticipants(batchId: string, enrolmentId?: string) {
     const now = this.clock.now();
-    const only = enrolmentId ? Prisma.sql`AND e.id = ${enrolmentId}::uuid` : Prisma.empty;
-    await this.prisma.$executeRaw`
+    const only = enrolmentId ? 'AND e.id = $3::uuid' : '';
+    await this.sequelize.query(
+      `
       INSERT INTO session_participants (session_id, player_id, enrolment_id, is_trial)
       SELECT x.session_id, x.player_id, x.enrolment_id, false FROM (
         SELECT s.id AS session_id, e.player_id, e.id AS enrolment_id, e.sessions_remaining, e.plan,
                ROW_NUMBER() OVER (PARTITION BY e.id ORDER BY s.starts_at) AS rn
         FROM sessions s JOIN enrolments e ON e.batch_id = s.batch_id
-        WHERE s.batch_id = ${batchId}::uuid AND s.status = 'SCHEDULED' AND s.starts_at > ${now}
+        WHERE s.batch_id = $1::uuid AND s.status = 'SCHEDULED' AND s.starts_at > $2
           AND e.status IN ('ACTIVE', 'RENEWAL_DUE') ${only}
           AND (e.cycle_start IS NULL OR (s.starts_at AT TIME ZONE 'Asia/Kolkata')::date >= e.cycle_start)
           AND (e.cycle_end IS NULL OR (s.starts_at AT TIME ZONE 'Asia/Kolkata')::date <= e.cycle_end)
       ) x
       WHERE (x.plan NOT IN ('PACKAGE', 'PER_SESSION') OR x.rn <= COALESCE(x.sessions_remaining, 1))
-      ON CONFLICT (session_id, player_id) DO NOTHING`;
+      ON CONFLICT (session_id, player_id) DO NOTHING`,
+      { bind: enrolmentId ? [batchId, now, enrolmentId] : [batchId, now] },
+    );
   }
 
   /** Remove a closed enrolment from future rosters (past sessions keep their history). */
   async dropParticipants(enrolmentId: string) {
-    await this.prisma.$executeRaw`
+    await this.sequelize.query(
+      `
       DELETE FROM session_participants sp USING sessions s
-      WHERE sp.session_id = s.id AND sp.enrolment_id = ${enrolmentId}::uuid AND s.starts_at > ${this.clock.now()}
-        AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.session_id = sp.session_id AND a.player_id = sp.player_id)`;
+      WHERE sp.session_id = s.id AND sp.enrolment_id = $1::uuid AND s.starts_at > $2
+        AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.session_id = sp.session_id AND a.player_id = sp.player_id)`,
+      { bind: [enrolmentId, this.clock.now()] },
+    );
   }
 
   /** Nightly job body (daily 01:00 IST): every ACTIVE batch. */
   async generateAll() {
-    const batches = await this.prisma.batches.findMany({ where: { status: 'ACTIVE' }, select: { id: true } });
+    const batches = await this.batchModel.findAll({ attributes: ['id'], where: { status: 'ACTIVE' } });
     let created = 0;
     for (const b of batches) created += (await this.generateForBatch(b.id)).created;
     return { batches: batches.length, created };
@@ -129,17 +157,17 @@ export class SessionsService {
   /** Cancel sessions (status CANCELLED + reason) and tell every expected player's parent/owner (BR-17). */
   async cancelSessions(ids: string[], reason: string, opts: { notify?: boolean } = { notify: true }) {
     if (!ids.length) return;
-    await this.prisma.sessions.updateMany({
-      where: { id: { in: ids }, status: 'SCHEDULED' },
-      data: { status: 'CANCELLED', cancel_reason: reason },
-    });
+    await this.sessionModel.update(
+      { status: 'CANCELLED', cancel_reason: reason },
+      { where: { id: { [Op.in]: ids }, status: 'SCHEDULED' } },
+    );
     if (opts.notify === false) return;
-    const parts = await this.prisma.session_participants.findMany({
-      where: { session_id: { in: ids } },
-      include: {
-        players: { select: { owner_user_id: true } },
-        sessions: { include: { batches: { select: { title: true } } } },
-      },
+    const parts = await this.sessionParticipantModel.findAll({
+      where: { session_id: { [Op.in]: ids } },
+      include: [
+        { model: Player, as: 'players', attributes: ['owner_user_id'] },
+        { model: Session, as: 'sessions', include: [{ model: Batch, as: 'batches', attributes: ['title'] }] },
+      ],
     });
     const seen = new Set<string>();
     for (const p of parts) {

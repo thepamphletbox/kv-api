@@ -1,16 +1,19 @@
 import { Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, QueryTypes } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { AuthUser } from '../../common/auth';
 import { Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { AppError } from '../../common/problem';
-import { PrismaService } from '../../common/prisma.service';
 import { parse } from '../../common/validation';
 import { overlapsBatchPattern, weeklyOccurrences } from '../../domain/slots';
 import { istDateOf, overlaps } from '../../domain/time';
 import { CoachService } from '../coach/coach.service';
 import { SessionsService } from '../batches/sessions.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { Batch, Booking, CoachSport, CoachTimeOff, Session, Slot, Venue } from '../../models';
 
 const MAX_SERIES = 60; // ~14 months of weekly slots
 const slotSchema = z.object({
@@ -35,7 +38,14 @@ const timeOffSchema = z.object({
 @Injectable()
 export class SlotsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Batch) private readonly batchModel: typeof Batch,
+    @InjectModel(Booking) private readonly bookingModel: typeof Booking,
+    @InjectModel(CoachSport) private readonly coachSportModel: typeof CoachSport,
+    @InjectModel(CoachTimeOff) private readonly coachTimeOffModel: typeof CoachTimeOff,
+    @InjectModel(Session) private readonly sessionModel: typeof Session,
+    @InjectModel(Slot) private readonly slotModel: typeof Slot,
+    @InjectModel(Venue) private readonly venueModel: typeof Venue,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly coach: CoachService,
     private readonly sessions: SessionsService,
@@ -59,11 +69,7 @@ export class SlotsService {
   async create(user: AuthUser, body: unknown) {
     const b = parse(slotSchema, body);
     const coach = await this.coach.coachOf(user.id);
-    if (
-      !(await this.prisma.coach_sports.findUnique({
-        where: { coach_id_sport_code: { coach_id: coach.id, sport_code: b.sportCode } },
-      }))
-    ) {
+    if (!(await this.coachSportModel.findOne({ where: { coach_id: coach.id, sport_code: b.sportCode } }))) {
       throw new AppError('VALIDATION_FAILED', 'Add this sport to your profile first', 422, [
         { field: 'sportCode', message: 'not one of your sports' },
       ]);
@@ -91,26 +97,26 @@ export class SlotsService {
     const last = span(starts[starts.length - 1]).e;
 
     const [sessions, slots, off, batches] = await Promise.all([
-      this.prisma.sessions.findMany({
-        where: { coach_id: coach.id, status: 'SCHEDULED', starts_at: { lt: last }, ends_at: { gt: first } },
-        select: { starts_at: true, ends_at: true },
+      this.sessionModel.findAll({
+        attributes: ['starts_at', 'ends_at'],
+        where: { coach_id: coach.id, status: 'SCHEDULED', starts_at: { [Op.lt]: last }, ends_at: { [Op.gt]: first } },
       }),
-      this.prisma.slots.findMany({
+      this.slotModel.findAll({
         where: {
           coach_id: coach.id,
-          status: { not: 'CANCELLED' },
-          starts_at: { lt: last, gte: new Date(first.getTime() - 3 * 3600_000) },
+          status: { [Op.ne]: 'CANCELLED' },
+          starts_at: { [Op.lt]: last, [Op.gte]: new Date(first.getTime() - 3 * 3600_000) },
         },
       }),
-      this.prisma.coach_time_off.findMany({
+      this.coachTimeOffModel.findAll({
         where: {
           coach_id: coach.id,
-          starts_at: { lt: last },
-          ends_at: { gt: first },
-          OR: [{ venue_id: null }, { venue_id: b.venueId }],
+          starts_at: { [Op.lt]: last },
+          ends_at: { [Op.gt]: first },
+          [Op.or]: [{ venue_id: null }, { venue_id: b.venueId }],
         },
       }),
-      this.prisma.batches.findMany({ where: { coach_id: coach.id, status: { in: ['ACTIVE', 'PAUSED'] } } }),
+      this.batchModel.findAll({ where: { coach_id: coach.id, status: { [Op.in]: ['ACTIVE', 'PAUSED'] } } }),
     ]);
     const patterns = await Promise.all(batches.map(async (x) => ({ x, sched: await this.sessions.scheduleOf(x.id) })));
     const clashes: { field: string; message: string }[] = [];
@@ -158,14 +164,19 @@ export class SlotsService {
       created_at: now,
     }));
     // serialise concurrent slot creation for one coach so two requests cannot both pass the overlap check
-    await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'slots:' + coach.id}))`;
-      const again = await tx.slots.findMany({
+    await this.sequelize.transaction(async (tx) => {
+      await this.sequelize.query('SELECT pg_advisory_xact_lock(hashtext($1))', {
+        bind: ['slots:' + coach.id],
+        type: QueryTypes.SELECT,
+        transaction: tx,
+      });
+      const again = await this.slotModel.findAll({
         where: {
           coach_id: coach.id,
-          status: { not: 'CANCELLED' },
-          starts_at: { lt: last, gte: new Date(first.getTime() - 3 * 3600_000) },
+          status: { [Op.ne]: 'CANCELLED' },
+          starts_at: { [Op.lt]: last, [Op.gte]: new Date(first.getTime() - 3 * 3600_000) },
         },
+        transaction: tx,
       });
       for (const d of starts) {
         const { s, e } = span(d);
@@ -179,11 +190,11 @@ export class SlotsService {
           ]);
         }
       }
-      await tx.slots.createMany({ data: rows });
+      await this.slotModel.bulkCreate(rows, { transaction: tx });
     });
-    const created = await this.prisma.slots.findMany({
-      where: { id: { in: rows.map((r) => r.id) } },
-      orderBy: { starts_at: 'asc' },
+    const created = await this.slotModel.findAll({
+      where: { id: { [Op.in]: rows.map((r) => r.id) } },
+      order: [['starts_at', 'ASC']],
     });
     return created.map((s) => this.slotDto(s));
   }
@@ -191,22 +202,24 @@ export class SlotsService {
   /** Slots are soft-cancelled. Only OPEN slots can go; a HELD/BOOKED slot is a 409 (cancel the booking first). */
   async remove(user: AuthUser, id: string, allInSeries: boolean) {
     const coach = await this.coach.coachOf(user.id);
-    const slot = await this.prisma.slots.findUnique({ where: { id } });
+    const slot = await this.slotModel.findOne({ where: { id } });
     if (!slot || slot.coach_id !== coach.id) throw new AppError('NOT_FOUND', 'Slot not found', 404);
     if (slot.status === 'HELD' || slot.status === 'BOOKED')
       throw new AppError('CONFLICT', 'This slot is booked. Cancel the booking first', 409);
     if (allInSeries && slot.repeat_group_id) {
-      await this.prisma.slots.updateMany({
-        where: {
-          repeat_group_id: slot.repeat_group_id,
-          coach_id: coach.id,
-          status: { in: ['OPEN', 'BLOCKED'] },
-          starts_at: { gte: slot.starts_at },
+      await this.slotModel.update(
+        { status: 'CANCELLED' },
+        {
+          where: {
+            repeat_group_id: slot.repeat_group_id,
+            coach_id: coach.id,
+            status: { [Op.in]: ['OPEN', 'BLOCKED'] },
+            starts_at: { [Op.gte]: slot.starts_at },
+          },
         },
-        data: { status: 'CANCELLED' },
-      });
+      );
     } else {
-      await this.prisma.slots.update({ where: { id }, data: { status: 'CANCELLED' } });
+      await this.slotModel.update({ status: 'CANCELLED' }, { where: { id } });
     }
   }
 
@@ -234,22 +247,33 @@ export class SlotsService {
     if (b.venueId) await this.assertOwnVenue(coach, b.venueId);
     const venueFilter = b.venueId ? { venue_id: b.venueId } : {};
 
-    const sessions = await this.prisma.sessions.findMany({
-      where: { coach_id: coach.id, status: 'SCHEDULED', starts_at: { lt: to }, ends_at: { gt: from }, ...venueFilter },
-      select: { id: true },
+    const sessions = await this.sessionModel.findAll({
+      attributes: ['id'],
+      where: {
+        coach_id: coach.id,
+        status: 'SCHEDULED',
+        starts_at: { [Op.lt]: to },
+        ends_at: { [Op.gt]: from },
+        ...venueFilter,
+      },
     });
-    const slots = await this.prisma.slots.findMany({
-      where: { coach_id: coach.id, status: { in: ['OPEN', 'HELD', 'BOOKED'] }, starts_at: { lt: to }, ...venueFilter },
+    const slots = await this.slotModel.findAll({
+      where: {
+        coach_id: coach.id,
+        status: { [Op.in]: ['OPEN', 'HELD', 'BOOKED'] },
+        starts_at: { [Op.lt]: to },
+        ...venueFilter,
+      },
     });
     const hit = slots.filter((s) =>
       overlaps(from, to, s.starts_at, new Date(s.starts_at.getTime() + s.duration_min * 60_000)),
     );
-    const bookings = await this.prisma.bookings.findMany({
-      where: { slot_id: { in: hit.map((s) => s.id) }, status: { in: ['HELD', 'CONFIRMED'] } },
+    const bookings = await this.bookingModel.findAll({
+      where: { slot_id: { [Op.in]: hit.map((s) => s.id) }, status: { [Op.in]: ['HELD', 'CONFIRMED'] } },
     });
-    await this.prisma.$transaction([
-      this.prisma.coach_time_off.create({
-        data: {
+    await this.sequelize.transaction(async (tx) => {
+      await this.coachTimeOffModel.create(
+        {
           id: newId(),
           coach_id: coach.id,
           venue_id: b.venueId ?? null,
@@ -258,16 +282,17 @@ export class SlotsService {
           reason: b.reason,
           created_at: this.clock.now(),
         },
-      }),
-      this.prisma.slots.updateMany({
-        where: { id: { in: hit.map((s) => s.id) } },
-        data: { status: 'BLOCKED', block_reason: b.reason },
-      }),
-      this.prisma.bookings.updateMany({
-        where: { id: { in: bookings.map((x) => x.id) } },
-        data: { status: 'CANCELLED_BY_COACH' },
-      }),
-    ]);
+        { transaction: tx },
+      );
+      await this.slotModel.update(
+        { status: 'BLOCKED', block_reason: b.reason },
+        { where: { id: { [Op.in]: hit.map((s) => s.id) } }, transaction: tx },
+      );
+      await this.bookingModel.update(
+        { status: 'CANCELLED_BY_COACH' },
+        { where: { id: { [Op.in]: bookings.map((x) => x.id) } }, transaction: tx },
+      );
+    });
     await this.sessions.cancelSessions(
       sessions.map((s) => s.id),
       b.reason,
@@ -285,10 +310,10 @@ export class SlotsService {
   }
 
   private async assertOwnVenue(coach: { id: string; academy_id: string | null }, venueId: string) {
-    const v = await this.prisma.venues.findFirst({
+    const v = await this.venueModel.findOne({
       where: {
         id: venueId,
-        OR: [{ owner_coach_id: coach.id }, ...(coach.academy_id ? [{ academy_id: coach.academy_id }] : [])],
+        [Op.or]: [{ owner_coach_id: coach.id }, ...(coach.academy_id ? [{ academy_id: coach.academy_id }] : [])],
       },
     });
     if (!v)

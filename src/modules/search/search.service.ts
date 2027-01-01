@@ -1,15 +1,17 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, QueryTypes, fn, col } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { STORAGE, Storage } from '../../provider/storage/storage';
 import { Clock } from '../../common/clock';
 import { decodeCursor, encodeCursor } from '../../common/pagination';
-import { PrismaService } from '../../common/prisma.service';
 import { parse } from '../../common/validation';
 import { seatsLeft } from '../../domain/seats';
 import { haversineKm, sortCards, SortKey } from '../../domain/search-rank';
 import { istDateOf, istTimeOf, isoWeekday } from '../../domain/time';
 import { ReferenceService } from '../reference/reference.service';
+import { Batch, BatchSchedule, City, CoachScore, Enrolment, Review, Slot } from '../../models';
 
 const bool = z.union([z.boolean(), z.enum(['true', 'false']).transform((v) => v === 'true')]);
 const num = z.coerce.number();
@@ -73,7 +75,14 @@ const tod = (hhmm: string) => (hhmm < '12:00' ? 'MORNING' : hhmm < '16:00' ? 'AF
 @Injectable()
 export class SearchService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Batch) private readonly batchModel: typeof Batch,
+    @InjectModel(BatchSchedule) private readonly batchScheduleModel: typeof BatchSchedule,
+    @InjectModel(City) private readonly cityModel: typeof City,
+    @InjectModel(CoachScore) private readonly coachScoreModel: typeof CoachScore,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Review) private readonly reviewModel: typeof Review,
+    @InjectModel(Slot) private readonly slotModel: typeof Slot,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly reference: ReferenceService,
     @Inject(STORAGE) private readonly storage: Storage,
@@ -88,7 +97,7 @@ export class SearchService {
 
     // BR-01: hide sports that are not live in the city this search is in
     let sportFilter: Set<string> | null = null;
-    const cities = await this.prisma.cities.findMany({ where: { is_active: true } });
+    const cities = await this.cityModel.findAll({ where: { is_active: true } });
     const nearest = cities
       .map((c) => ({ c, d: haversineKm(q.lat, q.lng, Number(c.lat), Number(c.lng)) }))
       .sort((a, b) => a.d - b.d)[0];
@@ -98,14 +107,18 @@ export class SearchService {
 
     const latDeg = q.radiusKm / 111;
     const lngDeg = q.radiusKm / (111 * Math.max(0.2, Math.cos((q.lat * Math.PI) / 180)));
-    const sportSql = Prisma.sql`${q.sportCode ? Prisma.sql`AND cs.sport_code = ${q.sportCode}` : Prisma.empty} ${opts.coachIds ? Prisma.sql`AND cs.coach_id = ANY(${opts.coachIds}::uuid[])` : Prisma.empty}`;
-    const cands = await this.prisma.$queryRaw<Cand[]>`
+    const bind: unknown[] = [q.lat, q.lng, q.lat - latDeg, q.lat + latDeg, q.lng - lngDeg, q.lng + lngDeg, q.radiusKm];
+    const only: string[] = [];
+    if (q.sportCode) only.push(`AND cs.sport_code = $${bind.push(q.sportCode)}`);
+    if (opts.coachIds) only.push(`AND cs.coach_id = ANY($${bind.push(opts.coachIds)}::uuid[])`);
+    const cands = await this.sequelize.query<Cand>(
+      `
       SELECT * FROM (
         SELECT cs.coach_id::text AS coach_id, cs.sport_code, cs.headline, cs.years_coaching, cs.specialisations, cs.min_age, cs.max_age,
                c.display_name, c.photo_key, a.name AS academy_name,
                v.id::text AS venue_id, v.lat::float8 AS lat, v.lng::float8 AS lng, v.area, ci.name AS city_name, vs.venue_type,
-               6371 * 2 * asin(least(1, sqrt(power(sin(radians(v.lat::float8 - ${q.lat}) / 2), 2)
-                 + cos(radians(${q.lat})) * cos(radians(v.lat::float8)) * power(sin(radians(v.lng::float8 - ${q.lng}) / 2), 2)))) AS dist
+               6371 * 2 * asin(least(1, sqrt(power(sin(radians(v.lat::float8 - $1) / 2), 2)
+                 + cos(radians($1)) * cos(radians(v.lat::float8)) * power(sin(radians(v.lng::float8 - $2) / 2), 2)))) AS dist
         FROM coach_sports cs
         JOIN coaches c ON c.id = cs.coach_id
         JOIN users u ON u.id = c.user_id
@@ -113,40 +126,45 @@ export class SearchService {
         JOIN venues v ON (v.owner_coach_id = c.id OR (v.academy_id IS NOT NULL AND v.academy_id = c.academy_id))
         JOIN venue_sports vs ON vs.venue_id = v.id AND vs.sport_code = cs.sport_code
         JOIN cities ci ON ci.id = v.city_id
-        WHERE cs.status = 'VERIFIED' AND u.deleted_at IS NULL AND NOT u.is_suspended ${sportSql}
-          AND v.lat BETWEEN ${q.lat - latDeg} AND ${q.lat + latDeg} AND v.lng BETWEEN ${q.lng - lngDeg} AND ${q.lng + lngDeg}
-      ) t WHERE dist <= ${q.radiusKm}`;
+        WHERE cs.status = 'VERIFIED' AND u.deleted_at IS NULL AND NOT u.is_suspended ${only.join(' ')}
+          AND v.lat BETWEEN $3 AND $4 AND v.lng BETWEEN $5 AND $6
+      ) t WHERE dist <= $7`,
+      {
+        bind,
+        type: QueryTypes.SELECT,
+      },
+    );
     const rows = cands.filter((r) => !sportFilter || sportFilter.has(r.sport_code));
     if (!rows.length) return { items: [], nextCursor: null };
 
     const coachIds = [...new Set(rows.map((r) => r.coach_id))];
     const venueIds = [...new Set(rows.map((r) => r.venue_id))];
     const [batches, slots, ratings, scores] = await Promise.all([
-      this.prisma.batches.findMany({
-        where: { coach_id: { in: coachIds }, status: 'ACTIVE', venue_id: { in: venueIds } },
+      this.batchModel.findAll({
+        where: { coach_id: { [Op.in]: coachIds }, status: 'ACTIVE', venue_id: { [Op.in]: venueIds } },
       }),
-      this.prisma.slots.findMany({
+      this.slotModel.findAll({
         where: {
-          coach_id: { in: coachIds },
+          coach_id: { [Op.in]: coachIds },
           status: 'OPEN',
-          venue_id: { in: venueIds },
-          starts_at: { gt: now, lte: new Date(now.getTime() + 14 * 86_400_000) },
+          venue_id: { [Op.in]: venueIds },
+          starts_at: { [Op.gt]: now, [Op.lte]: new Date(now.getTime() + 14 * 86_400_000) },
         },
       }),
-      this.prisma.reviews.groupBy({
-        by: ['coach_id', 'sport_code'],
-        where: { coach_id: { in: coachIds }, status: 'PUBLISHED' },
-        _avg: { stars: true },
-        _count: true,
-      }),
-      this.prisma.coach_scores.findMany({ where: { coach_id: { in: coachIds } } }),
+      this.reviewModel.findAll({
+        attributes: ['coach_id', 'sport_code', [fn('AVG', col('stars')), 'avg'], [fn('COUNT', col('*')), 'n']],
+        where: { coach_id: { [Op.in]: coachIds }, status: 'PUBLISHED' },
+        group: ['coach_id', 'sport_code'],
+        raw: true,
+      }) as unknown as Promise<{ coach_id: string; sport_code: string; avg: number; n: number }[]>,
+      this.coachScoreModel.findAll({ where: { coach_id: { [Op.in]: coachIds } } }),
     ]);
     const batchIds = batches.map((b) => b.id);
     const [schedules, enrol] = await Promise.all([
-      this.prisma.batch_schedule.findMany({ where: { batch_id: { in: batchIds } } }),
-      this.prisma.enrolments.findMany({
-        where: { batch_id: { in: batchIds }, status: { in: [...LIVE] } },
-        select: { batch_id: true, status: true, hold_expires_at: true },
+      this.batchScheduleModel.findAll({ where: { batch_id: { [Op.in]: batchIds } } }),
+      this.enrolmentModel.findAll({
+        attributes: ['batch_id', 'status', 'hold_expires_at'],
+        where: { batch_id: { [Op.in]: batchIds }, status: { [Op.in]: [...LIVE] } },
       }),
     ]);
 
@@ -171,7 +189,7 @@ export class SearchService {
       )
         continue;
       const rating = ratings.find((r) => r.coach_id === base.coach_id && r.sport_code === base.sport_code);
-      const ratingAvg = rating?._avg.stars != null ? Math.round(Number(rating._avg.stars) * 10) / 10 : null;
+      const ratingAvg = rating ? Math.round(rating.avg * 10) / 10 : null;
       if (q.minRating != null && (ratingAvg == null || ratingAvg < q.minRating)) continue;
 
       const dist = (venueId: string) => vrows.find((v) => v.venue_id === venueId)!.dist;
@@ -283,7 +301,7 @@ export class SearchService {
         area: nv.area ? `${nv.area}, ${nv.city_name}` : nv.city_name,
         distanceKm: Math.round(dist(nearestId) * 10) / 10,
         ratingAvg,
-        reviewCount: rating?._count ?? 0,
+        reviewCount: rating?.n ?? 0,
         coachScore: sc?.score ?? null,
         fromFeePaise: fromFee,
         feeUnit,

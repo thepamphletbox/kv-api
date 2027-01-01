@@ -1,5 +1,8 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { z } from 'zod';
+import { InjectModel } from '@nestjs/sequelize';
+import { Op, QueryTypes, Transaction, UniqueConstraintError } from 'sequelize';
+import { Sequelize } from 'sequelize-typescript';
 import { STORAGE, Storage } from '../../provider/storage/storage';
 import { Hooks } from '../../common/hooks';
 import { AppConfig } from '../../common/app-config.service';
@@ -7,7 +10,6 @@ import { AuthUser } from '../../common/auth';
 import { ageOn, Clock } from '../../common/clock';
 import { newId } from '../../common/ids';
 import { AppError } from '../../common/problem';
-import { PrismaService } from '../../common/prisma.service';
 import { parse } from '../../common/validation';
 import { checkEligibility } from '../../domain/eligibility';
 import { seatsLeft } from '../../domain/seats';
@@ -15,6 +17,21 @@ import { istDateOf } from '../../domain/time';
 import { NotificationsService } from '../notifications/notifications.service';
 import { dateStr } from '../me/presenters';
 import { PlayersService } from '../players/players.service';
+import {
+  Batch,
+  Booking,
+  City,
+  Coach,
+  CoachSport,
+  Enrolment,
+  Player,
+  PlayerSport,
+  Session,
+  SessionParticipant,
+  Slot,
+  Sport,
+  Venue,
+} from '../../models';
 
 const createSchema = z
   .object({
@@ -37,7 +54,16 @@ const LIVE_ENROLMENT = ['ACTIVE', 'RENEWAL_DUE', 'PENDING_PAYMENT', 'OFFERED'] a
 @Injectable()
 export class BookingsService {
   constructor(
-    private readonly prisma: PrismaService,
+    @InjectModel(Booking) private readonly bookingModel: typeof Booking,
+    @InjectModel(Coach) private readonly coachModel: typeof Coach,
+    @InjectModel(CoachSport) private readonly coachSportModel: typeof CoachSport,
+    @InjectModel(Enrolment) private readonly enrolmentModel: typeof Enrolment,
+    @InjectModel(Player) private readonly playerModel: typeof Player,
+    @InjectModel(Session) private readonly sessionModel: typeof Session,
+    @InjectModel(SessionParticipant) private readonly sessionParticipantModel: typeof SessionParticipant,
+    @InjectModel(Slot) private readonly slotModel: typeof Slot,
+    @InjectModel(Sport) private readonly sportModel: typeof Sport,
+    private readonly sequelize: Sequelize,
     private readonly clock: Clock,
     private readonly cfg: AppConfig,
     private readonly players: PlayersService,
@@ -48,31 +74,26 @@ export class BookingsService {
   /** Release HELD bookings past their hold (BR hold: 10 min). Slots return to OPEN. Job runs every minute; create() also calls it. */
   async expireHolds(): Promise<number> {
     const now = this.clock.now();
-    const due = await this.prisma.bookings.findMany({
-      where: { status: 'HELD', hold_expires_at: { lte: now } },
-      select: { id: true, slot_id: true },
+    const due = await this.bookingModel.findAll({
+      attributes: ['id', 'slot_id'],
+      where: { status: 'HELD', hold_expires_at: { [Op.lte]: now } },
     });
     for (const b of due) {
-      const r = await this.prisma.bookings.updateMany({
-        where: { id: b.id, status: 'HELD' },
-        data: { status: 'EXPIRED' },
-      });
-      if (r.count && b.slot_id)
-        await this.prisma.slots.updateMany({ where: { id: b.slot_id, status: 'HELD' }, data: { status: 'OPEN' } });
+      const [rCount] = await this.bookingModel.update({ status: 'EXPIRED' }, { where: { id: b.id, status: 'HELD' } });
+      if (rCount && b.slot_id)
+        await this.slotModel.update({ status: 'OPEN' }, { where: { id: b.slot_id, status: 'HELD' } });
     }
     return due.length;
   }
 
   private coachVerified(coachId: string, sportCode: string) {
-    return this.prisma.coach_sports.findUnique({
-      where: { coach_id_sport_code: { coach_id: coachId, sport_code: sportCode } },
-    });
+    return this.coachSportModel.findOne({ where: { coach_id: coachId, sport_code: sportCode } });
   }
 
   async create(user: AuthUser, body: unknown) {
     const b = parse(createSchema, body);
     await this.expireHolds();
-    const player = await this.prisma.players.findFirst({
+    const player = await this.playerModel.findOne({
       where: { id: b.playerId, owner_user_id: user.id, deleted_at: null },
     });
     if (!player) throw new AppError('NOT_FOUND', 'Player not found', 404);
@@ -90,7 +111,10 @@ export class BookingsService {
     let slot: any = null;
 
     if (b.sessionId) {
-      session = await this.prisma.sessions.findUnique({ where: { id: b.sessionId }, include: { batches: true } });
+      session = await this.sessionModel.findOne({
+        where: { id: b.sessionId },
+        include: [{ model: Batch, as: 'batches' }],
+      });
       if (!session || session.kind !== 'BATCH' || !session.batches)
         throw new AppError('NOT_FOUND', 'Session not found', 404);
       const batch = session.batches;
@@ -128,7 +152,7 @@ export class BookingsService {
       price = batch.trial_fee_paise;
       startsAt = session.starts_at;
     } else {
-      slot = await this.prisma.slots.findUnique({ where: { id: b.slotId! } });
+      slot = await this.slotModel.findOne({ where: { id: b.slotId! } });
       if (!slot) throw new AppError('NOT_FOUND', 'Slot not found', 404);
       if (slot.status !== 'OPEN' || slot.starts_at <= now || slot.starts_at > windowEnd) {
         throw new AppError('SLOT_UNAVAILABLE', 'This slot is no longer available', 409);
@@ -147,20 +171,20 @@ export class BookingsService {
       price = b.type === 'TRIAL' ? 0 : slot.price_paise; // a trial on a 1-on-1 slot is free (BR-32 default)
     }
 
-    const coach = await this.prisma.coaches.findUniqueOrThrow({ where: { id: coachId } });
+    const coach = await this.coachModel.findOne({ where: { id: coachId }, rejectOnEmpty: true });
     if (coach.user_id === user.id) throw new AppError('FORBIDDEN', 'You cannot book your own session', 403);
     const cs = await this.coachVerified(coachId, sportCode);
     if (cs?.status !== 'VERIFIED')
       throw new AppError('COACH_NOT_VERIFIED', 'This coach is not verified for this sport yet', 422);
 
     if (b.type === 'TRIAL') {
-      const used = await this.prisma.bookings.count({
+      const used = await this.bookingModel.count({
         where: {
           player_id: player.id,
           coach_id: coachId,
           sport_code: sportCode,
           type: 'TRIAL',
-          status: { in: ['HELD', 'CONFIRMED', 'COMPLETED', 'NO_SHOW'] },
+          status: { [Op.in]: ['HELD', 'CONFIRMED', 'COMPLETED', 'NO_SHOW'] },
         },
       });
       if (used)
@@ -169,21 +193,27 @@ export class BookingsService {
     const free = price === 0;
     const id = newId();
     try {
-      await this.prisma.$transaction(async (tx) => {
+      await this.sequelize.transaction(async (tx) => {
         if (session) {
           // serialise seat counting for the batch so parallel trial requests cannot oversell the session
-          await tx.$executeRaw`SELECT id FROM batches WHERE id = ${session.batch_id}::uuid FOR UPDATE`;
+          await this.sequelize.query('SELECT id FROM batches WHERE id = $1::uuid FOR UPDATE', {
+            bind: [session.batch_id],
+            type: QueryTypes.SELECT,
+            transaction: tx,
+          });
           const [enrol, trials] = await Promise.all([
-            tx.enrolments.findMany({
-              where: { batch_id: session.batch_id!, status: { in: [...LIVE_ENROLMENT] } },
-              select: { status: true, hold_expires_at: true },
+            this.enrolmentModel.findAll({
+              attributes: ['status', 'hold_expires_at'],
+              where: { batch_id: session.batch_id!, status: { [Op.in]: [...LIVE_ENROLMENT] } },
+              transaction: tx,
             }),
-            tx.bookings.count({
+            this.bookingModel.count({
               where: {
                 session_id: session.id,
                 type: 'TRIAL',
-                OR: [{ status: 'CONFIRMED' }, { status: 'HELD', hold_expires_at: { gt: now } }],
+                [Op.or]: [{ status: 'CONFIRMED' }, { status: 'HELD', hold_expires_at: { [Op.gt]: now } }],
               },
+              transaction: tx,
             }),
           ]);
           const left =
@@ -194,14 +224,14 @@ export class BookingsService {
             ) - trials;
           if (left <= 0) throw new AppError('SEAT_UNAVAILABLE', 'No seats left in this session', 409);
         } else {
-          const taken = await tx.slots.updateMany({
-            where: { id: slot.id, status: 'OPEN' },
-            data: { status: free ? 'BOOKED' : 'HELD' },
-          });
-          if (taken.count !== 1) throw new AppError('SLOT_UNAVAILABLE', 'This slot was just taken', 409);
+          const [takenCount] = await this.slotModel.update(
+            { status: free ? 'BOOKED' : 'HELD' },
+            { where: { id: slot.id, status: 'OPEN' }, transaction: tx },
+          );
+          if (takenCount !== 1) throw new AppError('SLOT_UNAVAILABLE', 'This slot was just taken', 409);
         }
-        await tx.bookings.create({
-          data: {
+        await this.bookingModel.create(
+          {
             id,
             type: b.type,
             player_id: player.id,
@@ -215,11 +245,12 @@ export class BookingsService {
             hold_expires_at: free ? null : new Date(now.getTime() + holdMin * 60_000),
             created_at: now,
           },
-        });
+          { transaction: tx },
+        );
         if (free) await this.materialise(tx, id);
       });
     } catch (e: any) {
-      if (e?.code === 'P2002')
+      if (e instanceof UniqueConstraintError)
         throw new AppError('TRIAL_ALREADY_USED', 'A trial with this coach for this sport was already used', 409);
       throw e;
     }
@@ -228,23 +259,26 @@ export class BookingsService {
   }
 
   /** Creates what a confirmed booking needs: roster entry (batch trial) or a ONE_ON_ONE session (slot). */
-  private async materialise(tx: any, bookingId: string) {
-    const bk = await tx.bookings.findUniqueOrThrow({ where: { id: bookingId }, include: { slots: true } });
+  private async materialise(tx: Transaction, bookingId: string) {
+    const bk = await this.bookingModel.findOne({
+      where: { id: bookingId },
+      include: [{ model: Slot, as: 'slots' }],
+      transaction: tx,
+      rejectOnEmpty: true,
+    });
     if (bk.session_id) {
-      await tx.session_participants.upsert({
-        where: { session_id_player_id: { session_id: bk.session_id, player_id: bk.player_id } },
-        update: { booking_id: bk.id, is_trial: bk.type === 'TRIAL' },
-        create: {
-          session_id: bk.session_id,
-          player_id: bk.player_id,
-          booking_id: bk.id,
-          is_trial: bk.type === 'TRIAL',
+      await this.sessionParticipantModel.bulkCreate(
+        [{ session_id: bk.session_id, player_id: bk.player_id, booking_id: bk.id, is_trial: bk.type === 'TRIAL' }],
+        {
+          updateOnDuplicate: ['booking_id', 'is_trial'],
+          conflictAttributes: ['session_id', 'player_id'],
+          transaction: tx,
         },
-      });
+      );
     } else if (bk.slots) {
       const sid = newId();
-      await tx.sessions.create({
-        data: {
+      await this.sessionModel.create(
+        {
           id: sid,
           kind: 'ONE_ON_ONE',
           batch_id: null,
@@ -254,20 +288,26 @@ export class BookingsService {
           starts_at: bk.slots.starts_at,
           ends_at: new Date(bk.slots.starts_at.getTime() + bk.slots.duration_min * 60_000),
         },
-      });
-      await tx.session_participants.create({
-        data: { session_id: sid, player_id: bk.player_id, booking_id: bk.id, is_trial: bk.type === 'TRIAL' },
-      });
-      await tx.bookings.update({ where: { id: bk.id }, data: { session_id: sid } });
+        { transaction: tx },
+      );
+      await this.sessionParticipantModel.create(
+        { session_id: sid, player_id: bk.player_id, booking_id: bk.id, is_trial: bk.type === 'TRIAL' },
+        { transaction: tx },
+      );
+      await this.bookingModel.update({ session_id: sid }, { where: { id: bk.id }, transaction: tx });
     }
   }
 
   private async notifyConfirmed(bookingId: string, startsAt: Date) {
-    const bk = await this.prisma.bookings.findUniqueOrThrow({
+    const bk = await this.bookingModel.findOne({
       where: { id: bookingId },
-      include: { players: true, coaches: true },
+      include: [
+        { model: Player, as: 'players' },
+        { model: Coach, as: 'coaches' },
+      ],
+      rejectOnEmpty: true,
     });
-    const sport = await this.prisma.sports.findUnique({ where: { code: bk.sport_code } });
+    const sport = await this.sportModel.findOne({ where: { code: bk.sport_code } });
     const vars = {
       player: `${bk.players.first_name} ${bk.players.last_name.charAt(0)}`,
       what: sport?.name ?? bk.sport_code,
@@ -291,21 +331,24 @@ export class BookingsService {
   /** Called by the payments flow once the gateway webhook confirms capture (BE-24), or directly for free bookings. */
   async confirm(bookingId: string): Promise<void> {
     const now = this.clock.now();
-    const bk = await this.prisma.bookings.findUnique({
+    const bk = await this.bookingModel.findOne({
       where: { id: bookingId },
-      include: { slots: true, sessions: true },
+      include: [
+        { model: Slot, as: 'slots' },
+        { model: Session, as: 'sessions' },
+      ],
     });
     if (!bk) throw new AppError('NOT_FOUND', 'Booking not found', 404);
     if (bk.status === 'CONFIRMED') return; // idempotent
     if (bk.status !== 'HELD' || (bk.hold_expires_at && bk.hold_expires_at <= now))
       throw new AppError('HOLD_EXPIRED', 'The booking hold expired', 409);
-    await this.prisma.$transaction(async (tx) => {
-      const up = await tx.bookings.updateMany({
-        where: { id: bookingId, status: 'HELD' },
-        data: { status: 'CONFIRMED', hold_expires_at: null },
-      });
-      if (up.count !== 1) return;
-      if (bk.slot_id) await tx.slots.update({ where: { id: bk.slot_id }, data: { status: 'BOOKED' } });
+    await this.sequelize.transaction(async (tx) => {
+      const [upCount] = await this.bookingModel.update(
+        { status: 'CONFIRMED', hold_expires_at: null },
+        { where: { id: bookingId, status: 'HELD' }, transaction: tx },
+      );
+      if (upCount !== 1) return;
+      if (bk.slot_id) await this.slotModel.update({ status: 'BOOKED' }, { where: { id: bk.slot_id }, transaction: tx });
       await this.materialise(tx, bookingId);
     });
     await this.notifyConfirmed(bookingId, bk.sessions?.starts_at ?? bk.slots!.starts_at);
@@ -313,7 +356,7 @@ export class BookingsService {
 
   async get(user: AuthUser, id: string) {
     await this.expireHolds();
-    const bk = await this.prisma.bookings.findUnique({ where: { id }, include: { coaches: true } });
+    const bk = await this.bookingModel.findOne({ where: { id }, include: [{ model: Coach, as: 'coaches' }] });
     if (!bk) throw new AppError('NOT_FOUND', 'Booking not found', 404);
     const isBooker = bk.booked_by_user_id === user.id;
     const isCoach = bk.coaches.user_id === user.id;
@@ -326,9 +369,14 @@ export class BookingsService {
   async cancel(user: AuthUser, id: string, body: unknown) {
     const b = parse(cancelSchema, body) ?? {};
     await this.expireHolds();
-    const bk = await this.prisma.bookings.findUnique({
+    const bk = await this.bookingModel.findOne({
       where: { id },
-      include: { coaches: true, sessions: true, slots: true, players: true },
+      include: [
+        { model: Coach, as: 'coaches' },
+        { model: Session, as: 'sessions' },
+        { model: Slot, as: 'slots' },
+        { model: Player, as: 'players' },
+      ],
     });
     if (!bk) throw new AppError('NOT_FOUND', 'Booking not found', 404);
     const byCoach = bk.coaches.user_id === user.id;
@@ -341,26 +389,29 @@ export class BookingsService {
     const hoursBefore = (startsAt.getTime() - now.getTime()) / 3_600_000;
     const refundEligible = bk.price_paise > 0 && (byCoach || hoursBefore >= FULL_REFUND_HOURS);
 
-    await this.prisma.$transaction(async (tx) => {
-      const up = await tx.bookings.updateMany({
-        where: { id, status: { in: ['HELD', 'CONFIRMED'] } },
-        data: { status: byCoach ? 'CANCELLED_BY_COACH' : 'CANCELLED_BY_STUDENT', hold_expires_at: null },
-      });
-      if (up.count !== 1) throw new AppError('CONFLICT', 'Booking already changed', 409);
+    await this.sequelize.transaction(async (tx) => {
+      const [upCount] = await this.bookingModel.update(
+        { status: byCoach ? 'CANCELLED_BY_COACH' : 'CANCELLED_BY_STUDENT', hold_expires_at: null },
+        { where: { id, status: { [Op.in]: ['HELD', 'CONFIRMED'] } }, transaction: tx },
+      );
+      if (upCount !== 1) throw new AppError('CONFLICT', 'Booking already changed', 409);
       if (bk.slot_id)
-        await tx.slots.update({ where: { id: bk.slot_id }, data: { status: byCoach ? 'CANCELLED' : 'OPEN' } });
+        await this.slotModel.update(
+          { status: byCoach ? 'CANCELLED' : 'OPEN' },
+          { where: { id: bk.slot_id }, transaction: tx },
+        );
       if (bk.session_id) {
         if (bk.sessions!.kind === 'ONE_ON_ONE') {
-          await tx.session_participants.deleteMany({ where: { session_id: bk.session_id } });
-          await tx.sessions.update({
-            where: { id: bk.session_id },
-            data: {
+          await this.sessionParticipantModel.destroy({ where: { session_id: bk.session_id }, transaction: tx });
+          await this.sessionModel.update(
+            {
               status: 'CANCELLED',
               cancel_reason: b.reason ?? (byCoach ? 'Cancelled by coach' : 'Cancelled by student'),
             },
-          });
+            { where: { id: bk.session_id }, transaction: tx },
+          );
         } else {
-          await tx.session_participants.deleteMany({ where: { booking_id: id } });
+          await this.sessionParticipantModel.destroy({ where: { booking_id: id }, transaction: tx });
         }
       }
     });
@@ -390,14 +441,29 @@ export class BookingsService {
   }
 
   async dto(id: string, viewerUserId: string) {
-    const bk = await this.prisma.bookings.findUniqueOrThrow({
+    const bk = await this.bookingModel.findOne({
       where: { id },
-      include: {
-        coaches: true,
-        slots: true,
-        sessions: { include: { venues: true, batches: true } },
-        players: { include: { cities: true, player_sports: true } },
-      },
+      include: [
+        { model: Coach, as: 'coaches' },
+        { model: Slot, as: 'slots' },
+        {
+          model: Session,
+          as: 'sessions',
+          include: [
+            { model: Venue, as: 'venues' },
+            { model: Batch, as: 'batches' },
+          ],
+        },
+        {
+          model: Player,
+          as: 'players',
+          include: [
+            { model: City, as: 'cities' },
+            { model: PlayerSport, as: 'player_sports', separate: true },
+          ],
+        },
+      ],
+      rejectOnEmpty: true,
     });
     const [pdto] = await this.players.dtos([bk.players]);
     const ownerView = bk.booked_by_user_id === viewerUserId || bk.players.owner_user_id === viewerUserId;

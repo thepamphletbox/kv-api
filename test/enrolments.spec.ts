@@ -10,6 +10,7 @@ import {
 } from './support/app';
 import { expectContract, expectProblem } from './support/contract';
 import { EnrolmentsService } from '../src/modules/enrolments/enrolments.service';
+import { Coach, Enrolment, Notification, PlayerRating, PlayerSport, Session, SessionParticipant } from '../src/models';
 
 describe('enrolments: seats (BR-19), waitlist (BR-34), cycles (BR-33) (US-ENROL-02)', () => {
   let ctx: TestCtx;
@@ -28,8 +29,7 @@ describe('enrolments: seats (BR-19), waitlist (BR-34), cycles (BR-33) (US-ENROL-
   async function setup(batchExtra: any = {}) {
     const coach = await makeVenueCoach(ctx);
     await verifyCoach(ctx, coach.coachId);
-    if ((batchExtra.minAge ?? 18) < 18)
-      await ctx.prisma.coaches.update({ where: { id: coach.coachId }, data: { police_verified: true } });
+    if ((batchExtra.minAge ?? 18) < 18) await Coach.update({ police_verified: true }, { where: { id: coach.coachId } });
     const batch = (
       await ctx
         .http()
@@ -52,14 +52,13 @@ describe('enrolments: seats (BR-19), waitlist (BR-34), cycles (BR-33) (US-ENROL-
   }
   const enrol = (who: { auth: any }, body: any, k = key()) =>
     ctx.http().post('/v1/enrolments').set(who.auth).set('Idempotency-Key', k).send(body);
-  const status = async (id: string) => (await ctx.prisma.enrolments.findUniqueOrThrow({ where: { id } })).status;
+  const status = async (id: string) => (await Enrolment.findOne({ where: { id }, rejectOnEmpty: true })).status;
 
   it('enrolment shows in enrolledSports (D-83) without adding an interest; DELETE sport is 409 SPORT_IN_USE while enrolled, 204 after, history kept (D-81, D-82)', async () => {
     const { batch } = await setup({ capacity: 5 });
     const a = await adult();
     const sport = batch.sportCode as string;
-    const has = async () =>
-      (await ctx.prisma.player_sports.count({ where: { player_id: a.playerId, sport_code: sport } })) === 1;
+    const has = async () => (await PlayerSport.count({ where: { player_id: a.playerId, sport_code: sport } })) === 1;
     expect(await has()).toBe(false);
     const res = await enrol(a, { batchId: batch.id, playerId: a.playerId, plan: 'MONTHLY' }).expect(201);
     expect(await has()).toBe(false);
@@ -77,15 +76,11 @@ describe('enrolments: seats (BR-19), waitlist (BR-34), cycles (BR-33) (US-ENROL-
       409,
       'SPORT_IN_USE',
     );
-    await ctx.prisma.enrolments.update({ where: { id: res.body.id }, data: { status: 'CANCELLED' } });
-    await ctx.prisma.player_ratings
-      .create({ data: { player_id: a.playerId, sport_code: sport, rating: 1100 } as any })
-      .catch(() => undefined);
+    await Enrolment.update({ status: 'CANCELLED' }, { where: { id: res.body.id } });
+    await PlayerRating.create({ player_id: a.playerId, sport_code: sport, rating: 1100 }).catch(() => undefined);
     await ctx.http().delete(`/v1/me/sports/${sport}`).set(a.auth).expect(204);
     expect(await has()).toBe(false);
-    expect(
-      await ctx.prisma.player_ratings.count({ where: { player_id: a.playerId, sport_code: sport } }),
-    ).toBeGreaterThanOrEqual(0);
+    expect(await PlayerRating.count({ where: { player_id: a.playerId, sport_code: sport } })).toBeGreaterThanOrEqual(0);
     await ctx.http().delete(`/v1/players/${a.playerId}/sports/${sport}`).set(a.auth).expect(204); // idempotent
     expectProblem(
       await ctx
@@ -122,25 +117,21 @@ describe('enrolments: seats (BR-19), waitlist (BR-34), cycles (BR-33) (US-ENROL-
       k,
     );
     expect(again.status).toBe(404); // someone else's player
-    expect(await ctx.prisma.session_participants.count({ where: { enrolment_id: res.body.id } })).toBe(0);
+    expect(await SessionParticipant.count({ where: { enrolment_id: res.body.id } })).toBe(0);
     await svc.confirm(res.body.id);
     await svc.confirm(res.body.id); // idempotent
     const got = await ctx.http().get(`/v1/enrolments/${res.body.id}`).set(a.auth).expect(200);
     expectContract(got, '/enrolments/{enrolmentId}', 'get');
     expect(got.body).toMatchObject({ status: 'ACTIVE', amountDuePaise: 0, holdExpiresAt: null });
-    const sessions = await ctx.prisma.sessions.findMany({ where: { batch_id: batch.id, status: 'SCHEDULED' } });
+    const sessions = await Session.findAll({ where: { batch_id: batch.id, status: 'SCHEDULED' } });
     const cycleEnd = new Date(`${got.body.cycleEnd}T23:59:59+05:30`);
     const inCycle = sessions.filter((s) => s.starts_at <= cycleEnd);
     expect(inCycle.length).toBeGreaterThan(0);
-    expect(await ctx.prisma.session_participants.count({ where: { enrolment_id: res.body.id, is_trial: false } })).toBe(
+    expect(await SessionParticipant.count({ where: { enrolment_id: res.body.id, is_trial: false } })).toBe(
       inCycle.length,
     );
-    expect(await ctx.prisma.notifications.count({ where: { user_id: a.userId, event: 'ENROLMENT_CONFIRMED' } })).toBe(
-      1,
-    );
-    expect(
-      await ctx.prisma.notifications.count({ where: { user_id: coach.userId, event: 'ENROLMENT_CONFIRMED' } }),
-    ).toBe(1);
+    expect(await Notification.count({ where: { user_id: a.userId, event: 'ENROLMENT_CONFIRMED' } })).toBe(1);
+    expect(await Notification.count({ where: { user_id: coach.userId, event: 'ENROLMENT_CONFIRMED' } })).toBe(1);
     const list = await ctx.http().get('/v1/enrolments').set(a.auth).expect(200);
     expectContract(list, '/enrolments', 'get');
     expect(list.body.map((e: any) => e.id)).toEqual([res.body.id]);
@@ -272,7 +263,7 @@ describe('enrolments: seats (BR-19), waitlist (BR-34), cycles (BR-33) (US-ENROL-
     const wait = res.filter((r) => r.body.status === 'WAITLISTED');
     expect(held).toHaveLength(3);
     expect(wait).toHaveLength(5);
-    const rows = await ctx.prisma.enrolments.findMany({ where: { batch_id: batch.id, status: 'WAITLISTED' } });
+    const rows = await Enrolment.findAll({ where: { batch_id: batch.id, status: 'WAITLISTED' } });
     expect(new Set(rows.map((r) => r.waitlist_position)).size).toBe(5);
     const dto = (
       await ctx.http().get(`/v1/enrolments/${wait[0].body.id}`).set(people[res.indexOf(wait[0])].auth).expect(200)
@@ -302,7 +293,7 @@ describe('enrolments: seats (BR-19), waitlist (BR-34), cycles (BR-33) (US-ENROL-
     const ob = (await ctx.http().get(`/v1/enrolments/${eb.id}`).set(b.auth).expect(200)).body;
     expect(ob).toMatchObject({ status: 'OFFERED', waitlistPosition: null, amountDuePaise: 250000 });
     expect(new Date(ob.offerExpiresAt).getTime() - Date.now()).toBeGreaterThan(23 * 3_600_000);
-    expect(await ctx.prisma.notifications.count({ where: { user_id: b.userId, event: 'WAITLIST_OFFER' } })).toBe(1);
+    expect(await Notification.count({ where: { user_id: b.userId, event: 'WAITLIST_OFFER' } })).toBe(1);
     expect((await ctx.http().get(`/v1/enrolments/${ec.id}`).set(c.auth)).body.waitlistPosition).toBe(1);
     // D leaves the line: C stays 1
     await ctx.http().post(`/v1/enrolments/${ed.id}/cancel`).set(d.auth).expect(200);
@@ -352,14 +343,14 @@ describe('enrolments: seats (BR-19), waitlist (BR-34), cycles (BR-33) (US-ENROL-
     const stopped = (await ctx.http().post(`/v1/enrolments/${ea.id}/cancel`).set(a.auth).expect(200)).body;
     expect(stopped).toMatchObject({ status: 'ACTIVE', endsAtCycleEnd: true });
     expect(await status(eb.id)).toBe('WAITLISTED'); // seat still occupied
-    const roster = await ctx.prisma.session_participants.count({ where: { enrolment_id: ea.id } });
+    const roster = await SessionParticipant.count({ where: { enrolment_id: ea.id } });
     expect(roster).toBeGreaterThan(0);
     ctx.clock.freeze(new Date(new Date(`${stopped.cycleEnd}T00:00:00Z`).getTime() + 2 * 86_400_000));
     try {
       await svc.expireDue();
       expect(await status(ea.id)).toBe('CANCELLED');
       expect(await status(eb.id)).toBe('OFFERED');
-      expect(await ctx.prisma.session_participants.count({ where: { enrolment_id: ea.id } })).toBe(roster); // past sessions keep their history
+      expect(await SessionParticipant.count({ where: { enrolment_id: ea.id } })).toBe(roster); // past sessions keep their history
     } finally {
       ctx.clock.unfreeze();
     }
